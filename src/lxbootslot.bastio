@@ -1,0 +1,79 @@
+// The system slots of an installed disk (docs/updating.md). Beside the file
+// system the installer makes three small partitions: two system slots, each
+// a FAT volume with a kernel, and the boot state, which tells the boot loader
+// what slot to start. A running system updates itself by writing the slot it
+// was not started from and then the boot state (user/bstboot.c).
+//
+// These are further operations of the BastiOS call bstdisk (number 20819,
+// src/lxextra.bastio), for a disk that is mounted. `lba` names a partition and
+// a place in it: kind * 2^48 + sector, kind 0 and 1 for the slots and 2 for
+// the boot state. What a program can reach with them:
+//   - nothing outside those three partitions, and not the file system;
+//   - the slot this kernel was started from can be read, not written, so
+//     the version that works cannot be damaged from inside it;
+//   - without a slot named on the kernel's command line (`slot=a`), nothing
+//     can be written at all: the kernel cannot tell which slot is in use.
+import "kernel.bastio";
+
+const BD_SLOT: u64 = 6;                    // which slot runs: 1 (a), 2 (b) or 0 (not told)
+const BD_PART_SIZE: u64 = 7;               // the partition's sectors
+const BD_PART_READ: u64 = 8;               // 4 KiB at a sector that is a multiple of 8
+const BD_PART_WRITE: u64 = 9;              // the same; on the disk (its cache flushed) when it returns
+const BD_KIND: u64 = 281474976710656;      // 2^48
+
+/// Records which slot the boot loader started: 1 (a) or 2 (b).
+fn boot_slot_set(k: &mut Kernel, slot: u64)
+  requires kok(k)
+  ensures kok(k)
+{
+  k.sys = set(k.sys, SYS_BSLOT, slot);
+}
+
+/// See above. -ENODEV when the disk has no such partition, -EINVAL for a
+/// place outside it, -EROFS for a write to the slot in use.
+fn lx_bootslot(k: &mut Kernel, pid: u64, op: u64, lba: u64, buf: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  let slot = get(k.sys, SYS_BSLOT);
+  if op == BD_SLOT {
+    return slot;
+  }
+  if op != BD_PART_SIZE && op != BD_PART_READ && op != BD_PART_WRITE {
+    return ENODEV;
+  }
+  let kind = lba / BD_KIND;
+  let at = lba % BD_KIND;
+  if kind >= PART_KINDS {
+    return EINVAL;
+  }
+  if op == BD_PART_WRITE && (slot == 0 || kind + 1 == slot) {
+    return EROFS;
+  }
+  let p = disk_part(&mut k.fs.disk, kind);
+  if !p.found {
+    return ENODEV;
+  }
+  if op == BD_PART_SIZE {
+    return p.n;
+  }
+  if at % BSECT != 0 || at >= p.n || p.n - at < BSECT {
+    return EINVAL;
+  }
+  if op == BD_PART_READ {
+    if !blk_read_block(&mut k.fs.disk.dev, p.plo + at, &mut k.fs.xfer, 0) {
+      return EIO;
+    }
+    if copy_to_user(&mut k.spaces, &mut k.mem, k.anon, pid, buf, k.fs.xfer, BLOCK) != BLOCK {
+      return EFAULT;
+    }
+    return 0;
+  }
+  if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, pid, buf, &mut k.fs.xfer, BLOCK) != BLOCK {
+    return EFAULT;
+  }
+  if !blk_write_block(&mut k.fs.disk.dev, p.plo + at, k.fs.xfer, 0) {
+    return EIO;
+  }
+  return 0;
+}

@@ -1959,6 +1959,11 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
   let secret = rng_next(&mut k);
   nic_seed(&mut k.nic, secret);                 // keys the TCP sequence numbers and ephemeral ports (src/net.bastio)
   install_files(&mut con, &mut k);
+  if boot_word(cpu, "slot=a") {
+    boot_slot_set(&mut k, 1);               // an installed disk's system slot (src/lxbootslot.bastio)
+  } else if boot_word(cpu, "slot=b") {
+    boot_slot_set(&mut k, 2);
+  }
   let mut login = 0;
   if boot_word(cpu, "login") {
     login = spawn_as(&mut k, ASH_PROG, 0, "login");

@@ -6,9 +6,10 @@
  *     binstall info            what the disk is: its size, and whether it is
  *                              blank, has a partition table, or other data
  *     binstall write PAYLOAD   erases the disk and makes the installed
- *                              layout: a GPT with a BIOS boot, an EFI system
- *                              and a BastiOS partition, Limine, and the
- *                              kernel (the payload, tools/mkinstall.py); reads
+ *                              layout: a GPT with a BIOS boot, an EFI system,
+ *                              two system slots, a boot state and a BastiOS
+ *                              partition, Limine, and the kernel in slot a
+ *                              (docs/updating.md; the payload, tools/mkinstall.py); reads
  *                              all of it back before it says it is done
  *     binstall mount           hands the new BastiOS partition to the file
  *                              system as disk/, formatted, and ends install
@@ -133,11 +134,13 @@ static uint32_t crc32(const void *buf, size_t n) {
 
 struct hdr {
     char magic[8];
-    uint64_t bios_lba, bios_n, esp_lba, esp_n, os_lba;
-    uint32_t extents, zero;
+    uint32_t bios_lba, bios_n, esp_lba, esp_n, a_lba, slot_n, b_lba, state_lba, state_n, os_lba;
+    uint32_t extents;
     unsigned char code[440];
-    unsigned char pad[16];
+    unsigned char pad[20];
 };
+
+_Static_assert(sizeof(struct hdr) == SECTOR, "the payload's header is one sector");
 
 struct payload {
     unsigned char *buf;
@@ -173,9 +176,13 @@ static void load(struct payload *pl, const char *path) {
     close(fd);
     pl->size = size;
     memcpy(&pl->h, pl->buf, sizeof pl->h);
-    if (memcmp(pl->h.magic, "BSTIPAY1", 8) != 0 || pl->h.bios_n % 8 || pl->h.esp_n % 8 || pl->h.bios_lba % 8
-        || pl->h.esp_lba % 8 || pl->h.os_lba % 8 || pl->h.bios_lba < GPT_SECTORS
-        || pl->h.bios_lba + pl->h.bios_n > pl->h.esp_lba || pl->h.esp_lba + pl->h.esp_n > pl->h.os_lba) {
+    const uint64_t at[] = {pl->h.bios_lba, pl->h.esp_lba, pl->h.a_lba, pl->h.b_lba, pl->h.state_lba, pl->h.os_lba};
+    const uint64_t len[] = {pl->h.bios_n, pl->h.esp_n, pl->h.slot_n, pl->h.slot_n, pl->h.state_n, 0};
+    int ok = memcmp(pl->h.magic, "BSTIPAY2", 8) == 0 && at[0] >= GPT_SECTORS;
+    for (int i = 0; i < 6; i++)                    /* in order, on 4 KiB boundaries, and apart */
+        if (at[i] % 8 || len[i] % 8 || (i < 5 && at[i] + len[i] > at[i + 1]))
+            ok = 0;
+    if (!ok) {
         fprintf(stderr, "binstall: %s is not an installer payload\n", path);
         exit(1);
     }
@@ -190,9 +197,8 @@ static void each_extent(struct payload *pl, void (*f)(uint64_t, const unsigned c
             goto bad;
         memcpy(ext, pl->buf + at, 16);
         at += 16;
-        if (ext[1] > (pl->size - at) / BLOCK || ext[0] % 8 || ext[0] < pl->h.bios_lba
-            || (ext[0] + ext[1] * 8 > pl->h.bios_lba + pl->h.bios_n && ext[0] < pl->h.esp_lba)
-            || ext[0] + ext[1] * 8 > pl->h.esp_lba + pl->h.esp_n)
+        if (ext[1] > (pl->size - at) / BLOCK || ext[0] % 8 || ext[0] < pl->h.bios_lba || ext[0] >= pl->h.os_lba
+            || ext[1] * 8 > pl->h.os_lba - ext[0])
             goto bad;
         f(ext[0], pl->buf + at, ext[1], arg);
         at += ext[1] * BLOCK;
@@ -225,6 +231,9 @@ static void check_extent(uint64_t lba, const unsigned char *data, uint64_t block
 static const unsigned char T_BIOS[16] = {0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6f, 0x6e, 0x74, 0x4e, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49};
 static const unsigned char T_ESP[16] = {0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b};
 /* e0c9ea2a-d5f1-45b3-a799-0a7bec83d701: BASTIOS_PART in src/xhci.bastio */
+/* The slots' and the boot state's types are the same with 2b, 2c and 2d for the first byte (disk_part in src/diskfs.bastio). */
+#define T_KIND(n) {0x2a + (n), 0xea, 0xc9, 0xe0, 0xf1, 0xd5, 0xb3, 0x45, 0xa7, 0x99, 0x0a, 0x7b, 0xec, 0x83, 0xd7, 0x01}
+static const unsigned char T_SLOT_A[16] = T_KIND(1), T_SLOT_B[16] = T_KIND(2), T_STATE[16] = T_KIND(3);
 static const unsigned char T_BASTIOS[16] = {0x2a, 0xea, 0xc9, 0xe0, 0xf1, 0xd5, 0xb3, 0x45, 0xa7, 0x99, 0x0a, 0x7b, 0xec, 0x83, 0xd7, 0x01};
 
 static void random_guid(unsigned char *g) {
@@ -315,7 +324,10 @@ static int cmd_write(const char *path) {
     random_guid(guid);
     entry(ents + 0 * ESIZE, T_BIOS, pl.h.bios_lba, pl.h.bios_lba + pl.h.bios_n - 1, "BIOS boot");
     entry(ents + 1 * ESIZE, T_ESP, pl.h.esp_lba, pl.h.esp_lba + pl.h.esp_n - 1, "EFI system");
-    entry(ents + 2 * ESIZE, T_BASTIOS, os, os_last, "BastiOS");
+    entry(ents + 2 * ESIZE, T_SLOT_A, pl.h.a_lba, pl.h.a_lba + pl.h.slot_n - 1, "BastiOS slot a");
+    entry(ents + 3 * ESIZE, T_SLOT_B, pl.h.b_lba, pl.h.b_lba + pl.h.slot_n - 1, "BastiOS slot b");
+    entry(ents + 4 * ESIZE, T_STATE, pl.h.state_lba, pl.h.state_lba + pl.h.state_n - 1, "BastiOS boot state");
+    entry(ents + 5 * ESIZE, T_BASTIOS, os, os_last, "BastiOS");
     uint32_t ecrc = crc32(ents, sizeof ents);
     static unsigned char prim[SECTOR], back[SECTOR], mbr[SECTOR];
     header(prim, 1, total - 1, last_use, guid, 2, ecrc);
@@ -334,10 +346,13 @@ static int cmd_write(const char *path) {
     printf("erasing the old partition tables\n");
     zero_run(0, GPT_SECTORS);
     zero_run(total - GPT_SECTORS + 1, GPT_SECTORS - 1);
-    printf("BIOS boot partition (%llu KiB)\n", (unsigned long long)(pl.h.bios_n / 2));
+    printf("BIOS boot partition (%llu KiB)\n", (unsigned long long)pl.h.bios_n / 2);
     zero_run(pl.h.bios_lba, pl.h.bios_n);
-    printf("EFI system partition (%llu MiB)\n", (unsigned long long)(pl.h.esp_n / 2048));
+    printf("EFI system partition (%u MiB)\n", pl.h.esp_n / 2048);
     zero_run(pl.h.esp_lba, pl.h.esp_n);
+    printf("system slots (2 of %u MiB)\n", pl.h.slot_n / 2048);
+    zero_run(pl.h.b_lba, 64);                      /* slot b is empty: whatever volume was there is not one */
+    zero_run(pl.h.state_lba, 64);
     each_extent(&pl, put_extent, 0);
     /* The BastiOS partition starts blank, so that BastiOS formats it. */
     zero_run(os, GPT_SECTORS);

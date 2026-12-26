@@ -889,6 +889,15 @@ fn gpt_find(dev: &mut Blk, sec: &mut Bytes, total: u64) -> Part
   requires blk_ok(dev) && blen(sec) == SECTOR
   ensures blk_ok(dev) && blen(sec) == SECTOR && part_ok(result, total)
 {
+  return gpt_find_type(&mut dev, &mut sec, total, BASTIOS_PART_LO);
+}
+
+/// The same for the partition type whose first eight bytes are `lo` and the
+/// rest those of the BastiOS type.
+fn gpt_find_type(dev: &mut Blk, sec: &mut Bytes, total: u64, lo: u64) -> Part
+  requires blk_ok(dev) && blen(sec) == SECTOR
+  ensures blk_ok(dev) && blen(sec) == SECTOR && part_ok(result, total)
+{
   let none = Part { found: false, gpt: false, plo: 0, n: 0 };
   if total < 34 || total > PLO_MAX || !blk_read(&mut dev, 1, &mut sec) || get_u64(sec, 0) != GPT_SIG {
     return none;
@@ -912,7 +921,7 @@ fn gpt_find(dev: &mut Blk, sec: &mut Bytes, total: u64) -> Part
       invariant j <= 4 && blk_ok(dev) && blen(sec) == SECTOR && part_ok(r, total) && r.gpt
     {
       let o = j * 128;
-      if i + j < count && get_u64(sec, o) == BASTIOS_PART_LO && get_u64(sec, o + 8) == BASTIOS_PART_HI {
+      if i + j < count && get_u64(sec, o) == lo && get_u64(sec, o + 8) == BASTIOS_PART_HI {
         let first = get_u64(sec, o + 32);
         let last = get_u64(sec, o + 40);
         if first >= 34 && first % BSECT == 0 && first <= last && last < total {
@@ -924,6 +933,29 @@ fn gpt_find(dev: &mut Blk, sec: &mut Bytes, total: u64) -> Part
     i = i + 4;
   }
   return r;
+}
+
+const PART_KINDS: u64 = 3;            // disk_part's partitions: system slot a, system slot b, the boot state
+
+/// Finds the disk's system slot a (kind 0) or b (1) or its boot state (2),
+/// which the installer makes beside the file system (docs/updating.md). Their
+/// types are the BastiOS type with 1 + kind added to its first field. Queued
+/// writes reach the disk first, because the commands here do not go through
+/// the queue. Not found on a disk without a BastiOS partition in a GPT.
+fn disk_part(d: &mut DiskFs, kind: u64) -> Part
+  requires disk_ok(d) && kind < PART_KINDS
+  ensures disk_ok(d) && (result.found ==> result.plo % BSECT == 0 && result.plo <= PLO_MAX && result.n <= PLO_MAX)
+{
+  if d.plo == 0 || d.raw {
+    return Part { found: false, gpt: false, plo: 0, n: 0 };
+  }
+  disk_drain(&mut d);
+  let total = blk_sectors(d.dev);
+  let p = gpt_find_type(&mut d.dev, &mut d.sec, total, BASTIOS_PART_LO + 1 + kind);
+  if p.found && (total > PLO_MAX || p.plo + p.n > d.plo) {
+    return Part { found: false, gpt: true, plo: 0, n: 0 };     // it may not reach into the file system
+  }
+  return p;
 }
 
 const GPT_ENTS: u64 = 16384;          // a GPT's entry array at most: 128 entries of 128 bytes
