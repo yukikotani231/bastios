@@ -442,9 +442,9 @@ fn lx_xattr_call(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64, d: u6
     }
   } else if call == 2 {
     r = xa_list(&mut k, pid, h, b, c);
-  } else if call == 0 && form == 2 && handle_ro(&mut k, h) {
+  } else if call == 0 && form == 2 && fd_ro(&mut k, pid, a, h) {
     r = EROFS;
-  } else if call == 3 && form == 2 && handle_ro(&mut k, h) {
+  } else if call == 3 && form == 2 && fd_ro(&mut k, pid, a, h) {
     r = EROFS;
   } else {
     let mut nm = balloc(XA_NAME);

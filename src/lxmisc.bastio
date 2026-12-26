@@ -428,7 +428,7 @@ fn fd_set_meta(k: &mut Kernel, pid: u64, fd: u64, mode: u64, mtime: u64) -> u64
   if f == HFILES {
     return 0;                               // a pipe, socket or device: nothing kept
   }
-  if f != NO_RESULT && handle_ro(&mut k, f) {
+  if f != NO_RESULT && fd_ro(&mut k, pid, fd, f) {
     return EROFS;                           // before the owner, as on Linux
   }
   return set_meta(&mut k, pid, f, mode, mtime, false);
@@ -909,6 +909,8 @@ fn lx_meta_call(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64, r10: u
       let d = fd_look(k, pid, a);
       if d.kind == K_BAD {
         r = EBADF;
+      } else if d.kind == K_FILE && fd_ro(&mut k, pid, a, vfs_row_file(k.fs, d.x)) {
+        r = EROFS;
       } else if d.kind == K_FILE {
         r = set_times(&mut k, pid, vfs_row_file(k.fs, d.x), c, TIMES_TIMESPEC);
       }
@@ -1102,7 +1104,7 @@ fn lx_fd_misc(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64) -> u64
     let d = fd_look(k, pid, a);
     if d.kind == K_PIPE_R || d.kind == K_PIPE_W || d.kind == K_SOCK {
       r = chown_own_fd(&mut k, pid, b, c);
-    } else if f != NO_RESULT && handle_ro(&mut k, f) {
+    } else if f != NO_RESULT && fd_ro(&mut k, pid, a, f) {
       r = EROFS;
     } else {
       r = chown_handle(&mut k, pid, f, b, c);

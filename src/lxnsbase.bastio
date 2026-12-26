@@ -39,6 +39,16 @@ const ME_MASTER: u64 = 6;                 // the peer group it is a slave of (0:
 const ME_UNB: u64 = 7;                    // 1 if it is unbindable
 const ME_MARK: u64 = 8;                   // scratch: 1 for a mount that receives the event being propagated
 
+const ME_LOCK: u64 = 9;                   // LK_*: what a process of a less privileged user namespace may not undo
+const ME_OUNS: u64 = 10;                  // overlay: the user namespace of the process that mounted it (0: the first), src/lxns.bastio
+
+// A mount that a mount namespace got from one of another owner is locked, as
+// Linux's MNT_LOCKED: it hides what is below it, so it is not unmounted
+// (LK_MOUNT) and its restrictions stay (the other bits are the statfs flags
+// ST_RDONLY, ST_NOSUID, ST_NODEV and ST_NOEXEC, times 2).
+const LK_MOUNT: u64 = 1;
+const LK_ATTRS: u64 = 30;
+
 const MT_RO: u64 = 16;                    // flags: read-only
 const MT_OWN: u64 = 32;                   // flags: the source is an in-memory directory made for the mount
 const MT_NOSUID: u64 = 64;                // flags: the mount's attributes, as the statfs flag (ST_*) times 32

@@ -664,7 +664,7 @@ fn lx_sendto(k: &mut Kernel, pid: u64, fd: u64, buf: u64, n: u64, addr: u64, ale
   }
   let q = nl_of(k, pid, fd);
   if q < NLS {
-    return nl_send(&mut k, pid, q, buf, n);
+    return nl_send(&mut k, pid, q, fd_ofd(k, pid, fd), addr, buf, n);
   }
   let d = udp_dest(&mut k, pid, fd, addr, alen);
   if d.err != 0 {

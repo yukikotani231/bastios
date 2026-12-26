@@ -1141,6 +1141,7 @@ fn lx_open(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, flags: u64, mode: u6
       }
       return ENOENT;
     }
+    lpath_st_set(&mut k, 1);                // read-only: not to be opened again for writing by this descriptor
   }
   let link = flags & LO_PATH != 0 && flags & LO_NOFOLLOW != 0 && n <= XFER && proc_fd(k.procs, k.fs.xfer, n) != NO_RESULT;
   let r = lx_open_n(&mut k, pid, n, flags, mode);
@@ -1155,7 +1156,9 @@ fn lx_open(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, flags: u64, mode: u6
   return r;
 }
 
-/// open of the path in the first n bytes of the transfer buffer.
+/// open of the path in the first n bytes of the transfer buffer, in the
+/// mount the last lookup went through, whose restrictions the description
+/// keeps (ACC_MNT).
 fn lx_open_n(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64) -> u64
   requires kok(k) && pid < NPROC && n <= FNAME_MAX
   ensures kok(k)
@@ -1166,6 +1169,19 @@ fn lx_open_n(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64) -> u64
       return lx_open_fd_link(&mut k, pid, pfd / LXNFD, pfd % LXNFD, flags, mode);
     }
   }
+  let st = lpath_stflags(k);
+  let r = lx_open_named(&mut k, pid, n, flags, mode);
+  if r < LXNFD {
+    fd_mnt_set(&mut k, pid, r, st);
+  }
+  return r;
+}
+
+/// lx_open_n for a path that is not a /proc/PID/fd link.
+fn lx_open_named(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64) -> u64
+  requires kok(k) && pid < NPROC && n <= FNAME_MAX
+  ensures kok(k)
+{
   if flags & LO_TMPFILE != 0 {
     return EOPNOTSUPP;                      // so a program falls back to a named file
   }
@@ -1273,13 +1289,23 @@ fn lx_open_fd_link(k: &mut Kernel, pid: u64, t: u64, tfd: u64, flags: u64, mode:
       i = i + 1;
     }
     dpath_keep(&mut k.dpath, &mut k.dpathx, hd, k.fs.xfer, l);
-    return fd_install(&mut k, pid, hd);
+    let st = fd_mnt(k, t, tfd);
+    let r = fd_install(&mut k, pid, hd);
+    if r < LXNFD {
+      fd_mnt_set(&mut k, pid, r, st);
+    }
+    return r;
   }
   if d.kind == K_FILE {
     let f = vfs_row_file(k.fs, d.x);
     if f != NO_FILE {
+      lpath_st_set(&mut k, fd_mnt(k, t, tfd));   // still in the mount it was opened through
       let nm = vfs_dirent(&mut k.fs, f);
       if nm == 0 && f < NFILES {
+        let e = may_reopen(&mut k, pid, f, flags);
+        if e != 0 {
+          return e;
+        }
         return lx_open_orphan(&mut k, pid, f, flags);   // unlinked while open: no name to open, only the file
       }
       if nm != NO_FILE && nm <= FNAME_MAX && nm <= XBUF {
@@ -1332,6 +1358,32 @@ fn lx_open_fd_link(k: &mut Kernel, pid: u64, t: u64, tfd: u64, flags: u64, mode:
     return fd_install(&mut k, pid, hp);
   }
   return ENXIO;
+}
+
+/// May process pid open file node f, which has no name, with flags? 0 or
+/// -errno: what lx_open_named asks of a file with one.
+fn may_reopen(k: &mut Kernel, pid: u64, f: u64, flags: u64) -> u64
+  requires kok(k) && pid < NPROC && f < NFILES
+  ensures kok(k)
+{
+  if flags & LO_PATH != 0 {
+    return 0;
+  }
+  let mut want = 0;
+  if flags % 4 != LO_WRONLY {
+    want = MAY_R;
+  }
+  if flags % 4 != 0 || flags & LO_TRUNC != 0 {
+    if lpath_ro(k) {
+      return EROFS;
+    }
+    want = want + MAY_W;
+  }
+  let m = vfs_meta(&mut k.fs, f);
+  if m.ok && !may_meta_k(k, pid, m.mode, m.own, want) {
+    return EACCES;
+  }
+  return 0;
 }
 
 /// open of RAM file node f by itself, for a file that has no name left (a

@@ -609,7 +609,9 @@ fn lx_clone_proc(k: &mut Kernel, mmu: &Mmu, pid: u64, flags: u64, stack: u64, pt
     lx_fd_close_all(&mut k, c, false);      // the copy fork made: the child has the parent's table instead
     fd_join(&mut k, pid, c);
   }
+  let mut was = 0;
   if flags & CLONE_NEWNS != 0 {
+    was = ns_of(k, c);
     let e = ns_unshare(&mut k, c);          // cannot fail: ns_room said so
   }
   if flags & CLONE_NEWNET != 0 {
@@ -617,7 +619,7 @@ fn lx_clone_proc(k: &mut Kernel, mmu: &Mmu, pid: u64, flags: u64, stack: u64, pt
   }
   let e2 = nsk_unshare(&mut k, c, flags & (CLONE_NEWUTS + CLONE_NEWIPC + CLONE_NEWUSER + CLONE_NEWCGROUP));   // nor this: uts_room did (src/lxnsk.bastio)
   if flags & CLONE_NEWNS != 0 {
-    mntns_own(&mut k, c);                   // after the user namespace, if the same call made one
+    mntns_own(&mut k, c, was);                   // after the user namespace, if the same call made one
   }
   if flags & CLONE_NEWNET != 0 {
     netns_own(&mut k, c);                   // after the user namespace, if the same call made one
@@ -717,6 +719,7 @@ fn lx_unshare(k: &mut Kernel, pid: u64, flags: u64) -> u64
       return e;
     }
   }
+  let was = ns_of(k, pid);
   if ns & CLONE_NEWNS != 0 {
     let e = ns_unshare(&mut k, pid);        // src/lxns.bastio
     if e != 0 {
@@ -728,7 +731,7 @@ fn lx_unshare(k: &mut Kernel, pid: u64, flags: u64) -> u64
   }
   let e = nsk_unshare(&mut k, pid, ns);     // src/lxnsk.bastio
   if e == 0 && ns & CLONE_NEWNS != 0 {
-    mntns_own(&mut k, pid);
+    mntns_own(&mut k, pid, was);
   }
   if e == 0 && ns & CLONE_NEWNET != 0 {
     netns_own(&mut k, pid);                 // after the user namespace, if the same call made one

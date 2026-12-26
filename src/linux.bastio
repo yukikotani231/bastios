@@ -3153,6 +3153,9 @@ fn lx_mmap_core(k: &mut Kernel, pid: u64, addr: u64, n: u64, prot: u64, flags: u
   if !anon && (mode / O_READ % 2 == 0 || (sh && prot / 2 % 2 == 1 && (mode / O_WRITE % 2 == 0 || mode / O_APPEND % 2 == 1))) {
     return EACCES;
   }
+  if !anon && prot / 4 % 2 == 1 && (fd_mnt(k, pid, fd) / 8 == 1 || vfs_file_mflags(&mut k.fs, f) / 8 % 2 == 1) {
+    return EPERM;                           // a noexec mount
+  }
   if !anon && sh && prot / 2 % 2 == 1 && seal_no_write(&mut k, pid, fd) {
     return EPERM;                           // F_SEAL_WRITE: no new writable shared mapping
   }

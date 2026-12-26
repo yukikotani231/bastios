@@ -1729,6 +1729,20 @@ fn nic_nf_request(c: &mut Nic, q: u64, b: &Bytes, len: u64, admin: bool) -> u64
   }
 }
 
+/// One send to nf_tables is over (nf_abort).
+fn nic_nf_done(c: &mut Nic)
+  requires nic_ok(c)
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => { c = Nic::None; },
+    Nic::Up(mut n) => {
+      nf_abort(&mut n);
+      c = Nic::Up(n);
+    },
+  }
+}
+
 /// The generic netlink messages in b[0..len) sent on socket q: how many
 /// bytes were taken (whole messages).
 fn nic_genl_request(c: &mut Nic, q: u64, b: &Bytes, len: u64, admin: bool) -> u64
@@ -1803,6 +1817,22 @@ fn nic_nl_port(c: &Nic, q: u64) -> u64
         return get(n.nls, q * NL_W + NL_PORT);
       }
       return 0;
+    },
+  }
+}
+
+/// The network namespace socket q was made in, which its requests are for.
+fn nic_nl_ns(c: &Nic, q: u64) -> u64
+  requires nic_ok(c)
+  ensures result <= NNET
+{
+  match c {
+    Nic::None => { return NNET; },
+    Nic::Up(n) => {
+      if q < NLS && get(n.nls, q * NL_W + NL_NS) < NNET {
+        return get(n.nls, q * NL_W + NL_NS);
+      }
+      return NNET;
     },
   }
 }

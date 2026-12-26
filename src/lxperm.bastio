@@ -501,6 +501,45 @@ fn handle_ro(k: &mut Kernel, f: u64) -> bool
   return n != NO_FILE && n != 0 && vfs_ro(&mut k.fs, n);
 }
 
+/// Does descriptor fd of process pid, for handle f (from fd_handle), lie
+/// in a read-only mount, or was it opened through one? Uses the transfer
+/// buffer.
+fn fd_ro(k: &mut Kernel, pid: u64, fd: u64, f: u64) -> bool
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  if f >= HFILES {
+    return false;
+  }
+  return fd_mnt(k, pid, fd) % 2 == 1 || handle_ro(&mut k, f);
+}
+
+/// The statfs flags (ST_RDONLY, ST_NOSUID, ST_NODEV, ST_NOEXEC) of the
+/// mount that descriptor fd of process pid, a file or directory, was opened
+/// through; 0 for anything else.
+fn fd_mnt(k: &Kernel, pid: u64, fd: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures result < 16
+{
+  let h = fd_ofd(k, pid, fd);
+  if h >= OFD_N || (of_get(k.ofd, h, 0) != OF_FILE && of_get(k.ofd, h, 0) != OF_DIR) {
+    return 0;
+  }
+  return of_get(k.ofd, h, OF_ACC) / ACC_MNT % 16;
+}
+
+/// Notes in the description of process pid's descriptor fd, a file or
+/// directory just opened, the statfs flags of the mount it was found in.
+fn fd_mnt_set(k: &mut Kernel, pid: u64, fd: u64, st: u64)
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  let h = fd_ofd(k, pid, fd);
+  if st % 16 != 0 && h < OFD_N && (of_get(k.ofd, h, 0) == OF_FILE || of_get(k.ofd, h, 0) == OF_DIR) {
+    of_set(&mut k.ofd, h, OF_ACC, of_get(k.ofd, h, OF_ACC) % ACC_MNT + st % 16 * ACC_MNT);
+  }
+}
+
 /// fchown on a pipe or a socket, which keeps no owner of its own: it is its
 /// creator's, so a process that is not root may chown it to itself (runc
 /// does that to the pipes it makes for a rootless container).
@@ -561,7 +600,11 @@ fn lx_chown(k: &mut Kernel, pid: u64, dirfd: u64, va: u64, u: u64, g: u64, flags
     return EINVAL;
   }
   if flags & AT_EMPTY_PATH != 0 && user_empty(&mut k, pid, va) {
-    return chown_handle(&mut k, pid, fd_handle(&mut k, pid, dirfd), u, g);
+    let f = fd_handle(&mut k, pid, dirfd);
+    if fd_ro(&mut k, pid, dirfd, f) {
+      return EROFS;
+    }
+    return chown_handle(&mut k, pid, f, u, g);
   }
   return chown_handle(&mut k, pid, meta_target_at(&mut k, pid, dirfd, va, flags & AT_SYMLINK_NOFOLLOW == 0), u, g);
 }

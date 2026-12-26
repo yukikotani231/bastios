@@ -731,6 +731,7 @@ const ACC_CLONE: u64 = 16;            // with ACC_PATH: a detached copy of a dir
 const ACC_PATH: u64 = 8;              // a directory opened O_PATH: a handle for the name only
 const ACC_GONE: u64 = 32;            // a private /proc file of a program that has ended (proc_files_end, src/lxprocfs.bastio)
 const ACC_PRIV: u64 = 64;            // a /proc/PID/uid_map or gid_map opened by a process that may write any map (src/lxuser.bastio)
+const ACC_MNT: u64 = 0x100000;       // times the statfs flags ST_RDONLY (1), ST_NOSUID (2), ST_NODEV (4) and ST_NOEXEC (8) of the mount a file or directory was opened through
 const ACC_LINK: u64 = 4;              // opened O_PATH | O_NOFOLLOW on a /proc/PID/fd link: a handle on the link, not on its file
 const OWN_TYPE: u64 = 4294967296;     // 2^32
 const OF_FREE: u64 = 0;
@@ -858,7 +859,7 @@ fn swap_spill(tx: &mut Buf, a: u64, b: u64)
 }
 
 const MT_N: u64 = 256;                // mounts of mount namespaces, in all (src/lxns.bastio)
-const ME_W: u64 = 9;                  // words per mount
+const ME_W: u64 = 11;                 // words per mount
 // After the mounts, k.mns keeps the other namespaces (src/lxns.bastio):
 // each process's UTS, IPC and PID namespace, the next id of each kind, the
 // host and domain names of UTS namespaces other than the first (whose

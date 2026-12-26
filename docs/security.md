@@ -83,6 +83,9 @@ whoever its mode admits.
 | Other processes | `prlimit64` and `setpriority` change another user's process only as root; `setpgid` moves only a child in the caller's session that has not run `execve`; `readlink` of `/proc/PID/exe`, `cwd`, `root`, `ns/*` and `fd/N` needs the right to look into the process (next line; `EACCES`). | `lx_prlimit`, `src/lxrlimit.bastio`; `lx_setpriority`, `src/lxprio.bastio`; `lx_setpgid`, `src/lxmisc.bastio` |
 | Looking into a process | One rule, Linux's `ptrace_may_access`, for `ptrace`, `process_vm_readv` and `writev`, `pidfd_getfd`, `kcmp`, `perf_event_open` and the `/proc/PID` files that tell of memory, layout, environment and descriptors. The caller needs `CAP_SYS_PTRACE` over the target's user namespace; or its own ids must be all of the target's (real, effective, saved), the target must be dumpable and must hold no capability the caller lacks. A process stops being dumpable when it changes its effective or file-system ids, when it starts as a set-ID program, or by `prctl(PR_SET_DUMPABLE, 0)`; an ordinary `execve` makes it dumpable again. A process under Landlock reaches only processes under the same rules or more. | `pt_may`, `src/lxpidfd.bastio`; `ll_within`, `src/lxlandlock.bastio` |
 | User namespaces | Anyone may make one, as on Linux. Writing `uid_map` and `gid_map` more broadly than one's own id takes privilege of both the writer and the process that opened the file, so a set-user-ID program given the file as its output writes nothing. A process whose threads or whose root directory (`CLONE_FS`) are shared cannot enter a new one. | `um_write`, `src/lxuser.bastio`; `ns_may_join`, `src/lxnsk.bastio` |
+| Mount namespaces | A mount namespace made in a new user namespace gets its mounts locked, as on Linux: its root may not unmount them, move them away, remount them with fewer restrictions (`EPERM`), bind what a mount covers without the cover (`EINVAL`), or reach it with `pivot_root`. A bind mount takes the `ro`, `nosuid`, `nodev` and `noexec` of the mount it is made from. A new `proc` or `sysfs` is refused where a mount hides part of the one in sight. A file or directory descriptor keeps the restrictions of the mount it was opened through, for `fchmod`, `fchown`, `futimens`, the attribute calls, `mmap(PROT_EXEC)` and `/proc/self/fd/N`. A mount point cannot be removed or renamed (`EBUSY`). | `ns_lock`, `me_unlocks`, `ns_may_show`, `src/lxns.bastio`; `fd_ro`, `src/lxperm.bastio` |
+| Overlay mounts | The layers are found with the mounter's own permissions, the upper directory must be the mounter's and in a writable mount, and a file is copied up only if its owner and group have ids in the mounter's user namespace (`EOVERFLOW`) and the upper directory still belongs to it. | `ovl_push`, `ovl_may_in`, `src/lxns.bastio` |
+| Netlink | A request that changes interfaces, addresses, routes, nf_tables, IPsec or WireGuard needs `CAP_NET_ADMIN` over the network namespace of the socket, not of the caller; sent without an address, of the socket's opener too, so a set-user-ID program that inherits a socket lends it nothing. An nf_tables batch without its end message changes nothing. | `nl_admin`, `src/lxnetlink.bastio`; `nf_abort`, `src/nft.bastio` |
 | SysV IPC | message queues, semaphores and shared memory check their mode bits, the group bits for a process whose file-system group or a supplementary group is the set's; `IPC_SET` and `IPC_RMID` are for the owner, the creator or root; `SHM_LOCK` is root's, or the owner's under a nonzero `RLIMIT_MEMLOCK`. | `ipc_may`, `ipc_owner`, `src/lxipc.bastio` |
 | The system | `reboot`, `mount`, `umount2`, `sethostname`, `setdomainname`, `settimeofday`, `clock_settime`, `adjtimex` and `clock_adjtime` (when they change something) are root's; device nodes cannot be made at all. | `src/linux.bastio`, `src/lxmount.bastio`, `src/lxsys.bastio`, `src/lxevent.bastio` |
 | Shared file mappings | `mmap` refuses a writable `MAP_SHARED` mapping of a file opened without write permission, and `mprotect` refuses to make one writable later (`EACCES`). Only a file opened for writing is mapped through the page cache's own pages; from a read-only descriptor, a shared mapping is a copy, so even a mapping `mprotect` cannot see (past the `MAP_N` recorded per process) changes no one else's view of the file. The cost: such a mapping does not see later writes to the file. | `lx_mmap`, `src/linux.bastio`; `map_no_write`, `src/lxmem.bastio` |
@@ -97,8 +100,8 @@ The proofs state some of these as properties of the functions that decide
 them: `native_allowed` proves that a process that is not root gets no
 call past `SYS_KILL`, and `may_bind` that a port below 1024 is bound only
 by root. The rest are checked by tests, not proved: `test/compat/progs/t_cred.c`,
-`t_perm.c`, `t_sysv.c`, `t_isol.c` and `t_privesc.c` drop to nobody and
-try each rule.
+`t_perm.c`, `t_sysv.c`, `t_isol.c`, `t_privesc.c`, `t_mntlock.c` and
+`t_nlpriv.c` drop to nobody and try each rule.
 
 ## Not done
 
@@ -126,7 +129,9 @@ Known gaps, most serious first.
    scope on top of that, and the names in `/proc/PID/fd` can be listed by
    anyone (what they lead to cannot). A process of the machine's root
    keeps its rights over the machine when it enters a user namespace of
-   its own, where Linux takes them away. A tracer cannot
+   its own, where Linux takes them away. `fchmod` and `fchown` on a
+   file of an overlay's lower layer that was opened for reading change the
+   file in the lower layer, where Linux copies it up first. A tracer cannot
    give a tracee a kernel address, a segment or the trap flag: the entry to
    user mode (`boot/boot.S`) takes only the general registers, rip, rsp,
    the arithmetic flags, the trap flag (which a user program may set itself)

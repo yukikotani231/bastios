@@ -1103,6 +1103,29 @@ t_misc: syslog (klogctl) reports a buffer size and reads nothing; an unknown typ
 t_misc: tcgetattr
 t_misc: tcgetpgrp
 t_misc: tcsetattr
+t_mntlock: a mount from outside is not unmounted in a user namespace
+t_mntlock: a mount of its own is, with what came along on it
+t_mntlock: a read-only or nosuid mount from outside stays so
+t_mntlock: a bind of a read-only mount is read-only
+t_mntlock: a bind does not show what a mount from outside hides
+t_mntlock: nor does a clone of the directory
+t_mntlock: nor a layer of an overlay
+t_mntlock: nor the old root after pivot_root
+t_mntlock: a masked /proc is not mounted again whole
+t_mntlock: one that is not masked is mounted
+t_mntlock: mounts in a user namespace do not reach the shared mount outside
+t_mntlock: a tmpfs keeps nosuid, nodev and noexec
+t_mntlock: an overlay does not write into an upper layer of root's
+t_mntlock: an overlay does not copy up a file of root's
+t_mntlock: an upper layer cannot be in a read-only mount
+t_mntlock: a ':' behind a link does not split a layer
+t_mntlock: an overlay writes into an upper layer of its mounter's
+t_mntlock: a descriptor from a read-only mount changes nothing
+t_mntlock: an unlinked file is opened again only as its mode allows
+t_mntlock: a file on a noexec mount is not mapped to run, nor run by descriptor
+t_mntlock: a mount point is not removed or renamed
+t_mntlock: a process under Landlock does not change mounts
+t_mntlock: nor exchange files it may not remove
 t_more: FIONREAD on a pipe
 t_more: O_NONBLOCK by fcntl on a listening socket
 t_more: a full nonblocking pipe is EAGAIN
@@ -1332,6 +1355,14 @@ t_nft: reject answers at once instead of dropping
 t_nft: stale references: a set a rule uses cannot go, and a vanished jump target is skipped
 t_nft: the rule's counter counted the dropped packets
 t_nft: the table, the chain and the rules are listed
+t_nlpriv: a socket from outside does not change the network outside
+t_nlpriv: one made in a network namespace changes that
+t_nlpriv: not for a process in a user namespace below its owner
+t_nlpriv: a veth's peer is not made in a namespace outside
+t_nlpriv: nor a link moved there
+t_nlpriv: a set-user-ID program does not write requests for its caller
+t_nlpriv: root writes requests
+t_nlpriv: an nf_tables batch that one send does not end is undone
 t_nsioctl: NS_GET_NSTYPE answers on every namespace link in a chroot with its own proc
 t_nsioctl: NS_GET_NSTYPE answers on every namespace link of every process
 t_nsioctl: a PID namespace made inside another has that one as its parent

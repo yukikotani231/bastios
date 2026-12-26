@@ -496,7 +496,7 @@ fn fd_src(k: &mut Kernel, pid: u64, fd: u64) -> Src
   ensures kok(k)
 {
   let none = Src { file: false, prog: NPROGS, f: 0, size: 0 };
-  lpath_nosuid(&mut k);
+  lpath_st_set(&mut k, fd_mnt(k, pid, fd));   // the mount it was opened through
   let d = fd_look(k, pid, fd);
   if d.kind == K_BAD {
     k.perr = EBADF;
@@ -511,7 +511,7 @@ fn fd_src(k: &mut Kernel, pid: u64, fd: u64) -> Src
   if !m.ok || !may_meta(k.procs, pid, m.mode, m.own, MAY_X) {
     return none;
   }
-  if vfs_file_mflags(&mut k.fs, f) / 8 % 2 == 1 {
+  if vfs_file_mflags(&mut k.fs, f) / 8 % 2 == 1 || lpath_stflags(k) / 8 % 2 == 1 {
     return none;                            // a noexec mount (k.perr is EACCES)
   }
   let size = vfs_size(&mut k.fs, f);

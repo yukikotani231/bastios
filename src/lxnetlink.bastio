@@ -160,6 +160,9 @@ fn nl_socket(k: &mut Kernel, pid: u64, kind: u64, proto: u64) -> u64
     return ENFILE;
   }
   of_set(&mut k.ofd, h, 3, kind / SOCK_NONBLOCK % 2);
+  if net_admin(k, pid) {
+    of_set(&mut k.ofd, h, OF_ACC, ACC_PRIV);   // nl_admin
+  }
   let fd = fd_install(&mut k, pid, h);
   if fd < LXNFD && kind / SOCK_CLOEXEC % 2 == 1 {
     fd_set_k(&mut k, pid, fd, FD_OFD + h + FD_CLOEXEC);
@@ -275,13 +278,16 @@ fn nl_peer_target(k: &Kernel, pid: u64, len: u64) -> u64
 }
 
 /// send on a netlink socket: the requests in buf[0..n], answered on the
-/// socket. Returns n.
-fn nl_send(k: &mut Kernel, pid: u64, q: u64, buf: u64, n: u64) -> u64
-  requires kok(k) && pid < NPROC
+/// socket, of description h; addr is the destination given, or 0. Returns n.
+fn nl_send(k: &mut Kernel, pid: u64, q: u64, h: u64, addr: u64, buf: u64, n: u64) -> u64
+  requires kok(k) && pid < NPROC && q < NLS
   ensures kok(k)
 {
+  let may = nl_admin(k, pid, q, h, addr);
   if nic_nl_proto(k.nic, q) == NETLINK_NETFILTER {
-    return nf_send(&mut k, pid, q, buf, n);
+    let r = nf_send(&mut k, pid, q, buf, n, may);
+    nic_nf_done(&mut k.nic);
+    return r;
   }
   if nic_nl_proto(k.nic, q) == NETLINK_GENERIC {
     if n > XFER {
@@ -290,7 +296,7 @@ fn nl_send(k: &mut Kernel, pid: u64, q: u64, buf: u64, n: u64) -> u64
     if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, pid, buf, &mut k.fs.xfer, n) != n {
       return EFAULT;
     }
-    nic_genl_request(&mut k.nic, q, k.fs.xfer, n, net_admin(k, pid));
+    nic_genl_request(&mut k.nic, q, k.fs.xfer, n, may);
     return n;
   }
   if nic_nl_proto(k.nic, q) == NETLINK_XFRM {
@@ -300,7 +306,7 @@ fn nl_send(k: &mut Kernel, pid: u64, q: u64, buf: u64, n: u64) -> u64
     if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, pid, buf, &mut k.fs.xfer, n) != n {
       return EFAULT;
     }
-    nic_xfrm_request(&mut k.nic, q, k.fs.xfer, n, net_admin(k, pid));
+    nic_xfrm_request(&mut k.nic, q, k.fs.xfer, n, may);
     return n;
   }
   if n > XFER {
@@ -311,8 +317,10 @@ fn nl_send(k: &mut Kernel, pid: u64, q: u64, buf: u64, n: u64) -> u64
   }
   netns_gc(&mut k);                          // a link whose namespace ended is gone
   let tgt = nl_target(k, pid, n);
-  let admin = net_admin(k, pid);
   let ptgt = nl_peer_target(k, pid, n);
+  // A link goes to, or gets a peer in, another namespace only with the right
+  // over that one too.
+  let admin = may && (tgt >= NNET || net_admin_of(k, pid, tgt)) && (ptgt >= NNET || net_admin_of(k, pid, ptgt));
   nic_nl_request(&mut k.nic, q, k.fs.xfer, n, tgt, ptgt, admin);
   return n;
 }
@@ -320,11 +328,10 @@ fn nl_send(k: &mut Kernel, pid: u64, q: u64, buf: u64, n: u64) -> u64
 /// send on a NETLINK_NETFILTER socket: the nf_tables messages in buf[0..n].
 /// A request is read in pieces of XFER bytes, each of whole messages, so a
 /// batch can be longer than that; one message cannot.
-fn nf_send(k: &mut Kernel, pid: u64, q: u64, buf: u64, n: u64) -> u64
+fn nf_send(k: &mut Kernel, pid: u64, q: u64, buf: u64, n: u64, admin: bool) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
-  let admin = net_admin(k, pid);
   let mut at = 0;
   while at < n
     invariant kok(k) && at <= n && pid < NPROC
@@ -346,19 +353,38 @@ fn nf_send(k: &mut Kernel, pid: u64, q: u64, buf: u64, n: u64) -> u64
   return n;
 }
 
-/// Whether process pid may configure its network namespace (CAP_NET_ADMIN):
-/// as root does, or as the root of a user namespace does in a network
-/// namespace that user namespace made, never in the first one and never in
-/// one made by another user namespace.
+/// Whether process pid may configure its network namespace (net_admin_of).
 fn net_admin(k: &Kernel, pid: u64) -> bool
+  requires kok(k) && pid < NPROC
+{
+  return net_admin_of(k, pid, net_ns(k, pid));
+}
+
+/// Whether process pid may configure network namespace s (CAP_NET_ADMIN over
+/// it): as root does, or as the root of the user namespace that made it (or
+/// of one around that) does; never the first one.
+fn net_admin_of(k: &Kernel, pid: u64, s: u64) -> bool
   requires kok(k) && pid < NPROC
 {
   if cap_has(k, pid, CAP_NET_ADMIN) {
     return true;
   }
-  let s = pget(k.procs, pid, F_NETNS);
-  let u = nsk_of(k, NSK_USER, pid);
-  return s != 0 && u != 0 && nic_ns_owner(k.nic, s) == u && ns_cap(k, pid, CAP_NET_ADMIN);
+  return s != 0 && s < NNET && ns_cap_over(k, pid, nic_ns_owner(k.nic, s), CAP_NET_ADMIN);
+}
+
+/// Whether what process pid sends on netlink socket q (of description h)
+/// may change things: it needs the right over the namespace the socket is
+/// in, which may not be the one the process is in now. With no destination
+/// (addr 0), as write does it, the process that opened the socket must have
+/// had it as well: a set-user-ID program does not know that its output is a
+/// netlink socket. Linux's netlink_ns_capable.
+fn nl_admin(k: &Kernel, pid: u64, q: u64, h: u64, addr: u64) -> bool
+  requires kok(k) && pid < NPROC && q < NLS
+{
+  if addr == 0 && (h >= OFD_N || of_get(k.ofd, h, OF_ACC) & ACC_PRIV == 0) {
+    return false;
+  }
+  return net_admin_of(k, pid, nic_nl_ns(k.nic, q));
 }
 
 /// recv on a netlink socket: whole answers, up to n bytes; the source
@@ -468,7 +494,7 @@ fn nl_join(k: &mut Kernel, pid: u64, q: u64, groups: u64) -> u64
   requires kok(k) && pid < NPROC && q < NLS
   ensures kok(k)
 {
-  if groups != 0 && nic_nl_proto(k.nic, q) == NETLINK_XFRM && !net_admin(k, pid) {
+  if groups != 0 && nic_nl_proto(k.nic, q) == NETLINK_XFRM && !net_admin_of(k, pid, nic_nl_ns(k.nic, q)) {
     return EPERM;
   }
   nic_nl_set_groups(&mut k.nic, q, groups);
