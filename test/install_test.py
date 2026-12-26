@@ -2,7 +2,7 @@
 """Installs BastiOS from build/bastios-installer.iso (make installer) onto a
 blank disk in QEMU, then boots the disk alone, and checks the new system.
 
-    install_test.py [bios|uefi] [virtio|nvme|ahci] [KEEP_DISK.img]
+    install_test.py [bios|uefi] [virtio|nvme|ahci|sd|emmc] [KEEP_DISK.img]
 
 The installer is driven over the serial line as a person would drive it:
 the Limine menu starts it by default, it asks for `erase`, and at the end
@@ -25,7 +25,7 @@ LOG = open(os.environ["INSTALL_LOG"], "ab") if os.environ.get("INSTALL_LOG") els
 
 args = sys.argv[1:]
 firmware = args.pop(0) if args and args[0] in ("bios", "uefi") else "bios"
-bus = args.pop(0) if args and args[0] in ("virtio", "nvme", "ahci") else "virtio"
+bus = args.pop(0) if args and args[0] in ("virtio", "nvme", "ahci", "sd", "emmc") else "virtio"
 keep = args.pop(0) if args else None
 
 if not shutil.which("qemu-system-x86_64"):
@@ -64,6 +64,9 @@ def machine(cd):
         devs += ["-device", "nvme,serial=bastios,drive=vd,bootindex=1"]
     elif bus == "ahci":
         devs += ["-device", "ahci,id=ahci", "-device", "ide-hd,drive=vd,bus=ahci.0,bootindex=1"]
+    elif bus in ("sd", "emmc"):
+        # No bootindex: neither card has the property, and the firmware tries it anyway.
+        devs += ["-device", "sdhci-pci", "-device", ("sd-card" if bus == "sd" else "emmc") + ",drive=vd"]
     else:
         devs += ["-device", "virtio-blk-pci,drive=vd,bootindex=1"]
     if cd:
