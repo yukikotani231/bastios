@@ -211,7 +211,7 @@ fn perf_open(k: &mut Kernel, pid: u64, attr: u64, tpid: u64, cpu: u64, group: u6
   if t >= NPROC {
     return ESRCH;
   }
-  if tgid(k.procs, t) != tgid(k.procs, pid) && !cred_root(k.procs, pid) && !same_ids(k.procs, pid, t) {
+  if !pt_may(k, pid, t) {
     return EACCES;
   }
   let mut ce = false;

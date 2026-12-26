@@ -156,6 +156,16 @@ fn tcp_pick_port(c: &mut Nic, ns: u64) -> u64
   }
 }
 
+/// The table of connections keeps its last eighth for root (grant): is new
+/// connection t, of the process whose call is being handled, in it?
+fn tcp_spare(k: &mut Kernel, t: u64) -> bool
+  requires kok(k)
+  ensures kok(k)
+{
+  let cap = tcp_grow(&mut k.nic, t);
+  return t < cap && grant(k, t, cap) >= cap;
+}
+
 /// listen(fd, backlog): the kernel listener on the bound port.
 fn lx_listen(k: &mut Kernel, pid: u64, fd: u64) -> u64
   requires kok(k) && pid < NPROC
@@ -174,6 +184,10 @@ fn lx_listen(k: &mut Kernel, pid: u64, fd: u64) -> u64
   let t = tcp_listen(&mut k.nic, net_ns(k, pid), tk.port, ofd_fam(k, tk.h), sock_flag(k, tk.h, SOF_REUSEPORT));    // port 0: an ephemeral one
   if t >= TCBS {
     return EADDRINUSE;
+  }
+  if tcp_spare(&mut k, t) {
+    tcp_close(&mut k.nic, t);
+    return ENOBUFS;
   }
   of_set(&mut k.ofd, tk.h, 2, t);
   of_set(&mut k.ofd, tk.h, 3, tm_word(tk.nb, tcp_local_port(k.nic, t), TM_LISTEN));
@@ -268,6 +282,10 @@ fn lx_tcp_connect(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u6
     t = tcp_connect(&mut k.nic, net_ns(k, pid), sin.ip, nic_dns_port(k.nic, net_ns(k, pid), sin.ip, sin.port), cfam);
     if t >= TCBS {
       return ENETUNREACH;
+    }
+    if tcp_spare(&mut k, t) {
+      tcp_close(&mut k.nic, t);
+      return ENOBUFS;
     }
     of_set(&mut k.ofd, tk.h, 2, t);
     of_set(&mut k.ofd, tk.h, 3, tm_word(tk.nb, 0, TM_CONN));

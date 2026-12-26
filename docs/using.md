@@ -81,6 +81,11 @@ ls: can't open '/root': Permission denied
 $ exit
 ```
 
+The screen (`/dev/fb0`), the keyboard's and mouse's events, the sound card and
+the serial port are for root and the groups `video`, `input`, `audio` and
+`dialout`. To run `bwm` or play sound as alice, add alice to them:
+`addgroup alice video; addgroup alice input; addgroup alice audio`.
+
 File permissions, `su`, set-user-ID programs and the rest are described in [security.md](security.md). The user database (`/etc/passwd`, `/etc/shadow`, `/etc/group`) and home directories are in memory for now, so users and passwords last until power off.
 
 ## 4. Network

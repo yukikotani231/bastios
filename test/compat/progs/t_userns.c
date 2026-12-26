@@ -201,7 +201,10 @@ static char pivot_dir[256];
 static int fdlink_after_pivot(void) {
     int pd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
     if (pd < 0 || mount(pivot_dir, pivot_dir, 0, MS_BIND | MS_REC, 0) != 0) return 0;
-    if (chdir(pivot_dir) != 0 || syscall(SYS_pivot_root, ".", ".") != 0) return 0;
+    if (chdir(pivot_dir) != 0) return 0;
+    mkdir("proc", 0755);                     /* while the old /proc is in sight: without one, a new one is refused */
+    if (mount("proc", "proc", "proc", 0, 0) != 0) { printf("proc %d\n", errno); return 0; }
+    if (syscall(SYS_pivot_root, ".", ".") != 0) return 0;
     if (umount2(".", MNT_DETACH) != 0 || chdir("/") != 0) return 0;
     mkdir("/m", 0755);
     mkdir("/b", 0755);
@@ -227,8 +230,6 @@ static int fdlink_after_pivot(void) {
         }
     }
     /* Mounting on a file through its descriptor (runc's way to bind devices into a container) */
-    mkdir("/proc", 0755);
-    if (mount("proc", "/proc", "proc", 0, 0) != 0) return 0;
     int tf = open("/m/f2", O_PATH | O_CLOEXEC);
     char tp[64];
     snprintf(tp, sizeof tp, "/proc/self/fd/%d", tf);

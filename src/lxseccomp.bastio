@@ -226,6 +226,7 @@ fn sc_alloc(k: &mut Kernel, n: u64) -> u64
     }
     f = f + 1;
   }
+  free = grant(k, free, SC_N);
   if free >= SC_N {
     return SC_N;
   }

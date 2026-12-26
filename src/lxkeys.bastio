@@ -383,7 +383,7 @@ fn kfree_slot(k: &Kernel) -> u64
     invariant s <= KEY_N && kok(k)
   {
     if kr(k, s, 0) == 0 {
-      return s;
+      return grant(k, s, KEY_N);
     }
     s = s + 1;
   }
@@ -928,7 +928,7 @@ fn kpay_free(k: &Kernel) -> u64
       s = s + 1;
     }
     if !used {
-      return p;
+      return grant(k, p, KP_N);
     }
     p = p + 1;
   }

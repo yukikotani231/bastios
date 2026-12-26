@@ -247,13 +247,13 @@ fn lx_getgroups(k: &mut Kernel, pid: u64, size: u64, list: u64) -> u64
   return n;
 }
 
-/// setgroups(size, list), for root: NGROUPS_KEPT at most (EINVAL for
+/// setgroups(size, list), for CAP_SETGID: NGROUPS_KEPT at most (EINVAL for
 /// more; Linux takes up to NGROUPS_MAX, 65536).
 fn lx_setgroups(k: &mut Kernel, pid: u64, size: u64, list: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
-  if !cred_root(k.procs, pid) && !ns_cap(k, pid, CAP_SETGID) {
+  if !ns_cap(k, pid, CAP_SETGID) {
     return EPERM;
   }
   let us = usr_slot_of(k, pid);
@@ -314,7 +314,9 @@ fn cred_in(k: &Kernel, pid: u64, g: u64, a: u64) -> u64
 
 /// System call n of process pid, with its first three arguments. In a user
 /// namespace the ids go through its maps (src/lxuser.bastio), and its
-/// mapped root may change them to mapped ones.
+/// mapped root may change them to mapped ones. A process whose effective or
+/// file-system ids change stops being dumpable and loses its parent-death
+/// signal: it may still hold what the old ids gave it.
 fn lx_cred_call(k: &mut Kernel, pid: u64, n: u64, a0: u64, b0: u64, c0: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
@@ -325,12 +327,16 @@ fn lx_cred_call(k: &mut Kernel, pid: u64, n: u64, a0: u64, b0: u64, c0: u64) -> 
       || n == LX_GETRESGID || n == LX_SETFSGID {
     g = 1;
   }
-  let mut root = cred_root(k.procs, pid);
-  if !root && g == 0 {
+  let mut root = false;                     // may set any id
+  if g == 0 {
     root = ns_cap(k, pid, CAP_SETUID);
-  } else if !root {
+  } else {
     root = ns_cap(k, pid, CAP_SETGID);
   }
+  let eu = id_get(k.procs, pid, F_UID, true);
+  let eg = id_get(k.procs, pid, F_GID, true);
+  let fu = id_get(k.procs, pid, F_SUID, true);
+  let fg = id_get(k.procs, pid, F_SGID, true);
   let a = cred_in(k, pid, g, a0);
   let b = cred_in(k, pid, g, b0);
   let c = cred_in(k, pid, g, c0);
@@ -376,6 +382,11 @@ fn lx_cred_call(k: &mut Kernel, pid: u64, n: u64, a0: u64, b0: u64, c0: u64) -> 
     r = get_res_id(&mut k, pid, 1, F_GID, F_SGID, a0, b0, c0);
   } else if n == LX_SETGROUPS {
     r = lx_setgroups(&mut k, pid, a0, b0);
+  }
+  if id_get(k.procs, pid, F_UID, true) != eu || id_get(k.procs, pid, F_GID, true) != eg
+     || id_get(k.procs, pid, F_SUID, true) != fu || id_get(k.procs, pid, F_SGID, true) != fg {
+    pr_dump_set(&mut k, pid, false);        // src/lxprctl.bastio
+    pr_no_death(&mut k, pid);
   }
   ret(&mut k.procs, pid, r);
   return KEEP;

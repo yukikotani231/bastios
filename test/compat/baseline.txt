@@ -401,6 +401,29 @@ t_devnode: the bound node stats as the device
 t_devnode: the node opens and writes like /dev/null
 t_devnode: the node stats as a character device
 t_devnode: unshare a mount namespace
+t_devperm: a sysctl opened for reading takes no write from nobody
+t_devperm: nor from root
+t_devperm: nor does /proc/self/mem
+t_devperm: a device gives the access its open asked for
+t_devperm: an O_PATH descriptor of a device cannot be read, written or set
+t_devperm: null, zero, full and random are everyone's
+t_devperm: the console, keyboard, screen, sound and clock are not
+t_devperm: a terminal belongs to whoever made it
+t_devperm: others do not open it
+t_devperm: nor change its mode or owner
+t_devperm: a mode that lets others write does not let them read
+t_devperm: root gives it to a user, as an SSH server does
+t_devperm: a user's terminal is the user's
+t_devperm: a terminal's foreground group is one of its session's
+t_devperm: so its ^C kills nobody else's process
+t_devperm: nobody takes a terminal from the session that has it
+t_devperm: the terminal is free once its session's leader ended
+t_devperm: a session without a terminal has no /dev/tty
+t_devperm: a read-only /proc/sys is not written
+t_devperm: nor a read-only /sys/fs/cgroup
+t_devperm: root without capabilities changes no owner, id or process
+t_devperm: attributes are as private as their file, trusted ones root's
+t_devperm: and security ones are not for a file's owner to set
 t_dir: chdir
 t_dir: chdir ..
 t_dir: create file in directory
@@ -601,6 +624,13 @@ t_esp: without IPsec the datagram is echoed
   + t_espudp: the same kind of packet as plain ESP (protocol 50) is not taken by an association that wants UDP
   + t_espudp: with a bit of the ciphertext changed it is not
   + t_espudp: without IPsec the datagram is echoed
+t_exitsig: clone's caller gets the exit signal it chose
+t_exitsig: the parent of a sibling (CLONE_PARENT) gets SIGCHLD
+t_exitsig: a child that runs a new program ends with SIGCHLD
+t_exitsig: a parent that runs a new program gets SIGCHLD
+t_exitsig: a new parent gets SIGCHLD
+t_exitsig: a PID namespace's init makes no siblings
+t_exitsig: clone3 takes no exit signal for a sibling
 t_fanotify: a child's event comes to its directory
 t_fanotify: the content classes are accepted, both at once are refused, and a permission mask is refused
 t_fanotify: a directory mark with FAN_EVENT_ON_CHILD
@@ -830,6 +860,7 @@ t_ipc: fstat on an open FIFO shows the file lstat shows
 t_ipc: isatty(0)
 t_ipc: mkfifo
 t_ipc: pipe
+t_ipc: a zero-length read of an empty pipe is 0 at once
 t_ipc: pipe across fork
 t_ipc: pipe holds 64 KiB, then EAGAIN
 t_ipc: pipe2
@@ -853,6 +884,10 @@ t_isol: another user's /proc exe, fd and ns links are hidden
 t_isol: loop devices are root's and group disk's
 t_isol: mount and umount2 are root's
 t_isol: native system calls are root's
+t_isol: not of a root with a root directory of its own
+t_isol: nor in a namespace
+t_isol: nor under a seccomp filter
+t_isol: nor without its capabilities
 t_isol: ports below 1024 are root's
 t_isol: reboot is root's
 t_isol: root binds a port below 1024
@@ -1123,6 +1158,30 @@ t_misc: syslog (klogctl) reports a buffer size and reads nothing; an unknown typ
 t_misc: tcgetattr
 t_misc: tcgetpgrp
 t_misc: tcsetattr
+t_mntlock: a mount from outside is not unmounted in a user namespace
+t_mntlock: a mount of its own is, with what came along on it
+t_mntlock: a read-only or nosuid mount from outside stays so
+t_mntlock: a bind of a read-only mount is read-only
+t_mntlock: a bind does not show what a mount from outside hides
+t_mntlock: nor does a clone of the directory
+t_mntlock: a recursive clone brings the mounts along, still locked
+t_mntlock: nor a layer of an overlay
+t_mntlock: nor the old root after pivot_root
+t_mntlock: a masked /proc is not mounted again whole
+t_mntlock: one that is not masked is mounted
+t_mntlock: mounts in a user namespace do not reach the shared mount outside
+t_mntlock: a tmpfs keeps nosuid, nodev and noexec
+t_mntlock: an overlay does not write into an upper layer of root's
+t_mntlock: an overlay does not copy up a file of root's
+t_mntlock: an upper layer cannot be in a read-only mount
+t_mntlock: a ':' behind a link does not split a layer
+t_mntlock: an overlay writes into an upper layer of its mounter's
+t_mntlock: a descriptor from a read-only mount changes nothing
+t_mntlock: an unlinked file is opened again only as its mode allows
+t_mntlock: a file on a noexec mount is not mapped to run, nor run by descriptor
+t_mntlock: a mount point is not removed or renamed
+t_mntlock: a process under Landlock does not change mounts
+t_mntlock: nor exchange files it may not remove
 t_more: FIONREAD on a pipe
 t_more: O_NONBLOCK by fcntl on a listening socket
 t_more: a full nonblocking pipe is EAGAIN
@@ -1352,6 +1411,14 @@ t_nft: reject answers at once instead of dropping
 t_nft: stale references: a set a rule uses cannot go, and a vanished jump target is skipped
 t_nft: the rule's counter counted the dropped packets
 t_nft: the table, the chain and the rules are listed
+t_nlpriv: a socket from outside does not change the network outside
+t_nlpriv: one made in a network namespace changes that
+t_nlpriv: not for a process in a user namespace below its owner
+t_nlpriv: a veth's peer is not made in a namespace outside
+t_nlpriv: nor a link moved there
+t_nlpriv: a set-user-ID program does not write requests for its caller
+t_nlpriv: root writes requests
+t_nlpriv: an nf_tables batch that one send does not end is undone
 t_nsioctl: NS_GET_NSTYPE answers on every namespace link in a chroot with its own proc
 t_nsioctl: NS_GET_NSTYPE answers on every namespace link of every process
 t_nsioctl: a PID namespace made inside another has that one as its parent
@@ -1359,6 +1426,10 @@ t_nsioctl: namespace files have a device of their own (nsfs), shared by all of t
 t_nsioctl: a zombie has no namespace links to open
 t_nsioctl: a thread's directory has namespace links, /proc has none
 t_nsioctl: an inner user namespace's parent is the outer one, seen from outside only
+t_oomcall: read into a page that was not written yet
+t_oomcall: getrandom into a page shared with a child
+t_oomcall: a bad address is still EFAULT
+t_oomcall: so is a futex wait on one, which does not begin to wait
 t_pidapi: clone with CLONE_VM|CLONE_VFORK|CLONE_PIDFD stores a pidfd
 t_pidapi: waitid(P_PIDFD) on it reports the child's status
 t_pidapi: clone3 CLONE_PIDFD and CLONE_PARENT_SETTID at one address is EINVAL
@@ -1510,7 +1581,7 @@ t_nsioctl: the first user namespace is owned by uid 0
 t_nsioctl: the first user namespace owns the first UTS namespace
 t_nsioctl: the owner of a user namespace its creator has no map for is 65534
 t_nsioctl: NS_GET_NSTYPE works on a ns link opened in a chroot
-t_nsioctl: NS_GET_NSTYPE works on an O_PATH descriptor of a ns link
+t_nsioctl: but not on an O_PATH descriptor of a ns link
 t_nsioctl: NS_GET_NSTYPE works on the descriptor NS_GET_USERNS returns
 t_nx: a fork child's copy-on-write stack stays no-execute
 t_nx: a mapping moved by mremap and made executable runs
@@ -1637,6 +1708,38 @@ t_perm: setgroups and getgroups keep supplementary groups
 t_perm: the disk keeps owners
 t_perm: umask applies to new files and directories
 t_perm: without the group, the group's bits do not apply
+t_privesc: a set-user-ID program has its owner's rights
+t_privesc: the same program without the bit has not
+t_privesc: a set-user-ID bit is ignored in a user namespace that does not map the owner
+t_privesc: and in one with no map at all
+t_privesc: su in a user namespace does not become the host's root
+t_privesc: a traced set-user-ID program gains nothing
+t_privesc: unless its tracer is root
+t_privesc: a set-user-ID program that shares its root directory gains nothing
+t_privesc: a file opened on a nosuid mount gains nothing when run by descriptor
+t_privesc: AT_SECURE is set and the ids are right for a set-user-ID program
+t_privesc: AT_SECURE is clear and the ids are right for another
+t_privesc: a set-user-ID program loses the parent-death signal
+t_privesc: another program keeps it
+t_privesc: /proc files opened before a set-user-ID program started do not tell of it
+t_privesc: a set-user-ID program does not write a uid_map that its caller opened
+t_privesc: a user looks into its own process
+t_privesc: but not into root's
+t_privesc: nor into one that is not dumpable
+t_privesc: nor into one that was root's and changed its ids
+t_privesc: nor into a set-user-ID program
+t_privesc: root looks into one that is not dumpable
+t_privesc: root of a user namespace does not look into processes outside
+t_privesc: a process under Landlock does not trace one that is not
+t_privesc: a user traces a process in a user namespace it made
+t_privesc: unless that was not dumpable when it went there
+t_privesc: PR_SET_DUMPABLE is kept and inherited
+t_privesc: changing ids clears dumpable
+t_privesc: execve sets it again
+t_privesc: but not for a set-user-ID program
+t_privesc: a threaded process cannot unshare its user namespace
+t_privesc: a new user namespace cannot share the root directory
+t_privesc: unsharing the user namespace unshares the root directory
 t_proc: /proc/PID/cwd and root are links: the working directory, and /
 t_proc: /proc/PID/stat of an ended process is ESRCH
 t_proc: /proc/self/environ holds the environment execve passed
@@ -1968,6 +2071,17 @@ t_rtnlev: the socket in both groups heard the rest
 t_rtnlev: a socket in no group heard nothing at all
 t_rtnlev: another namespace makes a pair
 t_rtnlev: it is not reported here
+t_scmgc: two descriptors, a bad control buffer: closed
+t_scmgc: a datagram into bad buffers is EFAULT
+t_scmgc:   and its descriptor is closed
+t_scmgc: sent to a connection not accepted: open
+t_scmgc:   closed with the listener
+t_scmgc: a socket sent over itself: closed
+t_scmgc: two sockets sent over each other: closed
+t_scmgc: a listener sent to a connection it has not accepted: closed
+t_scmgc: a chain that can still be received: open
+t_scmgc:   and received
+t_scmgc: 600 such sockets, one after another
 t_sig2: 24 processes at once
 t_sig2: sigqueue carries a 64-bit sigval whole
 t_sig2: SA_ONSTACK runs on the alternate stack
@@ -2117,6 +2231,26 @@ t_sock2: 56 or more AF_UNIX socketpairs at once, each with its own byte; the 65t
 t_sock2: at least 28 AF_UNIX listeners, each accepting a connection; the 33rd is refused
 t_sock2: 24 bound AF_UNIX datagram sockets send around a ring and name their senders
 t_sock2: a seqpacket message sent from three buffers with a descriptor comes in whole over two, as Firefox's sandbox asks for files
+t_spare: RLIMIT_NPROC counts threads, spawn and fork
+t_spare: seccomp filters
+t_spare: open files
+t_spare: processes
+t_spare: socket pairs
+t_spare: socket names
+t_spare: pseudo-terminals
+t_spare: epoll instances
+t_spare: timers
+t_spare: inotify instances
+t_spare: io_uring rings
+t_spare: hash sockets
+t_spare: netlink sockets
+t_spare: UDP sockets
+t_spare: TCP listeners
+t_spare: semaphore sets
+t_spare: keys
+t_spare: Landlock rulesets
+t_spare: user namespaces
+t_spare: network namespaces
 t_statmount: MNT_BASIC alone leaves out the strings
 t_statmount: a small buffer is EOVERFLOW
 t_statmount: an unknown mount is ENOENT

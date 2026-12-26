@@ -18,11 +18,18 @@
 //
 // A thread group is counted where its address space lives (cg_resident):
 // the row of the member whose call was handled last, and while a thread of
-// it runs on a processor, the last count that could be taken.
+// it runs on a processor, the last count that could be taken. That count may
+// be from before it took its memory, so the choice of a victim first waits,
+// for a fifth of a second at most, until every process another processor runs
+// has left it once and been counted (oom_unsure). Without this a shell was
+// killed for the memory of a program that had just taken it all.
 //
 // What this does not do: kill for memory the kernel itself holds (its heap
 // is separate and a shortage there still halts, src/proc.bastio), or for a
-// system call that finds no page (that call returns ENOMEM, as before).
+// system call that finds no page for something it makes (that call returns
+// ENOMEM, as before). One that finds no page for the caller's own buffer,
+// which has not been written yet or is still shared after a fork, does what
+// the fault would (oom_call).
 //
 // What is trusted: nothing new. The victim is ended by the signal path every
 // SIGKILL takes.
@@ -34,6 +41,9 @@ const OOM_NONE: u64 = 0;                // not out of memory: the fault is an or
 const OOM_RETRY: u64 = 1;               // memory came back (reclaim or a victim died): run the instruction again
 const OOM_WAIT: u64 = 2;                // a victim is dying: let others run, then try again
 const OOM_SELF: u64 = 3;                // the faulting process is the victim: it ends now
+
+const OOM_COUNT_NS: u64 = 200000000;    // how long the choice of a victim waits for the processes other processors run (oom_unsure)
+const OOM_STALE_NS: u64 = 10000000000;  // a shortage that began longer ago than this is another one
 
 /// Process g's oom_score_adj, -1000 .. 1000, as 1000 + adj (0 .. 2000).
 fn oom_adj1000(k: &Kernel, g: u64) -> u64
@@ -131,6 +141,64 @@ fn oom_victim(k: &mut Kernel) -> u64
   return v;
 }
 
+/// Is there a candidate whose pages could not be counted since memory ran
+/// out (at t0)? Its space is on another processor, and the last count says
+/// nothing of what it took since: it may hold all of it.
+fn oom_uncounted(k: &mut Kernel, t0: u64) -> bool
+  requires kok(k)
+  ensures kok(k)
+{
+  let mut q = 2;
+  while q < NPROC
+    invariant 2 <= q && q <= NPROC && kok(k)
+  {
+    if cg_live(k, q) && tgid(k.procs, q) == q && oom_adj1000(k, q) != 0 && pget(k.procs, q, F_RSST) < t0 {
+      cg_resident(&mut k, q);
+      if pget(k.procs, q, F_RSST) < t0 && oom_on_cpu(k, q) {
+        return true;
+      }
+    }
+    q = q + 1;
+  }
+  return false;
+}
+
+/// Does a processor run a thread of the group led by g?
+fn oom_on_cpu(k: &Kernel, g: u64) -> bool
+  requires kok(k) && g < NPROC
+{
+  let mut q = 1;
+  while q < NPROC
+    invariant 1 <= q && q <= NPROC && kok(k)
+  {
+    if state(k.procs, q) == RUNNING && tgid(k.procs, q) == g {
+      return true;
+    }
+    q = q + 1;
+  }
+  return false;
+}
+
+/// Should the choice of a victim wait until the processes other processors
+/// run have been counted? For OOM_COUNT_NS at most: one that never leaves
+/// its processor is then judged by its last count.
+fn oom_unsure(k: &mut Kernel) -> bool
+  requires kok(k)
+  ensures kok(k)
+{
+  let now = sat_add(k.ns, 1);
+  let mut t0 = pget(k.procs, 0, F_RSST);
+  if t0 == 0 || t0 > now || now - t0 > OOM_STALE_NS {
+    t0 = now;
+    pset(&mut k.procs, 0, F_RSST, t0);
+  }
+  if now - t0 < OOM_COUNT_NS && oom_uncounted(&mut k, t0) {
+    return true;
+  }
+  pset(&mut k.procs, 0, F_RSST, 0);
+  return false;
+}
+
 /// Says on the console whom the kernel kills for memory.
 fn oom_report(con: &mut Con, k: &mut Kernel, v: u64, score: u64)
   requires con_ok(con) && kok(k) && v < NPROC
@@ -171,6 +239,32 @@ fn oom_kill(k: &mut Kernel, v: u64)
   }
 }
 
+/// Whether call n does nothing when it answers EFAULT, so it can be made
+/// again: the reads and writes, the sends and receives, and the questions.
+fn oom_again(n: u64) -> bool {
+  return n == LX_READ || n == LX_WRITE || n == LX_PREAD64 || n == LX_PWRITE64 || n == LX_READV || n == LX_WRITEV
+    || n == LX_PREADV || n == LX_PWRITEV || n == LX_PREADV2 || n == LX_PWRITEV2 || n == LX_SENDTO || n == LX_RECVFROM
+    || n == LX_STAT || n == LX_FSTAT || n == LX_LSTAT || n == LX_NEWFSTATAT || n == LX_STATX || n == LX_STATFS || n == LX_FSTATFS
+    || n == LX_POLL || n == LX_PPOLL || n == LX_FUTEX || n == LX_GETCWD || n == LX_READLINK || n == LX_READLINKAT
+    || n == LX_GETDENTS || n == LX_GETDENTS64 || n == LX_CLOCK_GETTIME || n == LX_GETTIMEOFDAY || n == LX_GETRANDOM || n == LX_UNAME;
+}
+
+/// Process p's call n is over. If it answered EFAULT with no page free, a
+/// buffer that is the caller's may have had no page to go to: that is no
+/// error of the program's, which a fault on the same page would not see.
+/// Finds memory as oom_fault does, and says whether to make the call again.
+/// (With a bad address the second answer, with a page free, is EFAULT.)
+fn oom_call(k: &mut Kernel, con: &mut Con, p: u64, n: u64) -> bool
+  requires kok(k) && con_ok(con) && 1 <= p && p < NPROC
+  ensures kok(k) && con_ok(con)
+{
+  if pget(k.procs, p, F_REGS + R_RAX) != EFAULT || !oom_again(n) {
+    return false;
+  }
+  let oo = oom_fault(&mut k, &mut con, p, true);
+  return oo == OOM_RETRY || oo == OOM_WAIT;
+}
+
 /// Process p faulted and nothing could map the page. If that is because no
 /// page is free, gives back cached pages, or picks a victim; tells the
 /// caller what to do (OOM_*). It is the fault of a legitimate access only
@@ -196,6 +290,9 @@ fn oom_fault(k: &mut Kernel, con: &mut Con, p: u64, want: bool) -> u64
     return OOM_RETRY;                       // pages went to swap (src/swap.bastio)
   }
   if oom_dying(k) {
+    return OOM_WAIT;
+  }
+  if oom_unsure(&mut k) {
     return OOM_WAIT;
   }
   let v = oom_victim(&mut k);

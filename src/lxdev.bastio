@@ -232,7 +232,42 @@ fn dev_meta(d: u64) -> Meta {
   if d >= DEV_PTM && d < DEV_PTS + PTY_N {
     return Meta { ok: true, mode: S_IFCHR, size: 0, ino: 200 + d - DEV_PTM, mtime: 0, own: 0 };
   }
-  return Meta { ok: true, mode: S_IFCHR, size: dev_rdev(d), ino: 30 + d % 16, mtime: 0, own: 0 };
+  return Meta { ok: true, mode: dev_mode(d), size: dev_rdev(d), ino: 30 + d % 16, mtime: 0, own: dev_gid(d) * 0x100000000 };
+}
+
+/// The type and mode of character device d, as udev and devtmpfs give them
+/// on Linux: everyone's for the ones that hold nothing, root's and a
+/// group's for what a person at the machine types, sees and hears.
+fn dev_mode(d: u64) -> u64 {
+  if d == DEV_NULL || d == DEV_ZERO || d == DEV_FULL || d == DEV_RANDOM || d == DEV_PTMX {
+    return 0x21B6;                          // rw-rw-rw-
+  }
+  if d == DEV_RTC {
+    return 0x2180;                          // rw-------
+  }
+  if dev_gid(d) != 0 {
+    return 0x21B0;                          // rw-rw----
+  }
+  return S_IFCHR;                           // the console: rw--w----
+}
+
+/// The group of character device d, 0 for root's.
+fn dev_gid(d: u64) -> u64
+  ensures result < 100
+{
+  if d == DEV_KEYEV || d == DEV_MICE {
+    return INPUT_GID;
+  }
+  if d == DEV_FB {
+    return VIDEO_GID;
+  }
+  if d == DEV_DSP || d == DEV_SNDC || d == DEV_PCM || d == DEV_PCMC || d == DEV_TIMER {
+    return AUDIO_GID;
+  }
+  if d == DEV_SER {
+    return DIALOUT_GID;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------- randomness

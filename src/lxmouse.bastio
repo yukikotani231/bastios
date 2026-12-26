@@ -91,6 +91,7 @@ fn mice_open(k: &mut Kernel, pid: u64, flags: u64) -> u64
   if h >= OFD_N {
     return ENFILE;
   }
+  ofd_access(&mut k, h, flags);
   of_set(&mut k.ofd, h, 3, flags / LO_NONBLOCK % 2);   // O_NONBLOCK, for mice_read
   put_u64(&mut k.mice, M_IMPS, 0);
   put_u64(&mut k.mice, M_SEQ, 0);

@@ -21,7 +21,7 @@ fn lx_fork(k: &mut Kernel, mmu: &Mmu, pid: u64) -> u64
   requires kok(k) && 1 <= pid && pid < NPROC && mmu_root(mmu) == KERNEL_ROOT
   ensures kok(k)
 {
-  let lim = nproc_check(k, pid);
+  let lim = nproc_check(&mut k, pid);
   if lim != 0 {
     return lim;                             // -EAGAIN: RLIMIT_NPROC
   }
@@ -71,6 +71,10 @@ fn lx_vfork_vm(k: &mut Kernel, mmu: &Mmu, pid: u64, stack: u64) -> u64
   requires kok(k) && 1 <= pid && pid < NPROC && mmu_root(mmu) == KERNEL_ROOT
   ensures kok(k)
 {
+  let lim = nproc_check(&mut k, pid);
+  if lim != 0 {
+    return lim;                             // -EAGAIN: RLIMIT_NPROC
+  }
   if !pidns_room(k, pid) {
     return ENOMEM;                          // the init of its PID namespace has ended
   }
@@ -276,6 +280,7 @@ fn lx_execve(k: &mut Kernel, mmu: &Mmu, pid: u64, dirfd: u64, path: u64, argv: u
   if src.file && file_writing(k, src.f) && seal_slot(&mut k, src.f) >= SEAL_N {
     return ETXTBSY;                         // open for writing somewhere
   }
+  let mut mfl = lpath_stflags(k);           // of the mount the program is in, before the next lookup
   let mut args = balloc(ARGS_MAX);
   // A script starting with "#!": its interpreter runs instead, with the
   // line's argument and the script's path before the rest of argv.
@@ -297,6 +302,7 @@ fn lx_execve(k: &mut Kernel, mmu: &Mmu, pid: u64, dirfd: u64, path: u64, argv: u
     }
     av = argv_rest(&mut k, pid, argv);
     src = bang_src(&mut k, pid, line);
+    mfl = lpath_stflags(k);
     if !src.file && src.prog >= NPROGS {
       bfree(line);
       bfree(args);
@@ -330,7 +336,13 @@ fn lx_execve(k: &mut Kernel, mmu: &Mmu, pid: u64, dirfd: u64, path: u64, argv: u
     hold = vfs_hold(&mut k.fs, src.f);
   }
   let rn = layout_rnd(&mut k.rng, k.sys, k.procs, pid);
-  let sp = load_image(&mut k.mem, &mut k.txt, &mut k.fs, &mut k.procs, rn, k.tsc, k.epoch, pid, src, isrc, args, alen, total, hold < HOLD_N);
+  let ids = exec_creds(&mut k, pid, from_file, image, mfl);   // set-user-ID and set-group-ID files (src/lxperm.bastio)
+  let mut hide = false;
+  if from_file {
+    let fm = file_meta(&mut k.fs, image);
+    hide = !may_meta_k(k, pid, fm.mode, fm.own, MAY_R);
+  }
+  let sp = load_image(&mut k.mem, &mut k.txt, &mut k.fs, &mut k.procs, rn, k.tsc, k.epoch, pid, src, isrc, args, alen, total, hold < HOLD_N, exec_aux(k, pid, ids));
   bfree(args);
   match sp {
     Space::Empty => {
@@ -351,6 +363,7 @@ fn lx_execve(k: &mut Kernel, mmu: &Mmu, pid: u64, dirfd: u64, path: u64, argv: u
   anon_clear(&mut k, pid);
   swap_drop_all(&mut k, tgid(k.procs, pid));   // its swapped pages went with the old space
   lazy_set(&mut k, pid, src, hold, rn);   // map_drop_all dropped the old record
+  proc_files_end(&mut k, pid);            // /proc/PID/mem and the like, open on the old program
   fn_exec(&mut k, pid, src, isrc, rn);      // and the old names: these are the new program's (src/lxfname.bastio)
   shm_drop_all(&mut k, pid);
   lx_fd_close_all(&mut k, pid, true);
@@ -361,7 +374,8 @@ fn lx_execve(k: &mut Kernel, mmu: &Mmu, pid: u64, dirfd: u64, path: u64, argv: u
     tm_vdso(&mut k, pid);                 // its new vDSO page starts out for the first time namespace
   }
   ptimer_clear(&mut k, pid);              // execve deletes POSIX timers
-  exec_ids(&mut k, pid, from_file, image); // set-user-ID and set-group-ID files
+  xsig_exec(&mut k, pid);
+  exec_ids(&mut k, pid, ids, hide);
   match take_fpu(&mut k.fpus, pid) {
     Fpu::None => {},
     Fpu::State(mut f) => {
@@ -433,7 +447,7 @@ fn src_named(k: &mut Kernel, pid: u64, n: u64) -> Src
     pf = proc_node(k, n);
   }
   if is_exe_file(pf) {
-    return exe_src(&mut k, (pf - PROC_DEV) / 16);
+    return exe_src(&mut k, pid, (pf - PROC_DEV) / 16);
   }
   // /proc/PID/fd/N of this process (a thread of it): the file the descriptor
   // holds, as Linux follows these links; this is how an unlinked file, a
@@ -486,11 +500,14 @@ fn src_named(k: &mut Kernel, pid: u64, n: u64) -> Src
 
 /// The file open on descriptor fd of process pid, for execveat's
 /// AT_EMPTY_PATH (fexecve): it needs execute permission, as a path does.
+/// The mount the file was opened through decides whether its set-ID bits
+/// count (nosuid), as it does for a path.
 fn fd_src(k: &mut Kernel, pid: u64, fd: u64) -> Src
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
   let none = Src { file: false, prog: NPROGS, f: 0, size: 0, nh: 0 };
+  lpath_st_set(&mut k, fd_mnt(k, pid, fd));   // the mount it was opened through
   let d = fd_look(k, pid, fd);
   if d.kind == K_BAD {
     k.perr = EBADF;
@@ -505,7 +522,7 @@ fn fd_src(k: &mut Kernel, pid: u64, fd: u64) -> Src
   if !m.ok || !may_meta(k.procs, pid, m.mode, m.own, MAY_X) {
     return none;
   }
-  if vfs_file_mflags(&mut k.fs, f) / 8 % 2 == 1 {
+  if vfs_file_mflags(&mut k.fs, f) / 8 % 2 == 1 || lpath_stflags(k) / 8 % 2 == 1 {
     return none;                            // a noexec mount (k.perr is EACCES)
   }
   let size = vfs_size(&mut k.fs, f);
@@ -568,16 +585,23 @@ fn file_running(k: &Kernel, f: u64) -> bool
 }
 
 /// The program process p is running, for an exec of /proc/PID/exe (as
-/// BusyBox's ash does to run a script that execve calls ENOEXEC). Not
-/// there: a built-in Src with prog NPROGS.
-fn exe_src(k: &mut Kernel, p: u64) -> Src
-  requires kok(k)
+/// BusyBox's ash does to run a script that execve calls ENOEXEC). Process
+/// pid needs what following the link takes (pt_may) and execute permission
+/// on the file, whose set-ID bits give nothing, as in fd_src. Not there: a
+/// built-in Src with prog NPROGS.
+fn exe_src(k: &mut Kernel, pid: u64, p: u64) -> Src
+  requires kok(k) && pid < NPROC
   ensures kok(k)
 {
   let none = Src { file: false, prog: NPROGS, f: 0, size: 0, nh: 0 };
   if p >= NPROC {
     return none;
   }
+  if !pt_may(k, pid, p) {
+    k.perr = EACCES;
+    return none;
+  }
+  lpath_nosuid(&mut k);
   let prog = pget(k.procs, p, F_PROG);
   if prog < NPROGS {
     return Src { file: false, prog: prog, f: 0, size: slen(prog_image(prog)), nh: 0 };
@@ -586,6 +610,11 @@ fn exe_src(k: &mut Kernel, p: u64) -> Src
     return none;
   }
   let f = prog - NPROGS - 1;
+  let m = file_meta(&mut k.fs, f);
+  if !m.ok || !may_meta_k(k, pid, m.mode, m.own, MAY_X) {
+    k.perr = EACCES;
+    return none;
+  }
   let size = vfs_size(&mut k.fs, f);
   if size == NO_FILE {
     return none;
@@ -1191,7 +1220,7 @@ fn lx_stat(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, buf: u64, follow: bo
     // /proc/PID/fd/N that is not a path (a pipe, a device, a socket): stat
     // follows the link to the open file, so it is the descriptor's fstat.
     let pfd = proc_fd(k.procs, k.fs.xfer, n);
-    if pfd != NO_RESULT && pfd / LXNFD < NPROC && (pfd / LXNFD == pid || proc_peek(k.procs, pid, pfd / LXNFD)) {
+    if pfd != NO_RESULT && pfd / LXNFD < NPROC && pt_may(k, pid, pfd / LXNFD) {
       let fdd = fd_look(k, pfd / LXNFD, pfd % LXNFD);
       if fdd.kind == K_BAD {
         return ENOENT;
@@ -1250,8 +1279,13 @@ fn path_meta(k: &mut Kernel, n: u64) -> Meta
   if dev >= DEV_PTS && dev < DEV_PTS + PTY_N && !pty_live(k, dev - DEV_PTS) {
     return none;                            // /dev/pts/N exists while pair N does
   }
+  if dev == DEV_TTY && xfer_is(k.fs.xfer, 0, n, "dev/tty") {
+    // Everyone's: what it opens is the caller's own terminal (tty_open).
+    let t = dev_meta(dev);
+    return Meta { ok: true, mode: 0x21B6, size: t.size, ino: t.ino, mtime: 0, own: TTY_GID * 0x100000000 };
+  }
   if dev != DEV_NONE {
-    return dev_meta(dev);
+    return dev_meta_k(k, dev);
   }
   let pf = proc_node(k, n);
   if pf != 0 && is_ns_file(pf) {
@@ -1402,7 +1436,7 @@ fn lx_fstat_to(k: &mut Kernel, pid: u64, fd: u64, out: u64, buf: u64) -> u64
     if d.x >= PROC_DEV {
       m = proc_file_meta(k, d.x);             // owned by the process it belongs to
     } else {
-      m = dev_meta(d.x);
+      m = dev_meta_k(k, d.x);
     }
   } else if d.kind == K_FILE {
     m = file_meta(&mut k.fs, vfs_row_file(k.fs, d.x));

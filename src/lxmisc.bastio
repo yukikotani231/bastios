@@ -333,7 +333,7 @@ const UTIME_OMIT: u64 = 1073741822;    // tv_nsec: leave it
 
 /// The file layer handle of the path at va (relative to dirfd), for
 /// changing its mode or times: HFILES if it exists but keeps none ("/",
-/// /bin and the built-in programs), NO_RESULT (k.perr says why) if it
+/// /bin and the built-in programs), HFILES + 1 + N for /dev/pts/N, NO_RESULT (k.perr says why) if it
 /// does not exist. (Not NO_FILE for the first: it is the same number as
 /// NO_RESULT.)
 fn meta_target(k: &mut Kernel, pid: u64, dirfd: u64, va: u64) -> u64
@@ -371,9 +371,10 @@ fn meta_target_at(k: &mut Kernel, pid: u64, dirfd: u64, va: u64, follow: bool) -
   if d != NO_FILE {
     return d;
   }
+  let dv = dev_at(k.fs.xfer, n);
   let m = path_meta(&mut k, n);
   if m.ok {
-    return HFILES;
+    return dev_handle(dv);
   }
   k.perr = ENOENT;
   return NO_RESULT;
@@ -391,6 +392,18 @@ fn set_meta(k: &mut Kernel, pid: u64, f: u64, mode: u64, mtime: u64, now: bool) 
     return k.perr;
   }
   let uid = fs_id(k.procs, pid, false);
+  if f > HFILES && f - HFILES <= PTY_N {
+    // A terminal of /dev/pts keeps a mode, but no times.
+    let p = f - HFILES - 1;
+    let po = pt_get(k.ptys, p, PT_W_OWN);
+    if !owns(k.procs, pid, po) && (!now || !may_meta(k.procs, pid, 0x2000 + pt_get(k.ptys, p, PT_W_MODE) % 512, po, MAY_W)) {
+      return EPERM;
+    }
+    if mode < 4096 {
+      pt_set(&mut k.ptys, p, PT_W_MODE, mode);
+    }
+    return 0;
+  }
   if f >= HFILES {
     if uid != 0 && !now {
       return EPERM;                         // root's
@@ -429,7 +442,7 @@ fn fd_set_meta(k: &mut Kernel, pid: u64, fd: u64, mode: u64, mtime: u64) -> u64
   if f == HFILES {
     return 0;                               // a pipe, socket or device: nothing kept
   }
-  if f != NO_RESULT && handle_ro(&mut k, f) {
+  if f != NO_RESULT && fd_ro(&mut k, pid, fd, f) {
     return EROFS;                           // before the owner, as on Linux
   }
   return set_meta(&mut k, pid, f, mode, mtime, false);
@@ -549,6 +562,14 @@ fn path_exists(k: &mut Kernel, pid: u64, dirfd: u64, va: u64) -> u64
   return lx_stat(&mut k, pid, dirfd, va, 0, true);
 }
 
+/// The ACC_* bit of a description that may not be written (or read).
+fn rw_bit(write: bool) -> u64 {
+  if write {
+    return ACC_NOWRITE;
+  }
+  return ACC_NOREAD;
+}
+
 /// pread64 / pwrite64 on a file: at offset `off`, leaving the file offset
 /// where it was. Linux's order of errors: a negative offset, a bad
 /// descriptor, one that cannot seek, a directory.
@@ -562,6 +583,9 @@ fn lx_pio(con: &mut Con, k: &mut Kernel, pid: u64, write: bool, fd: u64, va: u64
   let d = fd_look(k, pid, fd);
   if d.kind == K_PIPE_R || d.kind == K_PIPE_W || d.kind == K_SOCK || d.kind == K_CONSOLE {
     return ESPIPE;
+  }
+  if fd_dev_lacks(k, pid, fd, rw_bit(write)) {
+    return EBADF;                           // not opened for this
   }
   if d.kind == K_DEV && is_loop(d.x) {
     // A loop device: at off, leaving the descriptor's position as it was.
@@ -910,6 +934,8 @@ fn lx_meta_call(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64, r10: u
       let d = fd_look(k, pid, a);
       if d.kind == K_BAD {
         r = EBADF;
+      } else if d.kind == K_FILE && fd_ro(&mut k, pid, a, vfs_row_file(k.fs, d.x)) {
+        r = EROFS;
       } else if d.kind == K_FILE {
         r = set_times(&mut k, pid, vfs_row_file(k.fs, d.x), c, TIMES_TIMESPEC);
       }
@@ -1103,7 +1129,7 @@ fn lx_fd_misc(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64) -> u64
     let d = fd_look(k, pid, a);
     if d.kind == K_PIPE_R || d.kind == K_PIPE_W || d.kind == K_SOCK {
       r = chown_own_fd(&mut k, pid, b, c);
-    } else if f != NO_RESULT && handle_ro(&mut k, f) {
+    } else if f != NO_RESULT && fd_ro(&mut k, pid, a, f) {
       r = EROFS;
     } else {
       r = chown_handle(&mut k, pid, f, b, c);

@@ -37,6 +37,7 @@ int main(void) {
     pid_t c;
 
     EXPECT("pipe", pipe(p) == 0 && write(p[1], "abc", 3) == 3 && read(p[0], b, 3) == 3 && memcmp(b, "abc", 3) == 0);
+    EXPECT("a zero-length read of an empty pipe is 0 at once", ({ alarm(5); ssize_t r = read(p[0], b, 0); alarm(0); r == 0; }));
     EXPECT("pipe across fork", (c = fork()) >= 0 && (c == 0 ? (write(p[1], "kid", 3), _exit(0), 0) :
            read(p[0], b, 3) == 3 && memcmp(b, "kid", 3) == 0 && waitpid(c, &st, 0) == c));
     EXPECT("EOF once writers close", close(p[1]) == 0 && read(p[0], b, 1) == 0);

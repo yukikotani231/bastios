@@ -8,8 +8,11 @@
 // here wakes on the next timer tick anyway.
 //
 // Not here: PR_SET_TSC (making rdtsc fault needs CR4.TSD switched per
-// process), no_new_privs, seccomp, capabilities. Dumpable is always 1
-// and setting it is accepted (nginx's workers set it): nothing dumps core.
+// process), no_new_privs, seccomp, capabilities. Nothing dumps core;
+// PR_SET_DUMPABLE decides who may look into the process (pt_may,
+// src/lxpidfd.bastio). As on Linux a process stops being dumpable when it
+// changes its effective or file-system ids or runs a program with other
+// effective ids than its real ones, and a plain execve makes it so again.
 
 import "linux.bastio";
 
@@ -18,6 +21,8 @@ const PRW_NAME: u64 = 0;              // two words
 const PRW_DEATH: u64 = 2;             // the signal in the low 8 bits, then the flags below
 const PRD_KEEPCAPS: u64 = 256;       // PR_SET_KEEPCAPS (cleared by execve)
 const PRD_REAPER: u64 = 512;         // PR_SET_CHILD_SUBREAPER
+const PRD_NODUMP: u64 = 1024;        // PR_SET_DUMPABLE 0, in the row of the thread group's leader
+const PRD_MOVED: u64 = 2048;         // it went to another user namespace since its last execve; in the same row
 const PRD_AMBIENT: u64 = 4096;       // the ambient capability set, times PRD_AMBIENT (41 bits)
 const PR_SET_KEEPCAPS: u64 = 8;
 const PR_GET_KEEPCAPS: u64 = 7;
@@ -91,6 +96,8 @@ fn pr_fork(k: &mut Kernel, p: u64, c: u64)
   pr_set(&mut k, c, PRW_NAME, pr_get(k, p, PRW_NAME));
   pr_set(&mut k, c, PRW_NAME + 1, pr_get(k, p, PRW_NAME + 1));
   pr_set(&mut k, c, PRW_DEATH, pr_get(k, p, PRW_DEATH) / PRD_AMBIENT * PRD_AMBIENT);   // only the ambient set carries over
+  pr_flag(&mut k, c, PRD_NODUMP, !pr_dumpable(k, p));                                 // and whether it is dumpable
+  pr_flag(&mut k, c, PRD_MOVED, pr_moved(k, p));
   pr_set(&mut k, c, PRW_SLACK, pr_get(k, p, PRW_SLACK));
   pr_set(&mut k, c, PRW_SLACK0, pr_get(k, p, PRW_SLACK));
   rl_fork(&mut k, p, c);                  // and the resource limits
@@ -279,12 +286,16 @@ fn lx_prctl(k: &mut Kernel, pid: u64, op: u64, a: u64, b: u64) -> u64
     return pr_ambient(&mut k, pid, a, b);
   }
   if op == PR_GET_DUMPABLE {
-    return 1;
+    if pr_dumpable(k, pid) {
+      return 1;
+    }
+    return 0;
   }
   if op == PR_SET_DUMPABLE {
     if a > 1 {
       return EINVAL;                        // as Linux: only 0 and 1
     }
+    pr_dump_set(&mut k, pid, a == 1);
     return 0;
   }
   return EINVAL;
@@ -303,6 +314,44 @@ fn pr_flag(k: &mut Kernel, p: u64, f: u64, on: bool)
   if !on && has {
     pr_set(&mut k, p, PRW_DEATH, w - f);
   }
+}
+
+/// Is process p dumpable: may others with its ids look into it?
+fn pr_dumpable(k: &Kernel, p: u64) -> bool
+  requires kok(k) && p < NPROC
+{
+  return pr_get(k, tgid(k.procs, p), PRW_DEATH) / PRD_NODUMP % 2 == 0;
+}
+
+fn pr_dump_set(k: &mut Kernel, p: u64, on: bool)
+  requires kok(k) && p < NPROC
+  ensures kok(k)
+{
+  pr_flag(&mut k, tgid(k.procs, p), PRD_NODUMP, !on);
+}
+
+/// Has process p changed its user namespace since its last execve? Its memory
+/// then holds what the program had before: when it is not dumpable, a
+/// capability over the new namespace is not enough to look at it.
+fn pr_moved(k: &Kernel, p: u64) -> bool
+  requires kok(k) && p < NPROC
+{
+  return pr_get(k, tgid(k.procs, p), PRW_DEATH) / PRD_MOVED % 2 == 1;
+}
+
+fn pr_moved_set(k: &mut Kernel, p: u64, on: bool)
+  requires kok(k) && p < NPROC
+  ensures kok(k)
+{
+  pr_flag(&mut k, tgid(k.procs, p), PRD_MOVED, on);
+}
+
+/// Process p gets no signal when its parent ends.
+fn pr_no_death(k: &mut Kernel, p: u64)
+  requires kok(k) && p < NPROC
+  ensures kok(k)
+{
+  pr_set(&mut k, p, PRW_DEATH, pr_get(k, p, PRW_DEATH) / 256 * 256);
 }
 
 /// The nearest ancestor of p that is a child subreaper, or 0.

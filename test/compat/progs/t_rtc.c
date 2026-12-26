@@ -224,8 +224,9 @@ int main(void) {
         int ok = 0;
         pid_t c = fork();
         if (c == 0) {
+            int f = open("/dev/rtc0", O_RDONLY);       /* root's (0600), as on Linux */
             if (setgid(100) || setuid(65534)) _exit(2);
-            int f = open("/dev/rtc0", O_RDONLY);
+            if (open("/dev/rtc0", O_RDONLY) != -1 || errno != EACCES) _exit(3);
             struct rtc_time x = restore;
             _exit(f >= 0 && ioctl(f, RTC_SET_TIME, &x) == -1 && errno == EPERM && ioctl(f, RTC_RD_TIME, &x) == 0 ? 0 : 1);
         }

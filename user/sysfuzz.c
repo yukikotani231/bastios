@@ -9,6 +9,7 @@
  *
  * usage: sysfuzz SEED [CALLS] [v]     (v prints every call before making it)
  *        sysfuzz e SEED [RUNS] [v]    (hostile executables; see elf_fuzz)
+ *        sysfuzz o SEED [RUNS] [v]    (messages and objects; see obj_fuzz)
  *
  * The same seed makes the same calls, so a failure can be replayed. Calls
  * that would end the run or wait for something that never comes are left
@@ -98,8 +99,13 @@ static u64 native(u64 n, u64 a, u64 b, u64 c) {
 
 static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 /* Through the native console call, which no file descriptor the fuzzing
- * closes or redirects can affect. */
-static void say(const char *s) { native(1, (u64)s, slen(s), 0); }
+ * closes or redirects can affect; or, once a call has put the fuzzer in a
+ * namespace, where the native calls are closed to it, through a copy of the
+ * console's descriptor out of the calls' reach. */
+#define SAY_FD 900
+static void say(const char *s) {
+    if (native(1, (u64)s, slen(s), 0) == ~0ul) lx(1, SAY_FD, (u64)s, slen(s), 0, 0, 0);
+}
 static void say_hex(u64 v) {
     char d[19];
     d[0] = '0'; d[1] = 'x';
@@ -172,7 +178,9 @@ static int hits_mine(u64 a, u64 n) { return hits_self(a, n) || overlaps(a, n, BU
  * each call's arguments are chosen. */
 static u64 path(const char *s) {
     char *d = buf + 2 * 4096 + 512 * (slots++ % 8);
-    for (u64 i = 0; s[i] && i < 511; i++) d[i] = s[i];
+    u64 i = 0;
+    for (; s[i] && i < 511; i++) d[i] = s[i];
+    d[i] = 0;
     return (u64)d;
 }
 
@@ -404,7 +412,7 @@ static int tame(u64 n, u64 *a) {
         a[0] = a[1] = lx(39, 0, 0, 0, 0, 0, 0); a[2] = 0; return 1;
     case 13:                                          /* rt_sigaction: never a handler */
         if (a[0] == 13 || a[0] == 17) return 0;       /* keep SIGPIPE ignored, SIGCHLD default */
-        if (a[1] != 0) a[1] = (u64)buf;               /* all zeros: SIG_DFL */
+        if (a[1] != 0) { a[1] = (u64)buf; *(u64 *)buf = 1; }   /* SIG_IGN, as at the start */
         return 1;
     case 35:                                          /* nanosleep: zero time */
         a[0] = (u64)buf; return 1;
@@ -424,7 +432,7 @@ static int tame(u64 n, u64 *a) {
     case 9:                                           /* mmap: never over ourselves */
         if ((a[3] & 0x100010) && hits_mine(a[0], a[1])) return 0;
         return 1;
-    case 11: case 10: case 28: case 149: case 150: case 325:   /* munmap, mprotect, madvise, mlock(2) */
+    case 11: case 10: case 28: case 149: case 150: case 325: case 329:   /* munmap, (pkey_)mprotect, madvise, mlock(2) */
         return !hits_mine(a[0], a[1]);
     case 25:                                          /* mremap */
         return !hits_mine(a[0], a[1]) && !((a[3] & 2) && hits_mine(a[4], a[2]));
@@ -607,12 +615,567 @@ static int elf_fuzz(u64 seed, u64 runs, u64 verbose) {
     return 0;
 }
 
+/*
+ * Messages and objects. A random call seldom gets past the first check of an
+ * interface that takes a structured message, or that works on an object
+ * made by the calls before: netlink (routes and links, nf_tables, IPsec,
+ * WireGuard), AF_ALG, the mount calls, io_uring, keys, seccomp and device
+ * filters, Landlock. Each run is a child that takes one of these, half the
+ * time as an ordinary user, most of the time in namespaces of its own, and
+ * makes a few dozen steps: well-formed messages and calls with random
+ * values, some then damaged. A child that waits for something is killed
+ * after two seconds. At the end a last child checks that what the runs used
+ * came back: namespaces, sockets, rings and mounts can still be made.
+ */
+static u64 *tally;                      /* shared with the children: calls that worked, calls made */
+static u64 did(u64 r) { tally[0] += (i64)r >= 0; tally[1]++; tally[2 + (-r < 200 ? -r : 0)]++; return r; }
+
+static unsigned char msg[8192];
+static u64 mlen;
+static int over(u64 n) { return mlen + n > sizeof msg - 64; }
+static void m8(u64 v) { if (!over(1)) msg[mlen++] = (unsigned char)v; }
+static void m16(u64 v) { m8(v); m8(v >> 8); }
+static void m32(u64 v) { m16(v); m16(v >> 16); }
+static void m64(u64 v) { m32(v); m32(v >> 32); }
+static void b32(u64 v) { m8(v >> 24); m8(v >> 16); m8(v >> 8); m8(v); }
+static void mstr(const char *s) { while (*s) m8((u64)*s++); m8(0); }
+static void mrand(u64 n) { while (n--) m8(next()); }
+static void mzero(u64 n) { while (n--) m8(0); }
+static void mpad(void) { while (mlen % 4) m8(0); }
+static void fix16(u64 at, u64 v) { msg[at] = (unsigned char)v; msg[at + 1] = (unsigned char)(v >> 8); }
+static void fix32(u64 at, u64 v) { fix16(at, v); fix16(at + 2, v >> 16); }
+
+/* One time in 24 a length tells a lie. */
+static u64 lie(u64 n) {
+    if (pick(24)) return n;
+    switch (pick(5)) { case 0: return 0; case 1: return n + 1 + pick(8); case 2: return n - 1; case 3: return 0xFFFF; default: return pick(16); }
+}
+
+/* An attribute: at = attr(type), its payload, attr_end(at). */
+static u64 attr(u64 type) { mpad(); m16(0); m16(type); return mlen - 4; }
+static void attr_end(u64 at) { fix16(at, lie(mlen - at)); mpad(); }
+static void a_str(u64 t, const char *s) { u64 a = attr(t); mstr(s); attr_end(a); }
+static void a_be(u64 t, u64 v) { u64 a = attr(t); b32(v); attr_end(a); }
+static void a_le(u64 t, u64 v) { u64 a = attr(t); m32(v); attr_end(a); }
+static void a_rand(u64 t, u64 n) { u64 a = attr(t); mrand(n); attr_end(a); }
+
+static const char *names[] = { "lo", "fz0", "fz1", "wg0", "t", "c", "s", "filter", "input", "", "a-name-of-more-than-fifteen-bytes" };
+static const char *name(void) { return names[pick(sizeof names / sizeof names[0])]; }
+
+/* Attributes nobody planned. */
+static void a_any(int depth) {
+    for (u64 n = pick(5); n; n--) {
+        u64 t = pick(10) ? pick(24) : pick(0x10000);
+        switch (pick(6)) {
+        case 0: a_str(t, name()); break;
+        case 1: a_be(t, number()); break;
+        case 2: a_le(t, number()); break;
+        case 3: a_rand(t, pick(48)); break;
+        case 4: { u64 a = attr(t); m8(pick(256)); attr_end(a); break; }
+        default: { u64 a = attr(t | (pick(2) << 15)); if (depth < 6) a_any(depth + 1); attr_end(a); }
+        }
+    }
+}
+
+static u64 nl_seq;
+static u64 nl_begin(u64 type, u64 flags) { mpad(); m32(0); m16(type); m16(flags); m32(++nl_seq); m32(0); return mlen - 16; }
+static void nl_end(u64 at) { fix32(at, lie(mlen - at)); mpad(); }
+
+/* Sends what msg holds, a byte or two of it changed one time in four, and
+ * reads a few answers. */
+static void nl_send(u64 s) {
+    if (pick(4) == 0 && mlen) for (u64 k = 1 + pick(3); k; k--) msg[pick(mlen)] = (unsigned char)(pick(2) ? next() : pick(4));
+    unsigned short to[6] = { 16 };
+    lx(44, s, (u64)msg, mlen, 0x4040, pick(2) ? (u64)to : 0, 12);        /* DONTWAIT|NOSIGNAL */
+    for (int i = 0; i < 6; i++) {
+        if ((i64)lx(45, s, (u64)buf, pick(8) ? BUF_SIZE : pick(64), 0x40, 0, 0) <= 0) break;
+        if (buf[4] == 2 && buf[5] == 0) did((u64)(i64)*(int *)(buf + 16));   /* an acknowledgement */
+    }
+    mlen = 0;
+}
+
+static u64 nl_open(u64 proto) { return lx(41, 16, 3 | 02000000, proto, 0, 0, 0); }
+
+static void rt_step(u64 s) {
+    static const char *kinds[] = { "veth", "bridge", "wireguard", "dummy", "vxlan", "tun", "none" };
+    static const u64 often[] = { 16, 16, 17, 19, 20, 20, 21, 24, 24, 25 };
+    u64 t = pick(3) ? often[pick(10)] : 16 + pick(pick(8) ? 20 : 90), at = nl_begin(t, 1 | 4 | (pick(4) << 8) | (pick(4) << 10));
+    if (t < 20) {                                     /* links: struct ifinfomsg */
+        m8(0); m8(0); m16(0); m32(pick(2) ? pick(6) : 0); m32(pick(2)); m32(pick(2));
+        if (pick(4)) a_str(3, name());
+        if (pick(2)) {
+            u64 li = attr(18);
+            a_str(1, kinds[pick(7)]);
+            u64 d = attr(2);
+            if (pick(2)) { u64 p = attr(1); mzero(16); a_str(3, name()); if (pick(4) == 0) a_le(19, 1 + pick(40)); attr_end(p); }
+            else a_any(3);
+            attr_end(d);
+            attr_end(li);
+        }
+        if (pick(6) == 0) a_le(19, 1 + pick(40));     /* IFLA_NET_NS_PID */
+        if (pick(6) == 0) a_le(28, pick(16));         /* IFLA_NET_NS_FD */
+        if (pick(4) == 0) a_le(10, pick(6));          /* IFLA_MASTER */
+        if (pick(4) == 0) a_le(4, number());          /* IFLA_MTU */
+    } else if (t < 24) {                              /* addresses: struct ifaddrmsg */
+        m8(pick(4) ? 2 : 10); m8(pick(40)); m8(0); m8(0); m32(pick(5));
+        a_rand(1, pick(3) ? 4 : 16); a_rand(2, pick(3) ? 4 : 16);
+    } else if (t < 28) {                              /* routes: struct rtmsg */
+        m8(pick(4) ? 2 : 10); m8(pick(40)); m8(0); m8(0); m8(254); m8(pick(5)); m8(pick(4) * 100); m8(pick(3)); m32(0);
+        a_rand(1, 4); if (pick(2)) a_rand(5, 4); if (pick(2)) a_le(4, pick(5));
+        if (pick(4) == 0) a_rand(22, pick(64));       /* RTA_ENCAP */
+    } else mrand(pick(20));
+    if (pick(3) == 0) a_any(0);
+    nl_end(at);
+    nl_send(s);
+}
+
+/* An expression with the attributes its kind asks for: payload, cmp,
+ * bitwise, meta, ct, immediate (a verdict), counter, lookup, limit. */
+static void nf_good(void) {
+    u64 e = attr(1), k = pick(9), reg = 1 + pick(4), d, v;
+    static const char *ex[] = { "payload", "cmp", "bitwise", "meta", "ct", "immediate", "counter", "lookup", "limit" };
+    a_str(1, ex[k]);
+    d = attr(2);
+    switch (k) {
+    case 0: a_be(1, reg); a_be(2, pick(3)); a_be(3, pick(40)); a_be(4, 1 + pick(16)); break;
+    case 1: a_be(1, reg); a_be(2, pick(6)); v = attr(3); a_rand(1, 1 + pick(16)); attr_end(v); break;
+    case 2: a_be(1, reg); a_be(2, reg); a_be(3, 4); v = attr(4); a_rand(1, 4); attr_end(v); v = attr(5); a_rand(1, 4); attr_end(v); break;
+    case 3: a_be(1, reg); a_be(2, pick(20)); break;
+    case 4: a_be(1, reg); a_be(2, pick(4)); break;
+    case 5: a_be(1, 0); v = attr(2); { u64 w = attr(2); u64 c = pick(5); a_be(1, c == 4 ? (u64)-3 : c == 3 ? (u64)-5 : c); if (c > 2) a_str(2, "c"); attr_end(w); } attr_end(v); break;
+    case 6: { u64 q = attr(1); mrand(8); attr_end(q); q = attr(2); mrand(8); attr_end(q); break; }
+    case 7: a_str(1, "s"); a_be(2, reg); break;
+    default: { u64 q = attr(1); mzero(7); m8(1 + pick(9)); attr_end(q); q = attr(2); mzero(7); m8(1); attr_end(q); a_be(3, pick(9)); }
+    }
+    attr_end(d);
+    attr_end(e);
+}
+
+static void nf_msg(u64 op, u64 flags) { nl_begin(10 << 8 | op, flags); m8(2); m8(0); m16(0); }
+
+/* Table t with the chains c and input (on the hook of that name) and the
+ * set s, and one rule: what nf_step's messages work on. */
+static void nf_setup(u64 s) {
+    u64 h;
+    mpad(); h = mlen; nl_begin(16, 1); m32(10 << 24); fix32(h, 20);
+    h = mlen; nf_msg(0, 0x401); a_str(1, "t"); fix32(h, mlen - h);
+    h = mlen; nf_msg(3, 0x401); a_str(1, "t"); a_str(3, "c"); fix32(h, mlen - h);
+    h = mlen; nf_msg(3, 0x401); a_str(1, "t"); a_str(3, "input"); { u64 k = attr(4); a_be(1, 1 + pick(4)); a_be(2, pick(8)); attr_end(k); } a_str(7, "filter"); fix32(h, mlen - h);
+    h = mlen; nf_msg(9, 0x401); a_str(1, "t"); a_str(2, "s"); a_be(3, 0); a_be(4, 7); a_be(5, 4); a_be(10, 1); fix32(h, mlen - h);
+    h = mlen; nf_msg(6, 0xC05); a_str(1, "t"); a_str(2, "input"); { u64 k = attr(4); nf_good(); nf_good(); attr_end(k); } fix32(h, mlen - h);
+    h = mlen; nl_begin(17, 1); m32(10 << 24); fix32(h, 20);
+    nl_send(s);
+}
+
+static void nf_expr(void) {
+    if (pick(3)) { nf_good(); return; }
+    static const char *ex[] = { "payload", "cmp", "bitwise", "byteorder", "meta", "ct", "immediate", "counter", "log",
+                                "notrack", "lookup", "limit", "reject", "masq", "nat", "nothing" };
+    u64 e = attr(1);
+    a_str(1, ex[pick(16)]);
+    u64 d = attr(2);
+    for (u64 n = 1 + pick(5), t = 1; n; n--, t += pick(4) != 0) {
+        if (pick(4) == 0) { u64 v = attr(t); if (pick(2)) a_rand(1, pick(20)); else { u64 w = attr(2); a_be(1, pick(8) - 5); a_str(2, name()); attr_end(w); } attr_end(v); }
+        else a_be(t, pick(3) ? pick(24) : number());
+    }
+    attr_end(d);
+    attr_end(e);
+}
+
+static void nf_step(u64 s) {
+    u64 at = nl_begin(16, 1); m32(10 << 24); nl_end(at);                 /* the batch begins */
+    for (u64 n = 1 + pick(5); n; n--) {
+        u64 op = pick(8) ? pick(17) : pick(40);
+        u64 h = nl_begin(10 << 8 | op, 1 | 4 | (pick(4) << 8) | (pick(4) << 10));
+        m8(pick(8) ? 2 : pick(12)); m8(0); m16(0);
+        if (op < 3) { a_str(1, "t"); if (pick(3) == 0) a_be(2, pick(3)); }
+        else if (op < 6) {
+            a_str(1, "t"); a_str(3, pick(2) ? "c" : "input");
+            if (pick(2)) { u64 k = attr(4); a_be(1, pick(6)); a_be(2, number()); attr_end(k); a_str(7, "filter"); a_be(5, pick(2)); }
+        } else if (op < 9) {
+            a_str(1, "t"); a_str(2, pick(2) ? "c" : "input");
+            u64 k = attr(4); for (u64 m = 1 + pick(6); m; m--) nf_expr(); attr_end(k);
+        } else if (op < 12) {
+            a_str(1, "t"); a_str(2, "s"); a_be(3, pick(2) ? 0 : pick(64)); a_be(4, 7); a_be(5, pick(3) ? 4 : number()); a_be(10, 1);
+        } else if (op < 15) {
+            a_str(1, "t"); a_str(2, "s");
+            u64 k = attr(3);
+            for (u64 m = pick(6); m; m--) { u64 l = attr(1), v = attr(1); a_rand(1, pick(5) ? 4 : pick(20)); attr_end(v); if (pick(3) == 0) a_be(3, pick(3)); attr_end(l); }
+            attr_end(k);
+        }
+        if (pick(4) == 0) a_any(0);
+        nl_end(h);
+    }
+    if (pick(6)) { u64 e = nl_begin(17, 1); m32(10 << 24); nl_end(e); }   /* and ends */
+    nl_send(s);
+}
+
+static void xfrm_step(u64 s) {
+    static const u64 body[] = { 224, 24, 24, 168, 64, 64, 232, 232, 280, 4, 8, 0, 1, 64, 4 };
+    static const char *algs[] = { "hmac(sha256)", "cbc(aes)", "rfc4106(gcm(aes))", "digest_null", "none" };
+    u64 k = pick(15), at = nl_begin(16 + k, 1 | 4 | (pick(4) << 8));
+    u64 b = mlen;
+    if (pick(2)) mzero(body[k]); else mrand(body[k]);
+    if (k == 0 && mlen >= b + 224) { fix32(b + 72, 0x01000000 * (1 + pick(4))); msg[b + 76] = 50; fix16(b + 212, pick(3) ? 2 : 10); }
+    for (u64 n = pick(3); n; n--) {
+        u64 a = attr(n == 1 ? 1 : pick(2) ? 2 : 18), m = mlen;
+        mstr(algs[pick(5)]); while (mlen < m + 64) m8(0);
+        m32(pick(6) ? 128 + 32 * pick(5) : number()); if (pick(2)) m32(128); mrand(pick(40));
+        attr_end(a);
+    }
+    if (pick(4) == 0) a_any(0);
+    nl_end(at);
+    nl_send(s);
+}
+
+/* Generic netlink: the WireGuard family's number, asked for once. */
+static u64 wg_family(u64 s) {
+    u64 at = nl_begin(16, 1); m8(3); m8(1); m16(0);
+    u64 a = attr(2); mstr("wireguard"); fix16(a, mlen - a); mpad(); fix32(at, mlen - at);
+    lx(44, s, (u64)msg, mlen, 0x40, 0, 0);
+    mlen = 0;
+    i64 n = (i64)lx(45, s, (u64)buf, BUF_SIZE, 0x40, 0, 0);
+    for (i64 i = 20; i + 6 <= n; i += 4)
+        if (buf[i] == 6 && buf[i + 1] == 0 && buf[i + 2] == 1 && buf[i + 3] == 0) return (u64)(unsigned char)buf[i + 4] | (u64)(unsigned char)buf[i + 5] << 8;
+    return 0;
+}
+
+static void wg_step(u64 s, u64 fam) {
+    u64 at = nl_begin(fam && pick(8) ? fam : 16 + pick(8), 1 | 4 | (pick(3) ? 0 : 0x300)); m8(pick(5) ? 1 : pick(4)); m8(1); m16(0);
+    if (pick(8)) a_str(2, "wg0"); else a_le(1, pick(6));
+    if (pick(2)) a_rand(3, pick(8) ? 32 : pick(64));
+    if (pick(2)) { u64 a = attr(6); m16(51820); attr_end(a); }
+    if (pick(8) == 0) a_le(5, pick(4));
+    if (pick(3)) {
+        u64 ps = attr(8 | 0x8000);
+        for (u64 n = pick(5); n; n--) {
+            u64 p = attr(0x8000);
+            a_rand(1, pick(8) ? 32 : pick(64));
+            if (pick(3) == 0) a_rand(2, 32);
+            if (pick(3) == 0) a_le(3, pick(8));
+            if (pick(2)) { u64 e = attr(4); m16(pick(4) ? 2 : 10); m16(0x6CCA); m32(0x0100007F); mzero(pick(4) ? 8 : 20); attr_end(e); }
+            if (pick(2)) { u64 e = attr(5); m16(pick(3)); attr_end(e); }
+            u64 ips = attr(9 | 0x8000);
+            for (u64 m = pick(4); m; m--) {
+                u64 i = attr(0x8000), f = attr(1); m16(pick(4) ? 2 : 10); attr_end(f);
+                a_rand(2, pick(4) ? 4 : 16); u64 c = attr(3); m8(pick(140)); attr_end(c); attr_end(i);
+            }
+            attr_end(ips);
+            attr_end(p);
+        }
+        attr_end(ps);
+    }
+    if (pick(6) == 0) a_any(0);
+    nl_end(at);
+    nl_send(s);
+}
+
+/* Datagrams to the ports the namespace may listen on: WireGuard's messages
+ * with random contents, and raw IP packets. */
+static void packets(void) {
+    static const u64 sizes[] = { 148, 92, 64, 32, 0, 1, 1400 };
+    unsigned short in[8] = { 2, 0x6CCA, 0x007F, 0x0100 };                 /* 127.0.0.1:51820 */
+    u64 u = lx(41, 2, 2, 0, 0, 0, 0), r = lx(41, 2, 3, pick(2) ? 1 : 255, 0, 0, 0);
+    for (u64 n = 1 + pick(10); n; n--) {
+        mlen = 0; m32(1 + pick(5)); mrand(sizes[pick(7)] + pick(3)); mlen -= mlen > 4 ? 4 : 0;
+        lx(44, u, (u64)msg, mlen, 0x40, (u64)in, 16);
+        mlen = 0; m8(0x45 + (pick(6) ? 0 : next())); m8(0); m16(0); mrand(4); m8(64); m8(pick(3) ? 6 : pick(3) ? 17 : next()); m16(0); m32(0x0100007F); m32(0x0100007F); mrand(pick(60));
+        lx(44, r, (u64)msg, mlen, 0x40, (u64)in, 16);
+    }
+    mlen = 0;
+    lx(3, u, 0, 0, 0, 0, 0); lx(3, r, 0, 0, 0, 0, 0);
+}
+
+static void alg_step(void) {
+    static const char *type[] = { "hash", "skcipher", "aead", "rng", "x" };
+    static const char *algo[] = { "sha256", "hmac(sha256)", "sha1", "md5", "cbc(aes)", "ecb(aes)", "ctr(aes)", "gcm(aes)", "stdrng", "cmac(aes)", "" };
+    u64 s = lx(41, 38, 5 | 02000000, 0, 0, 0, 0);
+    static const char fits[] = { 0, 0, 0, 0, 1, 1, 1, 2, 3, 0, 4 };     /* the type each algorithm is of */
+    u64 al = pick(11);
+    mlen = 0; m16(38); { u64 b = mlen; mstr(type[pick(8) ? fits[al] : pick(5)]); while (mlen < b + 14) m8(0); } m32(0); m32(0);
+    { u64 b = mlen; mstr(algo[al]); while (mlen < b + 64) m8(0); }
+    did(lx(49, s, (u64)msg, pick(8) ? 88 : pick(100), 0, 0, 0));
+    if (pick(4)) did(lx(54, s, 279, 1, (u64)msg + 200, pick(8) ? 16 + 8 * pick(3) : length(), 0));
+    if (pick(3) == 0) did(lx(54, s, 279, 5, 0, pick(20), 0));
+    u64 f = did(lx(288, s, 0, 0, pick(2) ? 04000 : 0, 0, 0));
+    for (u64 n = 1 + pick(6); n; n--) {
+        struct { u64 name, nlen, iov, iovn, ctl, clen, flags; } mh = { 0 };
+        u64 iov[4];
+        iov[0] = pick(6) ? (u64)buf : pointer(); iov[1] = pick(6) ? pick(8192) : length(); iov[2] = (u64)buf + 100; iov[3] = pick(300);
+        mlen = 0;
+        if (pick(2)) { m64(20); m32(279); m32(3); m32(pick(3)); m32(0); }                                  /* ALG_SET_OP */
+        if (pick(2)) { m64(lie(36)); m32(279); m32(2); m32(pick(4) ? 16 : number()); mrand(16); m32(0); }  /* ALG_SET_IV */
+        if (pick(3) == 0) { m64(20); m32(279); m32(4); m32(pick(4) ? pick(64) : number()); m32(0); }       /* ALG_SET_AEAD_ASSOCLEN */
+        mh.iov = (u64)iov; mh.iovn = 1 + pick(2); mh.ctl = (u64)msg; mh.clen = mlen;
+        did(lx(46, f, (u64)&mh, 0x40 | (pick(2) ? 0x8000 : 0), 0, 0, 0));
+        if (pick(2)) lx(45, f, (u64)buf, pick(BUF_SIZE), 0x40, 0, 0);
+        if (pick(4) == 0) { u64 g = did(lx(288, f, 0, 0, 0, 0, 0)); lx(3, g, 0, 0, 0, 0, 0); }
+    }
+    mlen = 0;
+    lx(3, f, 0, 0, 0, 0, 0); lx(3, s, 0, 0, 0, 0, 0);
+}
+
+static const char *mpaths[] = { "/fzm", "/fzm/a", "/fzm/b", "/fzm/a/d", "/fzm/f", "/fzm/m", "/proc", "/sys", "/", ".", "/proc/sys", "/proc/self/fd/5", "/nothere" };
+static u64 mpath(void) { return path(mpaths[pick(13)]); }
+static void mount_step(void) {
+    static const char *types[] = { "tmpfs", "proc", "sysfs", "overlay", "devpts", "cgroup2", "mqueue", "bind", "ramfs", "ext4" };
+    static const char *keys[] = { "source", "size", "mode", "lowerdir", "upperdir", "workdir", "lowerdir+", "ro", "uid", "nothing" };
+    static const char *vals[] = { "/fzm/a", "/fzm/b", "/fzm/a:/fzm/b", "/fzm/m", "755", "0", "none", ":", "/", "1000000000000000000000" };
+    static const u64 mf[] = { 0, 1, 2, 4, 8, 32, 0x1000, 0x5000, 0x1020, 0x1021, 0x2000, 0x20000, 0x40000, 0x44000, 0x80000, 0x100000, 0x104000 };
+    u64 t = path(types[pick(10)]), d;
+    switch (pick(16)) {
+    case 0: case 1: case 2: case 3:
+        d = pick(3) ? path("lowerdir=/fzm/a,upperdir=/fzm/b,workdir=/fzm/m") : pick(2) ? path("lowerdir=/fzm/a:/fzm/b") : path(vals[pick(10)]);
+        did(lx(165, mpath(), mpath(), t, mf[pick(17)] | (pick(4) ? 0 : mf[pick(17)]), pick(2) ? d : 0, 0)); break;
+    case 4: case 5: did(lx(166, mpath(), pick(2) ? 2 : pick(16), 0, 0, 0, 0)); break;
+    case 6: { u64 p = mpath(); did(lx(155, p, pick(2) ? p : mpath(), 0, 0, 0, 0)); break; }
+    case 7: case 8: {                                                    /* fsopen, fsconfig, fsmount, move_mount */
+        u64 f = lx(430, t, pick(2), 0, 0, 0, 0);
+        for (u64 n = pick(5); n; n--) did(lx(431, f, pick(9), path(keys[pick(10)]), path(vals[pick(10)]), pick(6), 0));
+        did(lx(431, f, 6, 0, 0, 0, 0));
+        u64 m = did(lx(432, f, pick(2), pick(2) ? 0 : pick(16), 0, 0, 0));
+        did(lx(429, m, path(""), ~99ul, mpath(), 4 | (pick(4) ? 0 : pick(1024)), 0));
+        break; }
+    case 9: case 10: {                                                   /* open_tree, mount_setattr, move_mount */
+        u64 o = did(lx(428, ~99ul, mpath(), (pick(2) ? 1 : 0) | (pick(2) ? 0x8000 : 0) | 02000000, 0, 0, 0));
+        mlen = 0; m64(pick(256)); m64(pick(256)); m64(pick(2) ? 0 : mf[pick(17)]); m64(pick(16));
+        did(lx(442, pick(2) ? o : ~99ul, pick(2) ? path("") : mpath(), 0x1000 | (pick(2) ? 0x8000 : 0), (u64)msg, pick(8) ? 32 : pick(64), 0));
+        mlen = 0;
+        did(lx(429, o, path(""), ~99ul, mpath(), 4, 0));
+        break; }
+    case 11: lx(83 + pick(2), mpath(), 0755, 0, 0, 0, 0); break;         /* mkdir, rmdir */
+    case 12: did(lx(82, mpath(), mpath(), 0, 0, 0, 0)); break;                /* rename */
+    case 13: { u64 f = lx(2, mpath(), pick(2) ? 0102 : 0, 0644, 0, 0, 0); lx(1, f, (u64)buf, 64, 0, 0, 0); lx(91, f, pick(512), 0, 0, 0, 0); lx(217, f, (u64)buf, 4096, 0, 0, 0); break; }
+    case 14: mlen = 0; m32(pick(4) ? 24 : pick(64)); m32(0); m64(pick(2) ? ~0ul : pick(64)); m64(pick(1024)); lx(457 + pick(2), (u64)msg, (u64)buf, pick(4096), pick(4), 0, 0); mlen = 0; break;
+    default: lx(161, path("/fzm/a"), 0, 0, 0, 0, 0); lx(80, pick(2) ? path("..") : mpath(), 0, 0, 0, 0, 0);
+    }
+}
+
+static void uring_run(void) {
+    unsigned p[30] = { 0 };
+    p[2] = pick(3) ? 0 : (unsigned)pick(1 << 14);
+    u64 r = did(lx(425, 1 + pick(64), (u64)p, 0, 0, 0, 0));
+    if ((i64)r < 0) return;
+    u64 sq = lx(9, 0, 8192 * 4, 3, 0x8001, r, 0), sqes = lx(9, 0, 64 * 64, 3, 0x8001, r, 0x10000000);
+    if ((i64)sq < 0 || (i64)sqes < 0) return;
+    volatile unsigned *head = (unsigned *)(sq + p[10]), *tail = (unsigned *)(sq + p[11]), *arr = (unsigned *)(sq + p[16]);
+    unsigned mask = p[0] ? p[0] - 1 : 0;
+    for (u64 round = 0; round < 12; round++) {
+        u64 n = 1 + pick(8);
+        for (u64 i = 0; i < n && mask < 64; i++) {
+            u64 *e = (u64 *)(sqes + 64 * ((*tail + i) & mask));
+            for (int k = 0; k < 8; k++) e[k] = pick(3) ? 0 : arg();
+            ((unsigned char *)e)[0] = (unsigned char)pick(pick(8) ? 56 : 256);
+            ((unsigned char *)e)[1] = (unsigned char)(pick(3) ? 0 : pick(256));
+            ((int *)e)[1] = (int)fd();
+            e[2] = pointer(); ((unsigned *)e)[6] = (unsigned)pick(4096);
+            arr[(*tail + i) & mask] = pick(16) ? (unsigned)((*tail + i) & mask) : (unsigned)number();
+        }
+        *tail += pick(16) ? (unsigned)n : (unsigned)number();
+        did(lx(426, r, pick(8) ? n : number(), 0, pick(4) ? 0 : pick(32), 0, 0));
+        if (pick(4) == 0) lx(427, r, pick(30), pointer(), pick(16), 0, 0);
+        if (pick(8) == 0) *head = (unsigned)number();
+    }
+    if (pick(2)) lx(3, r, 0, 0, 0, 0, 0);
+}
+
+static u64 a_key;
+static void key_step(void) {
+    static const char *types[] = { "user", "keyring", "logon", "big_key", ".x", "" };
+    if (pick(3) == 0) {
+        u64 k = did(lx(248, path(types[pick(6)]), path(pick(4) ? "fz:k" : ""), pick(4) ? (u64)buf : pointer(), pick(4) ? pick(200) : length(), ~0ul - pick(8), 0));
+        if ((i64)k > 0) a_key = k;
+        return;
+    }
+    u64 v[4];
+    for (int i = 0; i < 4; i++) v[i] = pick(3) == 0 ? a_key : pick(3) ? ~0ul - pick(8) : arg();
+    u64 op = pick(33);
+    if (op == 0 && pick(2)) v[0] = 0;
+    did(lx(250, op, v[0], v[1], v[2], v[3], 0));
+}
+
+/* A classic BPF program that mostly passes the checks: loads, arithmetic,
+ * short jumps forward, and a return at the end. */
+static u64 cbpf(u64 n, u64 allow) {
+    static const u64 code[] = { 0x20, 0x00, 0x01, 0x60, 0x61, 0x02, 0x03, 0x04, 0x14, 0x24, 0x34, 0x54, 0x44, 0x64, 0x74, 0x84, 0x0c, 0x15, 0x25, 0x35, 0x45, 0x05, 0x07, 0x87, 0x1d, 0x80, 0x3c };
+    mlen = 0;
+    for (u64 i = 0; i + 1 < n; i++) {
+        u64 c = pick(30) ? code[pick(27)] : pick(65536);
+        int load = c == 0x20;
+        m16(c); m8(pick(3)); m8(pick(3)); m32(load ? 4 * pick(16) : pick(4) ? pick(64) : number());
+    }
+    m16(6); m8(0); m8(0); m32(allow);
+    return n;
+}
+static void filter_step(void) {
+    u64 n = 1 + pick(40);
+    struct { unsigned short len; u64 f; } pr = { 0 };
+    pr.len = (unsigned short)(pick(8) ? n : pick(5000));
+    cbpf(n, 0x7FFF0000); pr.f = (u64)msg;
+    lx(157, 38, 1, 0, 0, 0, 0);                                          /* PR_SET_NO_NEW_PRIVS */
+    if (pick(3) == 0) did(lx(317, 1, pick(4) ? pick(4) * 8 : pick(64), (u64)&pr, 0, 0, 0));
+    lx(41, 1, 1, 0, 0, 0, 0);
+    did(lx(54, fd(), 1, 26, (u64)&pr, 16, 0));                                /* SO_ATTACH_FILTER */
+    /* A device program of a control group: eBPF, eight bytes an instruction. */
+    static const u64 ops[] = { 0x61, 0x69, 0x71, 0x79, 0xb7, 0xb4, 0xbf, 0x07, 0x57, 0x55, 0x15, 0x05, 0x77, 0x67, 0x1d, 0x5d, 0x63, 0x7b, 0x85 };
+    mlen = 0;
+    u64 k = 1 + pick(20);
+    for (u64 i = 0; i < k; i++) { m8(pick(20) ? ops[pick(19)] : next()); m8(pick(11) | pick(11) << 4); m16(pick(4) ? pick(12) : next()); m32(pick(3) ? pick(16) : number()); }
+    m8(0xb7); m8(0); m16(0); m32(1); m8(0x95); m8(0); m16(0); m32(0);
+    u64 at[16] = { 0 };
+    at[0] = 15 | (k + 2) << 32; at[1] = (u64)msg; at[2] = (u64)path("GPL");
+    i64 p = (i64)did(lx(321, 5, (u64)at, pick(6) ? 128 : pick(140), 0, 0, 0));
+    if (p >= 0) {
+        u64 cg = lx(2, path("/sys/fs/cgroup"), 0200000, 0, 0, 0, 0);
+        u64 b[4] = { cg | (u64)p << 32, 6 | (pick(8)) << 32, 0, 0 };
+        did(lx(321, pick(2) ? 9 : 16, (u64)b, 32, 0, 0, 0));
+        b[0] = cg | (u64)p << 32;
+        did(lx(321, 9, (u64)b, 32, 0, 0, 0));
+        lx(3, (u64)p, 0, 0, 0, 0, 0);
+    }
+    mlen = 0;
+}
+
+static void landlock_run(void) {
+    u64 all = pick(4) ? (1 << 13) - 1 : (1 << 16) - 1, at[3] = { next() & all, pick(4), 0 };
+    if (pick(4) == 0) at[2] = pick(8);
+    u64 r = did(lx(444, (u64)at, pick(6) ? 8 * (1 + pick(3)) : pick(64), pick(8) ? 0 : pick(3), 0, 0, 0));
+    for (u64 n = pick(6); n; n--) {
+        u64 d = lx(2, mpath(), 010000000, 0, 0, 0, 0);
+        u64 ru[2] = { next() & at[0], d };
+        did(lx(445, r, 1 + pick(2), (u64)ru, pick(8) ? 0 : 1, 0, 0));
+    }
+    lx(157, 38, 1, 0, 0, 0, 0);
+    did(lx(446, r, pick(8) ? 0 : pick(8), 0, 0, 0, 0));
+    for (int i = 0; i < 20; i++) mount_step();
+}
+
+static void write_file(const char *p, const char *s) {
+    u64 f = lx(2, path(p), 1, 0, 0, 0, 0);
+    lx(1, f, (u64)s, slen(s), 0, 0, 0);
+    lx(3, f, 0, 0, 0, 0, 0);
+}
+
+static const char *scenes[] = { "route", "nf_tables", "xfrm", "wireguard", "alg", "mount", "io_uring", "keys", "filters", "landlock" };
+#define NSCENES 10
+
+/* The child of one run: takes its side, then steps. */
+static void scene(u64 which, u64 user, u64 ns) {
+    for (u64 f = 0; f < 3; f++) { lx(3, f, 0, 0, 0, 0, 0); lx(2, path("/dev/null"), 2, 0, 0, 0, 0); }
+    if (user) { lx(116, 0, 0, 0, 0, 0, 0); lx(119, 1000, 1000, 1000, 0, 0, 0); lx(117, 1000, 1000, 1000, 0, 0, 0); lx(157, 4, 1, 0, 0, 0, 0); }   /* and dumpable again, to own /proc/self */
+    if (ns || which == 5 || which == 9) {
+        did(lx(272, 0x10000000 | 0x00020000 | 0x40000000 | 0x08000000 | 0x04000000 | (pick(3) ? 0 : 0x02000000), 0, 0, 0, 0, 0));   /* user, mount, net, IPC, UTS, cgroup */
+        if (pick(8)) {
+            write_file("/proc/self/setgroups", "deny");
+            write_file("/proc/self/uid_map", user ? "0 1000 1" : "0 0 1");
+            write_file("/proc/self/gid_map", user ? "0 1000 1" : "0 0 1");
+        }
+        if (pick(4)) lx(165, path("none"), path("/"), 0, 0x44000, 0, 0);                                                     /* private, all of it */
+    }
+    u64 rt = nl_open(0), s = nl_open(which == 1 ? 12 : which == 2 ? 6 : which == 3 ? 16 : 0);
+    if (which >= 1 && which <= 3) {                    /* loopback up, and an interface for WireGuard */
+        u64 at = nl_begin(16, 5); mzero(4); m32(1); m32(1); m32(1); nl_end(at); nl_send(rt);
+        if (which == 3) { at = nl_begin(16, 5 | 0x600); mzero(8); m32(1); m32(1); a_str(3, "wg0"); u64 li = attr(18); a_str(1, "wireguard"); attr_end(li); nl_end(at); nl_send(rt); }
+    }
+    u64 fam = which == 3 ? wg_family(s) : 0;
+    for (u64 i = 0; i < 60; i++) {
+        for (u64 k = 0; k < BUF_SIZE / 8; k++) ((volatile u64 *)buf)[k] = 0;
+        switch (which) {
+        case 0: rt_step(s); break;
+        case 1: if (i % 4 == 0) nf_setup(s); nf_step(s); if (i % 8 == 7) packets(); break;
+        case 2: xfrm_step(s); if (i % 8 == 7) packets(); break;
+        case 3: wg_step(s, fam); if (i % 4 == 3) packets(); if (i % 16 == 15) rt_step(rt); break;
+        case 4: alg_step(); break;
+        case 5: mount_step(); break;
+        case 6: if (i % 16 == 0) uring_run(); break;
+        case 7: key_step(); break;
+        case 8: filter_step(); break;
+        case 9: if (i == 0) landlock_run(); break;
+        }
+    }
+}
+
+/* Waits for child pid up to `tenths` tenths of a second, then kills it.
+ * Its exit code, or 256 if it was killed. */
+static u64 reap(u64 pid, u64 tenths) {
+    int st = 0;
+    for (u64 t = 0; t < tenths * 10; t++) {
+        if (lx(61, pid, (u64)&st, 1, 0, 0, 0) == pid) return (st & 127) ? 256 : (u64)(st >> 8 & 255);
+        struct { u64 s, ns; } ts = { 0, 10000000 };
+        lx(35, (u64)&ts, 0, 0, 0, 0, 0);
+    }
+    lx(62, pid, 9, 0, 0, 0, 0);
+    lx(61, pid, (u64)&st, 0, 0, 0, 0);
+    return 256;
+}
+
+/* Is there still one of each object to be had? 0, or the number of the
+ * first that is not. */
+static u64 left_over(void) {
+    unsigned p[30] = { 0 };
+    if ((i64)lx(425, 4, (u64)p, 0, 0, 0, 0) < 0) return 1;
+    if ((i64)lx(41, 38, 5, 0, 0, 0, 0) < 0) return 2;
+    if ((i64)lx(41, 2, 2, 0, 0, 0, 0) < 0) return 3;
+    if ((i64)lx(248, path("user"), path("fz:last"), (u64)buf, 8, ~1ul, 0) < 0) return 4;
+    u64 l[1] = { 1 };
+    if ((i64)lx(444, (u64)l, 8, 0, 0, 0, 0) < 0) return 5;
+    if ((i64)lx(272, 0x10000000, 0, 0, 0, 0, 0) < 0) return 6;           /* user */
+    if ((i64)lx(272, 0x00020000, 0, 0, 0, 0, 0) < 0) return 7;           /* mount */
+    if ((i64)lx(272, 0x40000000, 0, 0, 0, 0, 0) < 0) return 8;           /* network */
+    if ((i64)lx(272, 0x08000000, 0, 0, 0, 0, 0) < 0) return 9;           /* IPC */
+    if ((i64)lx(272, 0x04000000, 0, 0, 0, 0, 0) < 0) return 10;          /* UTS */
+    if ((i64)lx(272, 0x20000000, 0, 0, 0, 0, 0) < 0) return 11;          /* PID */
+    if ((i64)lx(165, path("t"), path("/tmp"), path("tmpfs"), 0, 0, 0) < 0) return 12;
+    if ((i64)lx(165, path("/tmp"), path("/tmp"), 0, 0x1000, 0, 0) < 0) return 13;
+    if ((i64)nl_open(12) < 0) return 14;
+    return 0;
+}
+
+static int obj_fuzz(u64 seed, u64 runs, u64 verbose) {
+    u64 ended = 0, killed = 0, good = 0;
+    tally = (u64 *)lx(9, 0, 4096, 3, 0x21, ~0ul, 0);
+    say("sysfuzz: objects seed "); say_num(seed); say("\n");
+    lx(83, path("/tmp"), 0777, 0, 0, 0, 0);
+    lx(95, 0, 0, 0, 0, 0, 0);
+    for (int i = 0; i < 6; i++) if (i != 4) lx(83, path(mpaths[i]), 0777, 0, 0, 0, 0);
+    for (u64 r = 0; r < runs; r++) {
+        u64 which = pick(NSCENES), user = pick(2), ns = pick(4) != 0;
+        if (!ns && !user) ns = 1;                      /* root's own network and mounts are the shell's too */
+        if (verbose) { say("O "); say_num(r); say(" "); say(scenes[which]); say(user ? " user" : " root"); say(ns ? " ns" : ""); }
+        for (int i = 0; i < 202; i++) tally[i] = 0;
+        u64 pid = lx(57, 0, 0, 0, 0, 0, 0);
+        if (pid == 0) {
+            rng = (seed << 20 | r) * 0x9E3779B97F4A7C15ul + 1;
+            scene(which, user, ns);
+            lx(231, 0, 0, 0, 0, 0, 0);
+        }
+        next();
+        u64 st = (i64)pid < 0 ? 0 : reap(pid, 20);
+        if (st == 256) killed++; else ended++;
+        good += tally[0];
+        if (verbose) { say(": "); say_num(tally[0]); say(" of "); say_num(tally[1]); say(st == 256 ? " worked, killed;" : " worked; errors");
+            for (u64 e = 1; e < 200; e++) if (tally[2 + e]) { say(" "); say_num(e); say("x"); say_num(tally[2 + e]); }
+            say("\n");
+        }
+    }
+    lx(166, path("/fzm"), 2, 0, 0, 0, 0);
+    for (int i = 5; i >= 0; i--) { lx(87, path(mpaths[i]), 0, 0, 0, 0, 0); lx(84, path(mpaths[i]), 0, 0, 0, 0, 0); }
+    u64 pid = lx(57, 0, 0, 0, 0, 0, 0);
+    if (pid == 0) lx(231, left_over(), 0, 0, 0, 0, 0);
+    u64 out = reap(pid, 50);
+    say("sysfuzz: objects seed "); say_num(seed); say(" ran "); say_num(runs); say(" runs: ");
+    say_num(ended); say(" ended, "); say_num(killed); say(" killed, "); say_num(good); say(" steps worked, ");
+    if (out) { say("USED UP: object "); say_num(out); say("\n"); return 1; }
+    say("nothing used up\n");
+    return 0;
+}
+
 u64 elf_main(u64 *sp) {
     if (!sp) return 1;
     u64 argc = sp[0];
     char **argv = (char **)(sp + 1);
     u64 seed = 0, calls = 2000, verbose = 0, elf = 0;
-    if (argc >= 2 && argv[1][0] == 'e') { elf = 1; argv++; argc--; }
+    if (argc >= 2 && (argv[1][0] == 'e' || argv[1][0] == 'o')) { elf = argv[1][0] == 'e' ? 1 : 2; argv++; argc--; }
     if (argc >= 2) for (char *s = argv[1]; *s >= '0' && *s <= '9'; s++) seed = seed * 10 + (u64)(*s - '0');
     if (argc >= 3) { calls = 0; for (char *s = argv[2]; *s >= '0' && *s <= '9'; s++) calls = calls * 10 + (u64)(*s - '0'); }
     if (argc >= 4 && argv[3][0] == 'v') verbose = 1;
@@ -621,18 +1184,20 @@ u64 elf_main(u64 *sp) {
     stack_lo = ((u64)sp - (1ul << 20)) & ~0xFFFul;
     if (elf) {
         if (lx(9, BUF_AT, BUF_SIZE, 3, 0x32, ~0ul, 0) != BUF_AT) return 2;
-        return (u64)elf_fuzz(seed, argc >= 3 ? calls : 50, verbose);
+        return (u64)(elf == 1 ? elf_fuzz : obj_fuzz)(seed, argc >= 3 ? calls : 50, verbose);
     }
 
-    /* SIGPIPE: ignored, so a write to a pipe nobody reads fails with EPIPE
-     * instead of ending the run. */
+    /* Signals: ignored, so a write to a pipe nobody reads fails with EPIPE,
+     * and a child whose exit signal is a random one (clone), a timer or a
+     * queue's notice does not end the run. SIGCHLD stays: `wait4` needs it. */
     struct { u64 handler, flags, restorer, mask; } ign = { 1, 0, 0, 0 };
-    lx(13, 13, (u64)&ign, 0, 8, 0, 0);
+    for (u64 g = 1; g <= 64; g++) if (g != 17) lx(13, g, (u64)&ign, 0, 8, 0, 0);
 
     if (lx(9, BUF_AT, BUF_SIZE, 3, 0x32, ~0ul, 0) != BUF_AT) {   /* MAP_PRIVATE|ANONYMOUS|FIXED */
         say("sysfuzz: cannot map the buffer\n");
         return 2;
     }
+    lx(33, 2, SAY_FD, 0, 0, 0, 0);                    /* for `say` */
     note_console(0, 0);
     note_console((u64)"/dev/console", 1);
     note_console((u64)"/dev/tty", 1);
@@ -686,7 +1251,16 @@ u64 elf_main(u64 *sp) {
             for (int k = 0; k < (nat ? 3 : 6); k++) { say(" "); say_hex(a[k]); }
             say("\n");
         }
-        if (nat) native(n, a[0], a[1], a[2]);
+        if (nat) {
+            u64 r = native(n, a[0], a[1], a[2]);
+            /* A native socket (41: UDP; 48 to 50: TCP) is nobody's and stays
+             * when its maker ends, and only root may close it: a few calls
+             * on it, and it goes before a later call gives root up. */
+            if ((n == 41 || (n >= 48 && n <= 50)) && r < 4096) {
+                for (int k = 0; k < 3; k++) native(n == 41 ? 42 + pick(4) : 51 + pick(5), r, a[1], a[2]);
+                native(n == 41 ? 46 : 53, r, 0, 0);
+            }
+        }
         else if (n == 59 || n == 322) {
             u64 c = lx_fork_then(n, a[0], a[1], a[2], a[3], a[4]);
             /* The program ends at once, unless what it inherited makes it

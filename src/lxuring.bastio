@@ -140,8 +140,8 @@ fn ur_rd(k: &mut Kernel, s: u64, off: u64, n: u64) -> bool
   return vfs_read_at(&mut k.fs, f - 1, off, n) == n;
 }
 
-/// A slot for a new ring: a free one, or one whose group has gone (its
-/// kernel row closed here); URING_N if none.
+/// A slot for a new ring: a free one, or one no descriptor leads to any more
+/// (its kernel row closed here); URING_N if none.
 fn ur_slot(k: &mut Kernel) -> u64
   requires kok(k)
   ensures kok(k) && result <= URING_N
@@ -150,7 +150,7 @@ fn ur_slot(k: &mut Kernel) -> u64
   while s < URING_N
     invariant s <= URING_N && kok(k)
   {
-    if get(k.sys, ursl(s, 0)) == 0 {
+    if get(k.sys, ursl(s, 0)) == 0 && grant(k, s, URING_N) == s {
       return s;
     }
     s = s + 1;
@@ -159,20 +159,15 @@ fn ur_slot(k: &mut Kernel) -> u64
   while s < URING_N
     invariant s <= URING_N && kok(k)
   {
-    let o = get(k.sys, ursl(s, 2));
-    let mut gone = o == 0 || o > NPROC;
-    if !gone {
-      let st = pget(k.procs, o - 1, F_STATE);
-      gone = st == FREE || st == ZOMBIE;
-    }
-    if gone {
+    let f = get(k.sys, ursl(s, 0));
+    if f != 0 && lk_opens(k, f - 1) % 0x100000000 <= 1 {   // only the kernel's own row is left
       let r = get(k.sys, ursl(s, 1));
       if r != 0 && r <= FD_ROWS {
         vfs_close(&mut k.fs, &mut k.mem, r - 1);
       }
       k.sys = set(k.sys, ursl(s, 0), 0);
       k.sys = set(k.sys, ursl(s, 1), 0);
-      return s;
+      return grant(k, s, URING_N);
     }
     s = s + 1;
   }

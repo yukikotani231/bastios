@@ -1976,6 +1976,26 @@ fn tcp_shutdown(c: &mut Nic, t: u64) -> bool
   }
 }
 
+/// How many connections the table holds, after making room for more if
+/// connection t is among its last eighth and there is memory.
+fn tcp_grow(c: &mut Nic, t: u64) -> u64
+  requires nic_ok(c)
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => { c = Nic::None; return 0; },
+    Nic::Up(mut n) => {
+      let have = len(n.tcbs) / TCB_W;
+      if have < TCBS && t >= have - have / 8 {
+        tcb_room(&mut n, have);
+      }
+      let r = len(n.tcbs) / TCB_W;
+      c = Nic::Up(n);
+      return r;
+    },
+  }
+}
+
 fn tcp_close(c: &mut Nic, t: u64) -> bool
   requires nic_ok(c)
   ensures nic_ok(c)

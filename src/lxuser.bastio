@@ -140,7 +140,7 @@ fn usr_gc(k: &mut Kernel) -> u64
     }
     s = s + 1;
   }
-  return free;
+  return grant(k, free, USR_N);
 }
 
 /// Is there a slot for a new user namespace?
@@ -173,6 +173,7 @@ fn userns_unshare(k: &mut Kernel, pid: u64) -> u64
   usr_put(&mut k, s, UMW_PAR, nsk_of(k, NSK_USER, pid));
   usr_put(&mut k, s, 0, id + 1);
   nsk_set(&mut k, NSK_USER, pid, id);
+  pr_moved_set(&mut k, pid, true);
   return 0;
 }
 
@@ -247,6 +248,33 @@ fn id_in(k: &Kernel, pid: u64, g: u64, x: u64) -> u64
     return v;
   }
   return um_out(k, s, g, v);
+}
+
+/// Whether id h of map g has a place in slot s's namespace.
+fn um_has(k: &Kernel, s: u64, g: u64, h: u64) -> bool
+  requires kok(k) && s < USR_N && g < 2
+{
+  let n = smaller(usr_get(k, s, UMW_CNT + g), UM_N);
+  let mut i = 0;
+  while i < n
+    invariant i <= n && n <= UM_N && s < USR_N && g < 2 && kok(k)
+  {
+    let outside = usr_get(k, s, um_w(g, i, 1)) % UM_BAD;
+    if h >= outside && h - outside < usr_get(k, s, um_w(g, i, 2)) % UM_BAD {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Whether the user namespace process pid is in maps both the owner and the
+/// group in own (uid + 2^32 * gid). The first one maps every id.
+fn ids_mapped(k: &Kernel, pid: u64, own: u64) -> bool
+  requires kok(k) && pid < NPROC
+{
+  let s = usr_slot_of(k, pid);
+  return s >= USR_N || (um_has(k, s, 0, own % ID_SPAN) && um_has(k, s, 1, own / ID_SPAN % ID_SPAN));
 }
 
 /// Whether process pid is the root of a user namespace other than the first:
@@ -534,9 +562,46 @@ fn um_writer_ok(k: &Kernel, pid: u64, s: u64, t: u64) -> bool
   return wn == nsk_of(k, NSK_USER, t) || wn == usr_get(k, s, UMW_PAR);
 }
 
+/// May process pid write any map of ids (g 0 users, 1 groups) into a
+/// namespace whose parent is par? It holds CAP_SETUID or CAP_SETGID there.
+fn um_priv(k: &Kernel, pid: u64, par: u64, g: u64) -> bool
+  requires kok(k) && pid < NPROC && g < 2
+{
+  let mut cap = CAP_SETUID;
+  if g == 1 {
+    cap = CAP_SETGID;
+  }
+  let wn = nsk_of(k, NSK_USER, pid);
+  // A set-user-ID helper (newuidmap, newgidmap) that lowered its effective
+  // user keeping the capability: it can take its root user id back anyway.
+  let kept = (id_get(k.procs, pid, F_SUID, false) == 0 || id_get(k.procs, pid, F_UID, false) == 0) && (cap_perm(k, pid) >> cap) % 2 == 1;
+  return cred_root(k.procs, pid) || kept || (wn != 0 && wn == par && ns_cap(k, pid, cap));
+}
+
+/// The access word for an open by process pid of user namespace file d:
+/// ACC_PRIV if it may write any map there. Only a descriptor opened so lets
+/// a privileged writer write one: a set-user-ID program must not write the
+/// map its caller opened and passed it as, say, its standard error.
+fn um_opened(k: &Kernel, pid: u64, d: u64) -> u64
+  requires kok(k) && pid < NPROC && d >= PROC_DEV + PSYS + SY_UM && d < PROC_DEV + PSYS + SY_UM + NPROC * UMF_N
+{
+  let w = um_which(d);
+  let mut par = 0;
+  let s = usr_slot_of(k, um_proc(d));
+  if s < USR_N {
+    par = usr_get(k, s, UMW_PAR) % MNS_MAX;
+  }
+  if w < 2 && um_priv(k, pid, par, w) {
+    return ACC_PRIV;
+  }
+  return 0;
+}
+
 /// Writes map g of the namespace of process t, from n bytes at user address
-/// va of process pid: lines "inside outside count". Returns n or -errno.
-fn um_map_write(k: &mut Kernel, pid: u64, t: u64, g: u64, va: u64, n: u64) -> u64
+/// va of process pid: lines "inside outside count". `opened`: whether the
+/// file was opened by a process that may write any map (um_opened). Returns
+/// n or -errno.
+fn um_map_write(k: &mut Kernel, pid: u64, t: u64, g: u64, va: u64, n: u64, opened: bool) -> u64
   requires kok(k) && pid < NPROC && t < NPROC && g < 2
   ensures kok(k)
 {
@@ -619,15 +684,7 @@ fn um_map_write(k: &mut Kernel, pid: u64, t: u64, g: u64, va: u64, n: u64) -> u6
   if cnt == 0 || at < m {
     return EINVAL;                          // nothing, or more extents than UM_N
   }
-  let mut cap = CAP_SETUID;
-  if g == 1 {
-    cap = CAP_SETGID;
-  }
-  let wn = nsk_of(k, NSK_USER, pid);
-  // A set-user-ID helper (newuidmap, newgidmap) that lowered its effective
-  // user keeping the capability: it can take its root user id back anyway.
-  let kept = (id_get(k.procs, pid, F_SUID, false) == 0 || id_get(k.procs, pid, F_UID, false) == 0) && (cap_perm(k, pid) >> cap) % 2 == 1;
-  if !cred_root(k.procs, pid) && !kept && !(wn != 0 && wn == par && ns_cap(k, pid, cap)) {
+  if !opened || !um_priv(k, pid, par, g) {
     // Anyone else maps only the one id they have: their effective user to
     // anything, their group only once setgroups is off.
     let mut own = id_get(k.procs, pid, F_UID, true);
@@ -683,8 +740,8 @@ fn um_setgroups_write(k: &mut Kernel, pid: u64, t: u64, va: u64, n: u64) -> u64
   return EINVAL;
 }
 
-/// write(2) to user namespace file d.
-fn um_write(k: &mut Kernel, pid: u64, d: u64, va: u64, n: u64) -> u64
+/// write(2) to user namespace file d, open in descriptor fd.
+fn um_write(k: &mut Kernel, pid: u64, fd: u64, d: u64, va: u64, n: u64) -> u64
   requires kok(k) && pid < NPROC && d >= PROC_DEV + PSYS + SY_UM && d < PROC_DEV + PSYS + SY_UM + NPROC * UMF_N
   ensures kok(k)
 {
@@ -692,5 +749,5 @@ fn um_write(k: &mut Kernel, pid: u64, d: u64, va: u64, n: u64) -> u64
   if w == 2 {
     return um_setgroups_write(&mut k, pid, um_proc(d), va, n);
   }
-  return um_map_write(&mut k, pid, um_proc(d), w, va, n);
+  return um_map_write(&mut k, pid, um_proc(d), w, va, n, ofd_lacks(k, fd_ofd(k, pid, fd), ACC_PRIV));
 }

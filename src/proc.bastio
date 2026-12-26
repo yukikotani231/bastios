@@ -135,6 +135,7 @@ const F_RSSM: u64 = 80 + REGS_EXT;
 const F_RTSEQ: u64 = 81 + REGS_EXT;
 const F_FXSEQ: u64 = 82 + REGS_EXT;    // the last count of the pages its address space has mapped that could be taken (cg_resident)
 const F_PROGN: u64 = 83 + REGS_EXT;   // the directory entry exec named the program file by, plus 1 (0: none): /proc/PID/exe says the path it was run by, not the first name of a hard-linked file
+const F_RSST: u64 = 84 + REGS_EXT;    // when F_RSSM was counted (k.ns + 1); row 0: when the memory shortage being dealt with began (src/oom.bastio), 0 for none
 const F_XSIG: u64 = 70;              // Linux: the signal its parent gets when it ends, plus 1 (clone's exit_signal); 0 is SIGCHLD
 const F_NETNS: u64 = 64;             // network (src/netns.bastio, src/lxnetlink.bastio)
 // File permission bits (src/lxperm.bastio).
@@ -537,8 +538,10 @@ const S_IFBLK: u64 = 0x61B0;           // a block device, rw-rw----
 // Pseudo-terminals (src/lxpty.bastio): PTY_N pairs of PTY_W words, and two
 // rings of PTY_CAP bytes each.
 const PTY_N: u64 = 64;
-const PTY_W: u64 = 53;                 // 16 + TERMIOS_SIZE, then the window's size in pixels
-const PTY_LEN: u64 = 3392;             // PTY_N * PTY_W
+const PTY_W: u64 = 55;                 // 16 + TERMIOS_SIZE, then the window's size in pixels, the owner and the mode
+const PTY_LEN: u64 = 3520;             // PTY_N * PTY_W
+const PT_W_OWN: u64 = 53;              // the slave's owner, uid + 2^32 * gid: whoever opened the master, until chown
+const PT_W_MODE: u64 = 54;             // the slave's mode, rw--w---- until chmod
 const PTY_CAP: u64 = 4096;
 const PTYB_LEN: u64 = 524288;         // 2 * PTY_N * PTY_CAP
 const TCSETA: u64 = 0x5406;           // TCSETAW and TCSETAF follow
@@ -564,6 +567,11 @@ const GFX_LEN: u64 = 131712;            // GFX_HDR + GFX_SLOTS * GFX_SLOT: /dev/
 const DEV_PTM: u64 = 128;              // an OF_PTY master is DEV_PTM + N
 const DEV_PTS: u64 = 192;              // and its slave, /dev/pts/N, DEV_PTS + N
 const DISK_GID: u64 = 6;               // group disk (files/group): the loop devices'
+const TTY_GID: u64 = 5;                // group tty: the terminals'
+const AUDIO_GID: u64 = 18;             // group audio: the sound card's devices
+const DIALOUT_GID: u64 = 20;           // group dialout: the serial port
+const INPUT_GID: u64 = 23;             // group input: the keyboard's and the mouse's events
+const VIDEO_GID: u64 = 27;             // group video: the screen
 
 // File locks (src/lxlock.bastio): LK_N entries of LK_W words, then for
 // each process the record lock it waits for in F_SETLKW, LK_WW words.
@@ -701,11 +709,15 @@ const CAP_SYS_RESOURCE: u64 = 24;
 const CAP_SYS_NICE: u64 = 23;
 const CAP_IPC_LOCK: u64 = 14;
 const CAP_NET_BIND_SERVICE: u64 = 10;
+const CAP_SETFCAP: u64 = 31;
+const CAP_KILL: u64 = 5;
+const CAP_MKNOD: u64 = 27;
 const CAP_CHOWN: u64 = 0;
 const CAP_DAC_OVERRIDE: u64 = 1;
 const CAP_SYS_ADMIN: u64 = 21;
 const CAP_SETGID: u64 = 6;
 const CAP_SETUID: u64 = 7;
+const CAP_SYS_PTRACE: u64 = 19;
 const CAP_SYS_BOOT: u64 = 22;
 const CAP_SETPCAP: u64 = 8;
 const PQ_N: u64 = 32;                  // POSIX message queues (SYS_PQ + PQ_N * 12 words = SYS_LEN)
@@ -728,7 +740,12 @@ const OF_ACC: u64 = 8;                // the access an open did not ask for: ACC
 const ACC_NOWRITE: u64 = 1;
 const ACC_NOREAD: u64 = 2;
 const ACC_CLONE: u64 = 16;            // with ACC_PATH: a detached copy of a directory's mount, from open_tree(OPEN_TREE_CLONE) (src/lxmountapi.bastio)
-const ACC_PATH: u64 = 8;              // a directory opened O_PATH: a handle for the name only
+const ACC_PATH: u64 = 8;              // a directory or device opened O_PATH: a handle for the name only
+const ACC_GONE: u64 = 32;            // a private /proc file of a program that has ended (proc_files_end, src/lxprocfs.bastio)
+const ACC_PRIV: u64 = 64;            // a /proc/PID/uid_map or gid_map opened by a process that may write any map (src/lxuser.bastio)
+const ACC_REC: u64 = 0x1000000;       // with ACC_CLONE: the mounts below come along (AT_RECURSIVE)
+const ACC_RATT: u64 = 0x2000000;      // with ACC_REC: and get the attributes set on the clone too
+const ACC_MNT: u64 = 0x100000;       // times the statfs flags ST_RDONLY (1), ST_NOSUID (2), ST_NODEV (4) and ST_NOEXEC (8) of the mount a file or directory was opened through
 const ACC_LINK: u64 = 4;              // opened O_PATH | O_NOFOLLOW on a /proc/PID/fd link: a handle on the link, not on its file
 const OWN_TYPE: u64 = 4294967296;     // 2^32
 const OF_FREE: u64 = 0;
@@ -856,7 +873,7 @@ fn swap_spill(tx: &mut Buf, a: u64, b: u64)
 }
 
 const MT_N: u64 = 256;                // mounts of mount namespaces, in all (src/lxns.bastio)
-const ME_W: u64 = 9;                  // words per mount
+const ME_W: u64 = 11;                 // words per mount
 // After the mounts, k.mns keeps the other namespaces (src/lxns.bastio):
 // each process's UTS, IPC and PID namespace, the next id of each kind, the
 // host and domain names of UTS namespaces other than the first (whose
@@ -1307,7 +1324,9 @@ struct Kernel {
   mt_hi: u64,           // one past the highest mount entry ever given to a namespace (me_set): no later one is in use
   pid_hi: u64,          // one past the highest process id ever handed out by new_pid_from: every row from there on is FREE (scans for a ready process stop there)
   fd_hi: u64,           // one past the highest descriptor number ever open: every non-zero word of lxfd is below it (rows are scanned only that far)
+  asker: u64,           // the process whose system call is being handled (grant, src/lxcap.bastio)
   ux_xtra: bool,        // some channel may hold extra descriptions in flight (set by sendmsg, cleared by ux_reap once none does): unref_value skips its scan while false
+  ux_loop: bool,        // a unix socket may be in flight over a unix socket (set by sendmsg, cleared by ux_cycles once none is): unref_value looks for cycles only while true
   ofd_hi: u64,          // one past the highest open file description ever made: no later one is in use (scans stop there)
   socks: bool,          // a process may be in SOCKWAIT (nap sets it, sock_wake clears it): false lets sock_wake return at once
 }
@@ -1635,7 +1654,7 @@ fn spawn_as(k: &mut Kernel, prog: u64, parent: u64, name: Str) -> u64
   let total = start_env(&mut args, alen);
   let src = Src { file: false, prog: prog, f: 0, size: slen(prog_image(prog)), nh: 0 };
   let rn = layout_rnd(&mut k.rng, k.sys, k.procs, pid);
-  let sp = load_image(&mut k.mem, &mut k.txt, &mut k.fs, &mut k.procs, rn, k.tsc, k.epoch, pid, src, Src { file: false, prog: NPROGS, f: 0, size: 0, nh: 0 }, args, alen, total, false);
+  let sp = load_image(&mut k.mem, &mut k.txt, &mut k.fs, &mut k.procs, rn, k.tsc, k.epoch, pid, src, Src { file: false, prog: NPROGS, f: 0, size: 0, nh: 0 }, args, alen, total, false, AuxIds { uid: 0, euid: 0, gid: 0, egid: 0, secure: 0 });
   bfree(args);
   let ok = sp is Space::Mapped;
   put_space(&mut k.spaces, pid, sp);
@@ -1862,8 +1881,28 @@ fn new_pid_from(k: &mut Kernel, round: bool) -> u64
     return pid;
   }
   let cap = len(k.procs) / STRIDE;
-  if cap >= NPROC {
+  if !proc_rows(&mut k) {
     return 0;
+  }
+  let grown = free_pid(k.procs, cap, k.pid_hi);
+  if grown >= k.pid_hi && grown != 0 {
+    k.pid_hi = grown + 1;
+  }
+  if grown != 0 && round {
+    pset(&mut k.procs, 0, F_START, grown);
+  }
+  return grown;
+}
+
+/// Doubles the rows of the per-process tables, up to NPROC. False if they
+/// are at that already or memory runs out.
+fn proc_rows(k: &mut Kernel) -> bool
+  requires kok(k)
+  ensures kok(k)
+{
+  let cap = len(k.procs) / STRIDE;
+  if cap >= NPROC {
+    return false;
   }
   let mut n = cap * 2;
   if n < PGROW {
@@ -1876,16 +1915,9 @@ fn new_pid_from(k: &mut Kernel, round: bool) -> u64
   if !zgrow(&mut k.sigact, n * SIGACT_ROW) || !zgrow(&mut k.cwd, n * CWD_STRIDE)
      || !zgrow(&mut k.croot, n * CWD_STRIDE) || !zgrow(&mut k.lxfd, n * LXNFD)
      || !zgrow(&mut k.fs.ftab, (FD_POOL + n * NFD) * FD_STRIDE) || !zgrow(&mut k.sigsave, n * SIGSAVE_ROW) || !zgrow(&mut k.maps, n * MP_ROW) || !zgrow(&mut k.procs, n * STRIDE) {
-    return 0;
+    return false;
   }
-  let grown = free_pid(k.procs, cap, k.pid_hi);
-  if grown >= k.pid_hi && grown != 0 {
-    k.pid_hi = grown + 1;
-  }
-  if grown != 0 && round {
-    pset(&mut k.procs, 0, F_START, grown);
-  }
-  return grown;
+  return true;
 }
 
 /// Writes `name` (at most ARGV0_MAX bytes of it) and a NUL into `args`:
@@ -1969,7 +2001,7 @@ fn interp_elf(v: &mut Vfs, e: Elf, isrc: Src, rn: Rnd) -> Elf
 /// process `pid` up to start it: program, registers, program break.
 /// Returns `Space::Empty`, changing nothing, if the image is malformed or
 /// memory runs out. The caller installs the space.
-fn load_image(m: &mut Mem, txt: &mut Store, v: &mut Vfs, procs: &mut Buf, rn: Rnd, t: Tsc, epoch: u64, pid: u64, src: Src, isrc0: Src, args: &Bytes, alen: u64, total: u64, lazy: bool) -> Space
+fn load_image(m: &mut Mem, txt: &mut Store, v: &mut Vfs, procs: &mut Buf, rn: Rnd, t: Tsc, epoch: u64, pid: u64, src: Src, isrc0: Src, args: &Bytes, alen: u64, total: u64, lazy: bool, ids: AuxIds) -> Space
   requires mem_ok(m) && store_ok(txt) && vfs_ok(v) && ptab_ok(procs) && pid < NPROC && alen <= total && total <= ARGS_MAX && total <= blen(args) && rnd_ok(rn)
   ensures mem_ok(m) && store_ok(txt) && vfs_ok(v) && ptab_ok(procs)
   ensures result is Space::Mapped ==> pt_level(result.Mapped) == 4
@@ -2029,7 +2061,7 @@ fn load_image(m: &mut Mem, txt: &mut Store, v: &mut Vfs, procs: &mut Buf, rn: Rn
       return Space::Empty;
     }
   }
-  let sp = build_space(&mut m, &mut txt, &mut v, src, img, elf, e, isrc, ie, lz, size, args, alen, total, rn, t, epoch);
+  let sp = build_space(&mut m, &mut txt, &mut v, src, img, elf, e, isrc, ie, lz, size, args, alen, total, rn, t, epoch, ids);
   if sp is Space::Empty {
     return sp;
   }
@@ -2123,14 +2155,14 @@ fn interp_src(v: &mut Vfs, src: Src, e: Elf) -> Src
 
 /// The address space for a checked image: ELF, or a BastiOS image needing
 /// `size` bytes of memory.
-fn build_space(m: &mut Mem, txt: &mut Store, v: &mut Vfs, src: Src, img: Str, elf: bool, e: Elf, isrc: Src, ie: Elf, lz: Lz, size: u64, args: &Bytes, alen: u64, total: u64, rn: Rnd, t: Tsc, epoch: u64) -> Space
+fn build_space(m: &mut Mem, txt: &mut Store, v: &mut Vfs, src: Src, img: Str, elf: bool, e: Elf, isrc: Src, ie: Elf, lz: Lz, size: u64, args: &Bytes, alen: u64, total: u64, rn: Rnd, t: Tsc, epoch: u64, ids: AuxIds) -> Space
   requires mem_ok(m) && store_ok(txt) && vfs_ok(v) && (elf ==> (e.ok && elf_fits(src.size, e) && elf_fits(isrc.size, ie))) && (!elf ==> size <= IMAGE_MAX)
   requires alen <= total && total <= ARGS_MAX && total <= blen(args) && rnd_ok(rn)
   ensures mem_ok(m) && store_ok(txt) && vfs_ok(v)
   ensures result is Space::Mapped ==> pt_level(result.Mapped) == 4
 {
   if elf {
-    return elf_space(&mut m, &mut txt, &mut v, src, e, isrc, ie, lz, args, alen, total, rn, t, epoch);
+    return elf_space(&mut m, &mut txt, &mut v, src, e, isrc, ie, lz, args, alen, total, rn, t, epoch, ids);
   }
   return new_space(&mut m, img, size);
 }
@@ -2197,6 +2229,7 @@ fn terminate(k: &mut Kernel, mmu: &Mmu, who: u64, code0: u64)
   close_unshared(&mut k, pid);
   pr_exit(&mut k, pid);                    // children asking for a parent-death signal
   netns_exit(&mut k, pid);                 // its network namespace ends with its last process
+  pty_leader_end(&mut k, pid);             // the terminal of the session it led is free (src/lxpty.bastio)
   pset(&mut k.procs, pid, F_STATE, ZOMBIE);
   pset(&mut k.procs, pid, F_CODE, code);
   pidns_exit(&mut k, pid);                 // the init of a PID namespace takes the rest with it
@@ -2213,6 +2246,7 @@ fn terminate(k: &mut Kernel, mmu: &Mmu, who: u64, code0: u64)
       k.sys = set(k.sys, SYS_REAP, sat_add(get(k.sys, SYS_REAP), 1));
       if np != 0 && np != c {
         pset(&mut k.procs, c, F_PARENT, np);
+        pset(&mut k.procs, c, F_XSIG, 0);     // SIGCHLD: the signal clone chose was for the parent that ended
         if state(k.procs, c) == ZOMBIE {
           wake_waiters(&mut k, np);           // its wait4 collects the zombie
           child_ended(&mut k, np, c);
