@@ -145,6 +145,95 @@ static int edge_once(void) {
     return ok;
 }
 
+/* The same for the sockets a runtime such as Go's leaves registered for both
+ * directions while they are idle: `fd` is always writable, and what `put`
+ * sends to it is an edge each time. Two arrivals with nothing read between
+ * them are two edges. */
+static int idle_once(int fd, void (*put)(int), int to) {
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.fd = fd}, out[4];
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+    int ok = waitfor(ep, fd, EPOLLOUT, 1000) != 0;
+    ok &= epoll_wait(ep, out, 4, 100) == 0;
+    for (int i = 0; i < 2; i++) {
+        put(to);
+        ok &= (waitfor(ep, fd, EPOLLIN, 1000) & EPOLLIN) != 0;
+        ok &= epoll_wait(ep, out, 4, 100) == 0;
+    }
+    close(ep);
+    return ok;
+}
+
+static void put_bytes(int fd) { write(fd, "x", 1); }
+
+static int udp_once(void) {
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t n = sizeof sa;
+    if (bind(a, (void *)&sa, sizeof sa) || getsockname(a, (void *)&sa, &n) || connect(b, (void *)&sa, sizeof sa)) return 0;
+    int ok = idle_once(a, put_bytes, b);
+    close(a); close(b);
+    return ok;
+}
+
+static int unix_once(int type) {
+    int sv[2];
+    if (socketpair(AF_UNIX, type, 0, sv)) return 0;
+    int ok = idle_once(sv[0], put_bytes, sv[1]);
+    close(sv[0]); close(sv[1]);
+    return ok;
+}
+
+/* A unix peer that closes is an edge. */
+static int unix_hup_edge(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 0;
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.fd = sv[0]}, out[4];
+    epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev);
+    int ok = waitfor(ep, sv[0], EPOLLOUT, 1000) != 0 && epoll_wait(ep, out, 4, 100) == 0;
+    close(sv[1]);
+    ok &= (waitfor(ep, sv[0], EPOLLHUP, 1000) & (EPOLLIN | EPOLLHUP)) == (EPOLLIN | EPOLLHUP);
+    close(sv[0]); close(ep);
+    return ok;
+}
+
+/* A full unix socket becomes writable again, which is an edge, when the
+ * other end reads. */
+static int unix_room_edge(void) {
+    int sv[2];
+    char b[4096];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv)) return 0;
+    memset(b, 0, sizeof b);
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.fd = sv[0]};
+    epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev);
+    while (write(sv[0], b, sizeof b) > 0) {}
+    int ok = errno == EAGAIN && !waitfor(ep, sv[0], EPOLLOUT, 100);
+    while (read(sv[1], b, sizeof b) > 0) {}
+    ok &= waitfor(ep, sv[0], EPOLLOUT, 1000) != 0 && write(sv[0], b, 1) == 1;
+    close(sv[0]); close(sv[1]); close(ep);
+    return ok;
+}
+
+/* Asks a netlink socket for the list of links; the answer arrives on it. */
+static void put_getlink(int fd) {
+    /* struct nlmsghdr (RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP) and struct
+     * rtgenmsg; the C library's headers lack linux/netlink.h. */
+    struct { unsigned len; unsigned short type, flags; unsigned seq, pid; unsigned char family, pad[3]; } r = {17, 18, 0x301, 0, 0, AF_UNSPEC, {0}};
+    char b[16384];
+    while (recv(fd, b, sizeof b, MSG_DONTWAIT) > 0) {}
+    send(fd, &r, r.len, 0);
+}
+
+static int netlink_once(void) {
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, 0 /* NETLINK_ROUTE */);
+    if (s < 0) return 0;
+    int ok = idle_once(s, put_getlink, s);
+    close(s);
+    return ok;
+}
+
 /* FIONREAD (SIOCINQ) on a TCP connection: the bytes waiting to be read (the
  * Dart VM sizes its reads by it and reads one byte at a time when it fails). */
 static int tcp_fionread(void) {
@@ -195,6 +284,12 @@ int main(void) {
     EXPECT("the same when the interest was changed with EPOLL_CTL_MOD", asleep_then_data(1));
     EXPECT("data written before shutdown(SHUT_WR) arrives, then the end of file", write_then_shutdown());
     EXPECT("an edge-triggered TCP socket is reported once per edge, not on every wait", edge_once());
+    EXPECT("an idle edge-triggered UDP socket is reported once per datagram", udp_once());
+    EXPECT("an idle edge-triggered unix stream socket is reported once per write", unix_once(SOCK_STREAM));
+    EXPECT("an idle edge-triggered unix datagram socket is reported once per message", unix_once(SOCK_DGRAM));
+    EXPECT("a unix peer that closes is an edge", unix_hup_edge());
+    EXPECT("room in a full unix stream socket is an edge", unix_room_edge());
+    EXPECT("an idle edge-triggered netlink socket is reported once per answer", netlink_once());
     EXPECT("FIONREAD on a TCP connection counts the bytes waiting", tcp_fionread());
     EXPECT("FIONREAD on a unix stream socket counts the bytes waiting", unix_fionread());
     EXPECT("FIONREAD on a listening socket fails with EINVAL", listener_fionread());
