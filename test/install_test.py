@@ -7,9 +7,9 @@ blank disk in QEMU, then boots the disk alone, and checks the new system.
 The installer is driven over the serial line as a person would drive it:
 the Limine menu starts it by default, it asks for `erase`, and at the end
 for Enter, which restarts the machine (QEMU exits: -no-reboot). The new
-disk is then checked on the host (a GPT with the three partitions, BastiOS's
-type on the last, and an EFI system partition holding Limine and the kernel,
-which are the files on the installer's payload) and booted by itself, BIOS or
+disk is then checked on the host (a GPT with the six partitions, BastiOS's
+type on the last, an EFI system partition holding Limine, and the kernel in
+system slot a) and booted by itself, BIOS or
 UEFI as given, with no CD: Limine's menu, the kernel finding its partition,
 a file the installer wrote, and Alpine Linux's shell through /disk/alpine.
 
@@ -149,22 +149,25 @@ buf = open(disk, "rb").read(1 << 20)
 check("a protective MBR", buf[450] == 0xEE and buf[510:512] == b"\x55\xaa")
 check("Limine's boot code in sector 0", any(buf[:440]))
 check("a GPT", buf[512:520] == b"EFI PART")
-ents = buf[1024:1024 + 3 * 128]
-types = [uuid.UUID(bytes_le=ents[i * 128:i * 128 + 16]) for i in range(3)]
-check("the BIOS boot, EFI system and BastiOS partitions",
+ents = buf[1024:1024 + 6 * 128]
+types = [uuid.UUID(bytes_le=ents[i * 128:i * 128 + 16]) for i in range(6)]
+check("the BIOS boot, EFI system, slot, boot state and BastiOS partitions",
       types == [uuid.UUID("21686148-6449-6e6f-744e-656564454649"), uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"),
-                uuid.UUID("e0c9ea2a-d5f1-45b3-a799-0a7bec83d701")], str(types))
-first, last = struct.unpack_from("<QQ", ents, 2 * 128 + 32)
+                uuid.UUID("e0c9ea2b-d5f1-45b3-a799-0a7bec83d701"), uuid.UUID("e0c9ea2c-d5f1-45b3-a799-0a7bec83d701"),
+                uuid.UUID("e0c9ea2d-d5f1-45b3-a799-0a7bec83d701"), uuid.UUID("e0c9ea2a-d5f1-45b3-a799-0a7bec83d701")], str(types))
+first, last = struct.unpack_from("<QQ", ents, 5 * 128 + 32)
 check("the BastiOS partition runs to the end of the disk", last == DISK_MIB * 2048 - 34, f"{first} {last}")
 if shutil.which("fsck.fat") and shutil.which("mdir"):
-    esp_first, esp_last = struct.unpack_from("<QQ", ents, 128 + 32)
-    esp = os.path.join(tmp.name, "esp.img")
-    with open(disk, "rb") as f, open(esp, "wb") as o:
-        f.seek(esp_first * 512)
-        o.write(f.read((esp_last - esp_first + 1) * 512))
-    ls = subprocess.run(["mdir", "-i", esp, "-/", "-b", "::"], capture_output=True, text=True).stdout
-    for want in ("::/EFI/BOOT/BOOTX64.EFI", "::/boot/bastios.elf", "::/boot/limine/limine.conf"):
-        check(f"the EFI system partition has {want[2:]}", want in ls, ls)
+    for part, name, files in ((1, "the EFI system partition", ("::/EFI/BOOT/BOOTX64.EFI", "::/EFI/BOOT/BOOTIA32.EFI", "::/boot/limine/limine.conf")),
+                              (2, "system slot a", ("::/bastios.elf",))):
+        vol_first, vol_last = struct.unpack_from("<QQ", ents, part * 128 + 32)
+        vol = os.path.join(tmp.name, "vol.img")
+        with open(disk, "rb") as f, open(vol, "wb") as o:
+            f.seek(vol_first * 512)
+            o.write(f.read((vol_last - vol_first + 1) * 512))
+        ls = subprocess.run(["mdir", "-i", vol, "-/", "-b", "::"], capture_output=True, text=True).stdout
+        for want in files:
+            check(f"{name} has {want[2:]}", want in ls, ls)
 
 # ------------------------------------------------------------ the new system, alone
 q = machine(False)
@@ -176,6 +179,9 @@ s.send("cat disk/a/etc/alpine-release\r")
 at = step(s, "\nbastios> ", "the shell answers", at)
 check("Alpine Linux is on the disk", re.search(r"\n\d+\.\d+\.\d+\n", s.text()[-80:]) is not None, s.text()[-400:])
 s.send("ash\r")
+s.send("bstboot\r")
+at = step(s, "slot b: empty", "bstboot reads the boot state", at)
+check("the new system runs from slot a", re.search(r"slot a: \S+, running, known to work\n", s.text()) is not None, s.text()[-400:])
 s.send("/disk/alpine\r")
 at = step(s, "# ", "Alpine's shell starts", at)
 s.send("cat /etc/os-release | head -n 1; echo sum$((6 * 7))\r")

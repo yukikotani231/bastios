@@ -1,0 +1,127 @@
+diff --git a/common/drivers/disk.h b/common/drivers/disk.h
+index bb3e83e..ef63b6f 100644
+--- a/common/drivers/disk.h
++++ b/common/drivers/disk.h
+@@ -22,5 +22,6 @@ enum {
+ 
+ void disk_create_index(void);
+ int disk_read_sectors(struct volume *volume, void *buf, uint64_t block, size_t count);
++int disk_write_sectors(struct volume *volume, const void *buf, uint64_t block, size_t count);
+ 
+ #endif
+diff --git a/common/drivers/disk.s2.c b/common/drivers/disk.s2.c
+index ba772f0..5cff33d 100644
+--- a/common/drivers/disk.s2.c
++++ b/common/drivers/disk.s2.c
+@@ -141,6 +141,34 @@ int disk_read_sectors(struct volume *volume, void *buf, uint64_t block, size_t c
+     return DISK_SUCCESS;
+ }
+ 
++int disk_write_sectors(struct volume *volume, const void *buf, uint64_t block, size_t count) {
++    struct dap dap = {0};
++
++    if (count * volume->sector_size > XFER_BUF_SIZE)
++        panic(false, "XFER");
++
++    if (xfer_buf == NULL)
++        xfer_buf = conv_mem_alloc(XFER_BUF_SIZE);
++
++    memcpy(xfer_buf, buf, count * volume->sector_size);
++
++    dap.size    = 16;
++    dap.count   = count;
++    dap.segment = rm_seg(xfer_buf);
++    dap.offset  = rm_off(xfer_buf);
++    dap.lba     = block;
++
++    struct rm_regs r = {0};
++    r.eax = 0x4300;
++    r.edx = volume->drive;
++    r.esi = (uint32_t)rm_off(&dap);
++    r.ds  = rm_seg(&dap);
++
++    rm_int(0x13, &r, &r);
++
++    return r.eflags & EFLAGS_CF ? DISK_FAILURE : DISK_SUCCESS;
++}
++
+ static bool detect_sector_size(struct volume *volume) {
+     struct dap dap = {0};
+ 
+@@ -343,6 +371,17 @@ int disk_read_sectors(struct volume *volume, void *buf, uint64_t block, size_t c
+     }
+ }
+ 
++int disk_write_sectors(struct volume *volume, const void *buf, uint64_t block, size_t count) {
++    EFI_BLOCK_IO *io = volume->block_io;
++
++    if (io->WriteBlocks(io, io->Media->MediaId, block, count * volume->sector_size, (void *)buf) != EFI_SUCCESS
++     || io->FlushBlocks(io) != EFI_SUCCESS) {
++        return DISK_FAILURE;
++    }
++
++    return DISK_SUCCESS;
++}
++
+ static struct volume *pxe_from_efi_handle(EFI_HANDLE efi_handle) {
+     static struct volume *vol = NULL;
+ 
+diff --git a/common/lib/panic.s2.c b/common/lib/panic.s2.c
+index 8bbc050..afa7348 100644
+--- a/common/lib/panic.s2.c
++++ b/common/lib/panic.s2.c
+@@ -11,6 +11,7 @@
+ #include <lib/getchar.h>
+ #include <lib/gterm.h>
+ #include <lib/term.h>
++#include <lib/abstate.h>
+ #include <mm/pmm.h>
+ #include <menu.h>
+ 
+@@ -47,6 +48,11 @@ noreturn void panic(bool allow_menu, const char *fmt, ...) {
+     print("\n");
+     print_stacktrace(NULL);
+ 
++#if defined (BIOS)
++    if (stage3_loaded == true)
++#endif
++        abstate_panic();
++
+     if (
+ #if defined (BIOS)
+       stage3_loaded == true &&
+diff --git a/common/linker_bios.ld.in b/common/linker_bios.ld.in
+index 7154ec9..e77e539 100644
+--- a/common/linker_bios.ld.in
++++ b/common/linker_bios.ld.in
+@@ -33,6 +33,7 @@ SECTIONS
+         stage3_common = .;
+         build_id_s3 = .;
+         full_map = .;
++        abstate_panic = .;
+         getchar = .;
+         menu = .;
+         booting_from_editor = .;
+diff --git a/common/menu.c b/common/menu.c
+index f69eb61..d1206ec 100644
+--- a/common/menu.c
++++ b/common/menu.c
+@@ -5,6 +5,7 @@
+ #include <config.h>
+ #include <menu.h>
+ #include <lib/bli.h>
++#include <lib/abstate.h>
+ #include <lib/print.h>
+ #include <lib/misc.h>
+ #include <lib/libc.h>
+@@ -1216,6 +1217,10 @@ noreturn void _menu(bool first_run) {
+     }
+ #endif
+ 
++    if (first_run) {
++        selected_entry = abstate_select(selected_entry);
++    }
++
+     // Use print tree to load up selected_menu_entry and determine if the
+     // default entry is valid.
+     size_t max_entries = print_tree(0, 0, NULL, 0, 0, selected_entry, menu_tree, &selected_menu_entry, NULL, NULL);
