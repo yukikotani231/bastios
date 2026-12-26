@@ -75,6 +75,7 @@ const UXLC0: u64 = 1152;                // UXC0 + 2 * UX_N: the listeners' crede
 const UXH0: u64 = 1216;                 // UXLC0 + 2 * UX_LIS: the listeners' socket files
 const UXE0: u64 = 1248;                 // UXH0 + UX_LIS: the other descriptions in flight, UX_XTRA per channel
 const UXO0: u64 = 3168;                 // UXE0 + UX_N * UX_XTRA: where in the channel the in-flight message starts
+const UXG0: u64 = 3296;                 // UXO0 + UX_N: how often each channel changed, for edge-triggered epoll entries (ux_gen)
 const SO_PEERCRED: u64 = 17;
 const UX_DG: u64 = 16;                 // word 3: a datagram socket
 const SUN_LEN: u64 = 110;              // sizeof(struct sockaddr_un)
@@ -95,6 +96,7 @@ fn uc_set(k: &mut Kernel, c: u64, f: u64, v: u64)
   ensures kok(k)
 {
   k.ux = set(k.ux, c * UX_W + f, v);
+  k.ux = set(k.ux, UXG0 + c, get(k.ux, UXG0 + c) % 1099511627776 + 1);
 }
 
 /// Channel c's head and count as a core Ring over its UX_CAP bytes of
@@ -1551,6 +1553,40 @@ fn ux_name(k: &mut Kernel, pid: u64, fd: u64, addr: u64, lenp: u64, peer: bool) 
     return sun_name_out(&mut k, pid, addr, lenp, u.x, 2);
   }
   return sun_out(&mut k, pid, addr, lenp);
+}
+
+/// For an edge-triggered epoll entry on unix socket fd: a sum of the change
+/// counts of the channels it reads and writes, which grows whenever data
+/// arrives, room is made or an end is shut or closed (and when this end
+/// itself reads or writes, which costs such an entry one report too many).
+/// 0 for a socket with no channel: a listener, or one not yet connected.
+fn ux_gen(k: &Kernel, pid: u64, fd: u64) -> u64
+  requires kok(k) && pid < NPROC
+{
+  let u = ux_look(k, pid, fd);
+  if u.err != 0 {
+    return 0;
+  }
+  if u.mode == UM_CONN {
+    let rx = u.x % UX_N;
+    let tx = u.x / UX_N % UX_N;
+    return get(k.ux, UXG0 + rx) % 1099511627777 + get(k.ux, UXG0 + tx) % 1099511627777 + 1;
+  }
+  if u.mode == UM_DGRAM {
+    let mut g = 1;
+    if u.x % UX_S != 0 {
+      let rc = ul_get(k, u.x % UX_S - 1, 2);
+      if rc < UX_N {
+        g = g + get(k.ux, UXG0 + rc) % 1099511627777;
+      }
+    }
+    let tc = ux_dg_chan(k, u.x / UX_S % UX_S, u.x / (UX_S * UX_S));
+    if tc < UX_N {
+      g = g + get(k.ux, UXG0 + tc) % 1099511627777;
+    }
+    return g;
+  }
+  return 0;
 }
 
 /// What a poll on a unix socket finds now: a listener is readable when a
