@@ -251,6 +251,7 @@ fn nic_net_exchange_blk(c: &mut Nic, b: &mut Blk)
     Blk::Virtio(v) => { b = Blk::Virtio(v); },
     Blk::Nvme(n) => { b = Blk::Nvme(n); },
     Blk::Ahci(h) => { b = Blk::Ahci(h); },
+    Blk::Sd(s) => { b = Blk::Sd(s); },
     Blk::Loop(l) => { b = Blk::Loop(l); },
   }
 }
