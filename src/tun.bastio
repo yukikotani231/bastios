@@ -250,13 +250,15 @@ fn tun_push(n: &mut Net, i: u64, flen: u64)
   q_send(&mut n, i, flen);
 }
 
-/// Makes room in the loopback queue for a frame of flen bytes.
+/// Makes room in the loopback queue for a frame of flen bytes. A frame that
+/// starts over at the queue's front leaves fewer than flen bytes unused at
+/// its end (q_put), so twice the length is always enough.
 fn tun_drain(n: &mut Net, flen: u64)
   requires net_ok(n) && flen <= NET_BUF
   ensures net_ok(n)
 {
   let mut k = 0;
-  while k < 8 && lo_room(n, flen) == NO_SOCK
+  while k < 8 && (n.lo_n >= LOQ || LO_BYTES - n.lo_used < 2 * flen)
     invariant k <= 8 && net_ok(n)
   {
     net_poll(&mut n);
