@@ -1148,12 +1148,12 @@ def main():
         disk = os.path.join(args.out, "alsa-run.img")
         disk_copy(args.alsa_disk, disk)
         lanes.append(("alsa", disk, [("alsa", "Sound (alsa-utils)", applets_lane(alsa, 120))]))
-    if args.server_disk and lane_chosen("server") and args.arch == "x86_64":
+    if args.server_disk and lane_chosen("server"):
         # Ubuntu's Redis, memcached and nginx (glibc), reached over loopback.
         disk = os.path.join(args.out, "server-run.img")
         disk_copy(args.server_disk, disk)
         lanes.append(("server", disk, [("server", "Servers (Redis, memcached, nginx)", applets_lane(server, 300))]))
-    if args.db_disk and lane_chosen("db") and args.arch == "x86_64":
+    if args.db_disk and lane_chosen("db"):
         disk = os.path.join(args.out, "db-run.img")
         disk_copy(args.db_disk, disk)
         lanes.append(("db", disk, [("db", "Databases (MariaDB)", applets_lane(db, 300))], "1G"))

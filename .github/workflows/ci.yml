@@ -781,8 +781,11 @@ jobs:
             lanes: alpine3,alpine4
             disks: alpine.img
             cache: alpine
+          - part: servers
+            lanes: server,db
+            disks: server.img db.img
           - part: rest
-            skip: main1,bastio,dev,alpine,alpine2,alpine3,alpine4,alpine5
+            skip: main1,bastio,dev,alpine,alpine2,alpine3,alpine4,alpine5,server,db
             disks: disk.img debian.img node.img
     env:
       # Raise it to drop the third-party cache entry below (a bad entry is

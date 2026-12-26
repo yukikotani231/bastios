@@ -440,6 +440,41 @@ fn w_zero(m: &mut Mem, l3: &mut PageTable, p: u64) -> bool
   return r;
 }
 
+/// Is window page p of level-2 table l2 a copy-on-write page (shared with the
+/// process fork made it with, until one of them writes it)? Nothing changes.
+fn l2_cowq(m: &mut Mem, l2: &mut PageTable, p: u64) -> bool
+  requires mem_ok(m) && pt_level(l2) == 2 && p < L2_PAGES && pt_leases(l2) == 0
+  ensures mem_ok(m) && pt_level(l2) == 2 && pt_leases(l2) == 0
+{
+  let t = p / 512;
+  if !pt_has(l2, t) {
+    return false;
+  }
+  let mut l1 = pt_take(&mut l2, t);
+  let mut r = false;
+  if pt_has(l1, p % 512) && pt_shared(l1, p % 512) && !pt_writable(l1, p % 512) {
+    let s = pt_take_shared(&mut l1, p % 512);
+    r = is_cow_page(m, s);
+    pt_put_shared(&mut l1, p % 512, s, false);
+  }
+  pt_put(&mut l2, t, l1);
+  return r;
+}
+
+fn w_cowq(m: &mut Mem, l3: &mut PageTable, p: u64) -> bool
+  requires mem_ok(m) && pt_level(l3) == 3 && p < WSEG_PAGES && pt_leases(l3) == 0
+  ensures mem_ok(m) && pt_level(l3) == 3 && pt_leases(l3) == 0
+{
+  let t = p / L2_PAGES;
+  if !pt_has(l3, t) {
+    return false;
+  }
+  let mut l2 = pt_take(&mut l3, t);
+  let r = l2_cowq(&mut m, &mut l2, p % L2_PAGES);
+  pt_put(&mut l3, t, l2);
+  return r;
+}
+
 fn w_free(m: &mut Mem, l3: &mut PageTable, p: u64) -> bool
   requires mem_ok(m) && pt_level(l3) == 3 && p < WSEG_PAGES && pt_leases(l3) == 0
   ensures mem_ok(m) && pt_level(l3) == 3 && pt_leases(l3) == 0
@@ -625,6 +660,8 @@ fn win_l3_op(m: &mut Mem, l3: &mut PageTable, op: u64, from: u64, to: u64, arg: 
         }
       } else if op == WOP_COUNT {
         hit = w_has(&mut l3, q);
+      } else if op == WOP_COWCOUNT {
+        hit = w_cowq(&mut m, &mut l3, q);
       } else if op == WOP_ZERO {
         hit = w_zero(&mut m, &mut l3, q);
       } else if op == WOP_FREE {
@@ -644,7 +681,7 @@ fn win_l3_op(m: &mut Mem, l3: &mut PageTable, op: u64, from: u64, to: u64, arg: 
 /// Does `op` to window pages from .. to of process pid: unmap them,
 /// protect them (arg: what w_protect takes), move them to arg ..., zero
 /// the private ones, give the private writable ones back (WOP_FREE: the count
-/// is of those it gave back), or only count them. Returns how many
+/// is of those it gave back), or only count them (WOP_COWCOUNT: those that are copy-on-write). Returns how many
 /// of them were mapped, or WPAGES + 1 if the process has no window, a move
 /// ran out of memory, or a processor runs the space (win_quiet says first).
 fn win_op(m: &mut Mem, spaces: &mut Vec[Space], pid: u64, op: u64, from: u64, to: u64, arg: u64) -> u64

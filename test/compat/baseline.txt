@@ -3246,3 +3246,4 @@ db: db: postgres creates tables, joins and aggregates
 db: db: postgres is reached over TCP with a transaction rolled back
 db: db: several postgres clients at once
 db: db: postgres keeps its data across a restart and dumps it
+t_misc: smaps counts a written page shared with the forked child as Shared_Dirty, until a write gives it a copy

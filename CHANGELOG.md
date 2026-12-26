@@ -15,6 +15,8 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- AArch64: `pkey_alloc`, `pkey_free`, `pkey_mprotect`, `move_pages`, `migrate_pages`, `process_madvise`, `process_mrelease` and `memfd_secret` are answered as on x86-64 (they were `ENOSYS`), and a thread pinned to a busy processor is no longer taken off it by the boot processor's tick wake-ups, so nice values give the shares the weights say. The compat suite's server and db lanes (Redis, memcached, nginx, Apache, HAProxy, dnsmasq, OpenSSH, MariaDB, PostgreSQL) run on arm64 from the arm64 builds of the same pinned Ubuntu packages.
+- `/proc/PID/smaps` reports the pages a fork still shares copy-on-write as `Shared_Dirty` (and the rest of the anonymous pages as `Private_Dirty`). Redis on arm64 refuses to start without it.
 - bwm: a Net box in the task bar is green while an interface other than lo has an IPv4 address.
 - bwm: `/etc/bwm.autolock` (seconds) locks the screen after that long without a key or pointer event.
 - bwm: Power off... in the launcher menu, Ctrl-Alt-End and Alt-F4 on an empty desktop open a dialog to restart or power off the machine from the desktop.

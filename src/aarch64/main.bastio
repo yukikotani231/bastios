@@ -136,7 +136,7 @@ fn tick(t: u64) -> u64 {
 // back for more: an idle application processor sleeps through its own ticks
 // (boot/aarch64/platform.c, bst_cpu_wait), and the boot processor's tick wakes
 // them if a process is ready (or the kernel stops).
-struct Sys { k: Kernel, con: Con, stop: bool, idle: u64 }
+struct Sys { k: Kernel, con: Con, stop: bool, idle: u64, idlem: u64 }
   invariant kok(k) && con_ok(con);
 
 spec fn sys_ok(s: &Sys) -> bool {
@@ -233,25 +233,60 @@ fn io_waiting(k: &Kernel) -> bool
 }
 
 /// Under the lock: this processor has nothing to run.
-fn go_idle(s: &mut Sys) -> Job
+/// Processor `me` found nothing to run: records it in the set of idle ones.
+fn idle_mark(s: &mut Sys, me: u64)
+  requires sys_ok(s)
+  ensures sys_ok(s)
+{
+  if me < 64 {
+    s.idlem = s.idlem | (1 << me);
+  }
+}
+
+fn go_idle(s: &mut Sys, me: u64) -> Job
   requires sys_ok(s)
   ensures sys_ok(s) && result is Job::Idle
 {
   if s.idle < MAX_IDLE {
     s.idle = s.idle + 1;
   }
+  idle_mark(&mut s, me);
   return Job::Idle;
 }
 
 /// The same, while a disk or network request is pending.
-fn go_poll(s: &mut Sys) -> Job
+fn go_poll(s: &mut Sys, me: u64) -> Job
   requires sys_ok(s)
   ensures sys_ok(s) && result is Job::Poll
 {
   if s.idle < MAX_IDLE {
     s.idle = s.idle + 1;
   }
+  idle_mark(&mut s, me);
   return Job::Poll;
+}
+
+/// Is a process READY that one of the idle processors (the bits of `idlem`)
+/// could run? A thread pinned to a busy processor waits for that one, and
+/// waking the idle ones does it no good (it would only interrupt the busy
+/// processor's thread, uncharged, and move the thread it runs).
+fn ready_idle(k: &Kernel, idlem: u64) -> bool
+  requires kok(k)
+{
+  let cap = smaller(len(k.procs) / STRIDE, k.pid_hi);     // past it, every process is FREE
+  let mut p = 1;
+  while p < cap
+    invariant 1 <= p && cap <= NPROC
+  {
+    if state(k.procs, p) == READY {
+      let m = get(k.sys, SYS_AFF + p) & cpu_mask(k);
+      if (m == 0 && idlem != 0) || m & idlem != 0 {
+        return true;
+      }
+    }
+    p = p + 1;
+  }
+  return false;
 }
 
 /// Is any process READY (waiting for a processor)?
@@ -316,26 +351,26 @@ fn next_job(s: &mut Sys, cpu: &mut Cpu, mmu: &mut Mmu, from: u64) -> Job
       return Job::Stop;
     }
     if io_waiting(s.k) {
-      return go_poll(&mut s);
+      return go_poll(&mut s, me);
     }
-    return go_idle(&mut s);
+    return go_idle(&mut s, me);
   }
   group_take(&mut s.k, mmu, p);                 // a thread gets its group's space
   if !lx_deliver(&mut s.k, mmu, p) {
-    return go_idle(&mut s);                // a signal ended it
+    return go_idle(&mut s, me);                // a signal ended it
   }
   match take_space(&mut s.k.spaces, p) {
     Space::Empty => {
       // A READY process always has a space; end it rather than spin on it.
       terminate(&mut s.k, mmu, p, 139);
-      return go_idle(&mut s);
+      return go_idle(&mut s, me);
     },
     Space::Mapped(root) => {
       match take_fpu(&mut s.k.fpus, p) {
         Fpu::None => {
           put_space(&mut s.k.spaces, p, Space::Mapped(root));
           terminate(&mut s.k, mmu, p, 139);
-          return go_idle(&mut s);
+          return go_idle(&mut s, me);
         },
         Fpu::State(f) => {
           let mut sp = root;
@@ -748,6 +783,10 @@ fn idled(s: &mut Sys, cpu: &Cpu, v: u64, ser: &Serial)
   if s.idle > 0 {
     s.idle = s.idle - 1;                    // this processor is back
   }
+  let me = boot_info(cpu, INFO_CPUNO, 0);
+  if me < 64 {
+    s.idlem = s.idlem - (s.idlem & (1 << me));
+  }
   if v == V_TIMER {
     s.k.ticks = tick(s.k.ticks);
     set_clock(&mut s, cpu);
@@ -755,7 +794,7 @@ fn idled(s: &mut Sys, cpu: &Cpu, v: u64, ser: &Serial)
     lx_alarms(&mut s.k);
     sleepers_wake(&mut s.k);
     pump(ser, &mut s);
-    if s.idle > 0 && ready_waiting(s.k.procs, s.k.pid_hi) {
+    if s.idle > 0 && ready_idle(s.k, s.idlem) {
       kick_idle(&mut s, cpu);               // the processors that sleep through their ticks
     }
   } else {
@@ -782,7 +821,7 @@ fn turn(s: &mut Sys, cpu: &mut Cpu, mmu: &mut Mmu, p: u64, fpu: Frame, v: u64, s
     pump(ser, &mut s);
   }
   let j = next_job(&mut s, &mut cpu, &mut mmu, c);
-  if s.idle > 0 && ready_waiting(s.k.procs, s.k.pid_hi) {
+  if s.idle > 0 && ready_idle(s.k, s.idlem) {
     kick_idle(&mut s, cpu);                 // after any trap: a process this one's syscall
   }                                         // made ready need not wait for the next tick
   return Next { job: j, from: c };
@@ -958,7 +997,7 @@ fn main(con: &mut Serial, pool: &mut Pool, win: &mut MmioSpace, mmu: &mut Mmu, c
   if spawn(&mut k, 0, 0) == 0 {
     puts(&mut console, "cannot start the shell\r\n");
   }
-  let mut s0 = Sys { k: k, con: console, stop: false, idle: 0 };
+  let mut s0 = Sys { k: k, con: console, stop: false, idle: 0, idlem: 0 };
   pump(con, &mut s0);
   // Every processor runs the scheduler until the kernel stops; then they
   // are all parked again and the state is this one's.

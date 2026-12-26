@@ -2851,3 +2851,95 @@ t_xfrmpolev: a socket in no group heard nothing
 t_xfrmpolev: nor the SA group
 t_xfrmpolev: the child made one
 t_xfrmpolev: a policy of another namespace is not reported
+t_etsock: EPOLLIN arrives for data followed by a close (edge-triggered, with EPOLLRDHUP)
+t_etsock: EPOLLIN arrives for data followed by a close (level-triggered)
+t_etsock: EPOLL_CTL_MOD of an edge-triggered socket reports data that is already there
+t_etsock: FIONREAD on a TCP connection counts the bytes waiting
+t_etsock: FIONREAD on a listening socket fails with EINVAL
+t_etsock: FIONREAD on a unix stream socket counts the bytes waiting
+t_etsock: a thread asleep in epoll_wait is woken by data and a close (edge-triggered)
+t_etsock: a unix peer that closes is an edge
+t_etsock: an edge-triggered TCP socket is reported once per edge, not on every wait
+t_etsock: an idle edge-triggered UDP socket is reported once per datagram
+t_etsock: an idle edge-triggered netlink socket is reported once per answer
+t_etsock: an idle edge-triggered unix datagram socket is reported once per message
+t_etsock: an idle edge-triggered unix stream socket is reported once per write
+t_etsock: data written before shutdown(SHUT_WR) arrives, then the end of file
+t_etsock: room in a full unix stream socket is an edge
+t_etsock: the same when the interest was changed with EPOLL_CTL_MOD
+t_etsock: the same when the peer has closed after writing
+t_jitmap: code written through a writable view of a memfd runs through an executable one
+t_jitmap: the same with 16 MiB views (a JIT code area: the Erlang VM's)
+t_jitmap: the same with the executable view mapped first
+t_ltp2: a tmpfs mounted with size=64k holds 64 KiB: the write that crosses it is short, then ENOSPC, statfs and /proc/mounts show the size, a sparse ftruncate costs nothing, and room comes back when a file goes
+t_ltp2: move_pages reports the one memory node: 0 for a touched page, ENOENT for an untouched one, EFAULT for an unmapped address, ENODEV for another node; migrate_pages has nothing to move
+t_ltp2: process_madvise advises the ranges of a pidfd's process (WILLNEED, COLD, PAGEOUT only) and returns their length; process_mrelease refuses a process nobody is killing
+t_ltp2: protection keys are not available: pkey_alloc answers ENOSPC (EINVAL for bad arguments), pkey_free EINVAL, pkey_mprotect takes key 0 or -1; memfd_secret returns a file to size and map
+t_maps: /proc/self/maps read 100 bytes at a time is the same text
+t_maps: a few thousand mappings read back as that many parseable lines, in order, in pieces
+t_maps: another process with thousands of mappings reads back whole in 64 KiB and 4096 byte pieces
+t_maps: every line of /proc/self/maps parses with Crashpad's format
+t_maps: every line of another process's maps parses too
+t_mountapi: a clone through /proc/self/fd/N is a handle on the directory
+t_proc: a forked child's maps names the same file
+t_proc: maps longer than 4 KiB reads whole, in pieces
+t_proc: maps names a mapped file, with its offset and inode, after its descriptor is closed
+t_proc: maps names the program's own file at its code
+t_proc: maps read in pieces while mappings before the place reached go away has whole lines
+t_proc: mremap moves a file mapping's name with its pages
+t_proc: munmap of a file mapping's first page leaves the rest named, at the next offset
+t_proc: pread of /proc/self/maps in pieces ends
+t_proc: pread reads a /proc file from an offset and keeps the descriptor's position
+t_ptrace: /proc/PID/mem writes program text while another thread of the process holds its memory
+t_ptrace: PTRACE_POKETEXT on a thread other than the first writes program text
+t_thread: FUTEX_WAKE wakes SCHED_FIFO waiters of one priority in the order they began to wait
+t_thread: FUTEX_WAKE wakes the waiter of the highest real-time priority first
+t_thread: ITIMER_PROF set by one thread runs down with another thread's time
+t_thread: SCHED_FIFO threads of one priority keep their order, and a preempted one goes on first
+t_thread: a SCHED_FIFO thread of priority 20 keeps one of priority 10 on its processor from running
+t_thread: a SCHED_FIFO thread whose sleep ends runs on its processor at once, not at its next tick
+t_thread: a SCHED_FIFO thread woken on another processor runs there at once, not at its next tick
+t_thread: a spinning SCHED_FIFO thread leaves a SCHED_OTHER thread on its processor a few percent
+t_thread: two SCHED_RR threads of one priority take turns on one processor
+t_thread: two threads pinned to one processor run only there and share it
+t_threadsig: a thread that has dropped root signals a sibling that has not
+t_threadsig: signal 33 reaches a thread blocked in read
+t_threadsig: signal 33 reaches a thread in epoll_wait
+t_threadsig: signal 33 reaches a thread in nanosleep
+t_threadsig: signal 33 reaches a thread that is running
+t_threadsig: signal 33 reaches a thread waiting on a futex
+t_threadsig: signal 33 reaches the thread that sends it
+t_time: clock_getres and clock_gettime take a negative clock id as 32 bits
+t_thread: a nice-5 thread gets about a third of the time of a nice-0 one on the same processor
+server: server: unpack the root, make the device nodes
+server: server: redis answers PING, SET and GET
+server: server: redis keeps lists, hashes and expiry
+server: server: redis saves a snapshot in a forked child
+server: server: redis restarts and loads the snapshot
+server: server: redis replays its append-only file
+server: server: memcached stores and returns a value
+server: server: nginx serves a page
+server: server: redis replicates to a second server
+server: server: nginx runs workers under a master
+server: server: haproxy forwards requests to nginx
+server: server: dnsmasq answers DNS queries
+server: server: sshd accepts a key login and runs a command
+server: server: sshd forwards a port, copies a file and gives a terminal
+server: server: apache httpd serves pages, rewrites and checks a password
+server: server: apache httpd runs workers and stops gracefully
+db: db: unpack the root, make the device nodes
+db: db: bootstrap the system tables
+db: db: the server starts and answers a query
+db: db: create a table, insert rows and aggregate
+db: db: a join, a group by and an update
+db: db: a client over TCP on loopback
+db: db: several clients at once
+db: db: the data survives a restart
+db: db: mariadb stops
+db: db: postgres initialises a cluster
+db: db: postgres starts and answers a query
+db: db: postgres creates tables, joins and aggregates
+db: db: postgres is reached over TCP with a transaction rolled back
+db: db: several postgres clients at once
+db: db: postgres keeps its data across a restart and dumps it
+t_misc: smaps counts a written page shared with the forked child as Shared_Dirty, until a write gives it a copy

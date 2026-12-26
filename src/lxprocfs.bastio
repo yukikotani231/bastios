@@ -2048,8 +2048,19 @@ fn maps_ent(k: &mut Kernel, r: u64, o: &mut Bytes, from: u64, to: u64, bits: u64
   a = put_n(&mut o, a, kb);
   a = put_s(&mut o, a, " kB\nPss:                 ");
   a = put_n(&mut o, a, kb);
-  a = put_s(&mut o, a, " kB\nShared_Clean:         0 kB\nShared_Dirty:         0 kB\nPrivate_Clean:        0 kB\nPrivate_Dirty:      ");
-  a = put_n(&mut o, a, kb);
+  // The pages fork shares with the other process (copy-on-write) are shared
+  // and dirty; the rest private and dirty (Redis on arm64 looks for one).
+  let mut cow = 0;
+  if to > from && f == NO_FILE {
+    cow = win_op(&mut k.mem, &mut k.spaces, r, WOP_COWCOUNT, from, to, 0);
+    if cow > to - from {
+      cow = 0;                              // a processor runs the space: no count
+    }
+  }
+  a = put_s(&mut o, a, " kB\nShared_Clean:         0 kB\nShared_Dirty:      ");
+  a = put_n(&mut o, a, cow * 4);
+  a = put_s(&mut o, a, " kB\nPrivate_Clean:        0 kB\nPrivate_Dirty:      ");
+  a = put_n(&mut o, a, kb - cow * 4);
   a = put_s(&mut o, a, " kB\nReferenced:          ");
   a = put_n(&mut o, a, kb);
   a = put_s(&mut o, a, " kB\nAnonymous:           ");
