@@ -40,6 +40,20 @@ again() {  # CMD...
   done
 }
 
+# Maven Central limits how much one address may fetch (429), for longer than
+# again waits, so a second try asks Google's mirror of it.
+cat > "$work/mirror.xml" <<'END'
+<settings><mirrors><mirror>
+  <id>google-maven-central</id>
+  <mirrorOf>central</mirrorOf>
+  <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+</mirror></mirrors></settings>
+END
+real_mvn=$(command -v mvn || echo mvn)
+mvn() {
+  if [ "$n" -gt 0 ]; then "$real_mvn" -s "$work/mirror.xml" "$@"; else "$real_mvn" "$@"; fi
+}
+
 mk() {  # NAME URL TAG-OR-COMMIT
   [ -d "$out/$1.git" ] && return 0
   mkdir "$work/$1"
