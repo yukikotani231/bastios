@@ -172,6 +172,25 @@ PACKAGES = (
      "70d26559a960425e5eee551a5c3fe340368c585cbce00f7937f16e7b19677202"),
     ("pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2_amd64.deb",
      "0b93d16d7498f092fa3070fbbad28cdbc6b3d640f1a7681b96fc37f20d1219f1"),
+    # PulseAudio, the sound server (the daemon, pactl and paplay) and the libraries only it needs
+    ("pool/main/t/tcp-wrappers/libwrap0_7.6.q-33_amd64.deb",
+     "36118b862539868408ee056411d6e470068d14c46e5296b29bfb744770f5d2ce"),
+    ("pool/main/s/speexdsp/libspeexdsp1_1.2.1-1ubuntu3_amd64.deb",
+     "c16ccd12c2964ca5f30bd25670651550cce2d611cce2952c4807de44244da5a1"),
+    ("pool/universe/libs/libsoxr/libsoxr0_0.1.3-4build3_amd64.deb",
+     "2ddb6d21ad8ae0c850d380b551f109fc6b50c9a9b62c64ce37607c115bd3382a"),
+    ("pool/main/o/orc/liborc-0.4-0t64_0.4.38-1build1_amd64.deb",
+     "facde0deeeae78041d4b5ad9cea5d076ce6264a26d1ef927c6befe2d9eb3d6fb"),
+    ("pool/main/t/tdb/libtdb1_1.4.10-1build1_amd64.deb",
+     "5b647b74d61b8bfe32f7bc03ffd22bac146a557df0724bd8e361b09f55237860"),
+    ("pool/universe/p/pulseaudio/pulseaudio-utils_16.1+dfsg1-2ubuntu10_amd64.deb",
+     "05577ced6a8caa1cc76ddd380f82940d31f018cb62e3a1699c179ea5e136b74a"),
+    ("pool/universe/p/pulseaudio/pulseaudio_16.1+dfsg1-2ubuntu10_amd64.deb",
+     "07384232d9da61c7056d5ecde8bcc2072356eb6c11415759a06b999b395ff92c"),
+    ("pool/main/g/gcc-14/libstdc++6_14-20240412-0ubuntu1_amd64.deb",
+     "4863e880d6ee538e4734c430c5579c1ac933b88a42c25bc9980d0f148c54b21e"),
+    ("pool/main/s/systemd/libudev1_255.4-1ubuntu8_amd64.deb",
+     "0955df93006711ba7328cc919673902c75a04f57f6ad37010b0ee052996fbb08"),
 )
 
 
@@ -230,6 +249,16 @@ def main():
             os.symlink(to, f"{work}/root/{link}")
     for d in ("dev", "proc", "tmp", "etc"):
         os.makedirs(f"{work}/root/{d}", exist_ok=True)
+    # pulseaudio's package links the ALSA "pulse" plugin configuration into /etc/alsa,
+    # for libasound2-plugins, which this root does not have; ALSA would fail on the dangling file.
+    for f in ("99-pulse.conf", "pulse-default.conf"):
+        try:
+            os.remove(f"{work}/root/etc/alsa/conf.d/{f}")
+        except FileNotFoundError:
+            pass
+    # Likewise a link out of the package's own files, which dpkg-deb leaves as a file holding its target.
+    for f in glob.glob(f"{work}/root/etc/pulse/client.conf.d/*autospawn*"):
+        os.remove(f)
     # SDL has no program of its own: sdlbeep.c is built against the unpacked library
     # with the host compiler (the same Ubuntu release as the packages) and plays through SDL's ALSA backend.
     sdl = glob.glob(work + "/root/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0.*")[0]
