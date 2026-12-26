@@ -113,10 +113,9 @@ the real programs, and `script` (util-linux, only for `compat-host`).
   runs as an unprivileged user, as it insists).
   `server.txt` and `db.txt` run on AArch64 too (`make ARCH=aarch64 compat`),
   from the same releases' arm64 `.deb`s (`ubuntu-arm64.txt` pins them;
-  `ubuntu_arm64.py --update` rewrites it). Redis is started with
-  `--ignore-warnings ARM64-COW-BUG` there: on arm64 it exits unless
-  `/proc/self/smaps` reports a Shared_Dirty page after a fork, which BastiOS
-  does not report yet.
+  `ubuntu_arm64.py --update` rewrites it). On arm64 Redis exits unless
+  `/proc/self/smaps` reports a Shared_Dirty page after a fork, which it does
+  for pages a fork shares copy-on-write.
 - `debian.txt`: Debian 13, from a fifth disk (`debiandisk.py`). The first
   case unpacks Debian's root file system (the `debian:stable-slim` image,
   `DEBIAN_IMAGE`, without `/usr/share`, dpkg's file lists, gconv and Perl's

@@ -3,6 +3,7 @@
 #include "compat.h"
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -79,6 +80,29 @@ static long file_num(const char *path, const char *key) {
     b[n] = 0;
     char *q = strstr(b, key);
     return q ? atol(q + strlen(key)) : -1;
+}
+
+
+/* The kB the line `key` (say "Shared_Dirty:") of /proc/self/smaps gives for
+ * the mapping that holds addr; -1 if there is none. */
+static long smaps_kb(const void *addr, const char *key) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    char line[512];
+    int in = 0;
+    long v = -1;
+    if (!f) return -1;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3 && strchr(line, '-') && line[0] != ' ' && strstr(line, perms)) {
+            in = (unsigned long)addr >= lo && (unsigned long)addr < hi;
+        } else if (in && !strncmp(line, key, strlen(key))) {
+            v = atol(line + strlen(key));
+            break;
+        }
+    }
+    fclose(f);
+    return v;
 }
 
 int main(void) {
@@ -232,6 +256,27 @@ int main(void) {
     EXPECT("a zombie's cmdline is empty and its exe link is gone, while its stat still says Z", ({ pid_t z = fork(); if (z == 0) _exit(0); usleep(50000); char path[64], buf[256]; snprintf(path, sizeof path, "/proc/%d/cmdline", z); int f = open(path, O_RDONLY); ssize_t n = f >= 0 ? read(f, buf, sizeof buf) : -1; if (f >= 0) close(f); snprintf(path, sizeof path, "/proc/%d/exe", z); ssize_t e = readlink(path, buf, sizeof buf); int en = errno; snprintf(path, sizeof path, "/proc/%d/stat", z); f = open(path, O_RDONLY); ssize_t m = f >= 0 ? read(f, buf, sizeof buf - 1) : -1; if (f >= 0) close(f); char *r = m > 0 ? (buf[m] = 0, strrchr(buf, ')')) : 0; int st; waitpid(z, &st, 0);
         n == 0 && e == -1 && en == ENOENT && r && r[2] == 'Z'; }));
     EXPECT("/proc/self/smaps gives each map of /proc/self/maps its sizes in kB", ({ char t[4096]; int f = open("/proc/self/smaps", O_RDONLY); ssize_t n = f >= 0 ? read(f, t, sizeof t - 1) : -1; if (f >= 0) close(f); if (n > 0) t[n] = 0; n > 0 && strstr(t, "\nSize: ") && strstr(t, "\nRss: ") && strstr(t, "\nPrivate_Dirty: ") && strstr(t, "\nSwap: "); }));
+    EXPECT("smaps counts a written page shared with the forked child as Shared_Dirty, until a write gives it a copy", ({
+        long pg = sysconf(_SC_PAGESIZE);
+        char *p = mmap(0, 3 * pg, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        int ok = p != MAP_FAILED;
+        if (ok) { mprotect(p + pg, pg, PROT_READ | PROT_WRITE); p[pg] = 1; }
+        int up[2], down[2];
+        ok = ok && !pipe(up) && !pipe(down);
+        long before = ok ? smaps_kb(p + pg, "Shared_Dirty:") : -1;
+        pid_t c = ok ? fork() : -1;
+        if (c == 0) {
+            long a = smaps_kb(p + pg, "Shared_Dirty:"), b = smaps_kb(p + pg, "Private_Dirty:");
+            p[pg] = 2;
+            long a2 = smaps_kb(p + pg, "Shared_Dirty:"), b2 = smaps_kb(p + pg, "Private_Dirty:");
+            char r = a == pg / 1024 && b == 0 && a2 == 0 && b2 == pg / 1024;
+            write(up[1], &r, 1);
+            _exit(0);
+        }
+        char r = 0;
+        if (c > 0) { read(up[0], &r, 1); waitpid(c, 0, 0); }
+        ok && before == 0 && c > 0 && r;
+    }));
     EXPECT("getcpu names a processor the affinity mask allows", ({ cpu_set_t all, one; sched_getaffinity(0, sizeof all, &all); int c = -1; for (int i = 0; i < CPU_SETSIZE; i++) if (CPU_ISSET(i, &all)) c = i; CPU_ZERO(&one); CPU_SET(c, &one); int ok = c >= 0 && sched_setaffinity(0, sizeof one, &one) == 0 && sched_getcpu() == c; sched_setaffinity(0, sizeof all, &all); ok; }));
     EXPECT("SSE floating point", ({ volatile double x = 2.0; x * x / 3.0 > 1.33; }));
     EXPECT("printf %f", (snprintf(b, sizeof b, "%.3f", 3.14159), strcmp(b, "3.142") == 0));

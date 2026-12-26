@@ -909,11 +909,6 @@ def main():
     debian = load_applets(os.path.join(HERE, "debian.txt"))
     alsa = load_applets(os.path.join(HERE, "alsa.txt"))
     server = load_applets(os.path.join(HERE, "server.txt"))
-    if args.arch == "aarch64":
-        # Redis on arm64 refuses to start if /proc/self/smaps shows no
-        # Shared_Dirty page after a fork (a check for an old kernel bug that
-        # BastiOS, which reports no shared pages, would fail).
-        server = [(n, c.replace("/usr/bin/redis-server --port", "/usr/bin/redis-server --ignore-warnings ARM64-COW-BUG --port"), x) for n, c, x in server]
     db = load_applets(os.path.join(HERE, "db.txt"))
     node = load_applets(os.path.join(HERE, "node.txt"))
     go = load_applets(os.path.join(HERE, "go.txt"))
