@@ -160,6 +160,10 @@ fn fault_diag(s: &mut Sys, p: u64)
   } else {
     puts(&mut s.con, ", not owned");
   }
+  puts(&mut s.con, ", error code ");
+  put_hex(&mut s.con, pget(s.k.procs, p, F_REGS + 18));
+  puts(&mut s.con, ", page bits ");
+  put_hex(&mut s.con, user_page_bits(&mut s.k.spaces, p, page));
   puts(&mut s.con, ", brk ");
   put_hex(&mut s.con, pget(s.k.procs, p, F_BRK));
   puts(&mut s.con, ", mmap ");
