@@ -89,8 +89,7 @@ int main(void) {
         else pass();
     }
     if (begin("another process with thousands of mappings reads back whole in 64 KiB and 4096 byte pieces")) {
-        /* Two pipes: with one, the child could read back its own "r"
-         * before the parent did, and both then waited for good. */
+        /* One pipe each way: on a single one the child could read back its own "r". */
         int p[2], q[2]; pipe(p); pipe(q);
         pid_t c = fork();
         if (c == 0) {
