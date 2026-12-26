@@ -564,6 +564,9 @@ steps = [
     # The memory blocks, as lsmem reads them: a hex block size, a directory
     # per block with its state, and as many blocks as the RAM fills.
     ("m=/sys/devices/system/memory; n=0; for b in $m/memory[0-9]*; do n=$((n+1)); done; [ $n -ge 1 ] && echo blocks=ok; cat $m/memory0/state $m/memory0/removable $m/memory0/valid_zones; [ \"$(cat $m/block_size_bytes)\" = 8000000 ] && echo size=ok", [b"blocks=ok\r\n", b"online\r\n0\r\nNormal\r\n", b"size=ok\r\n"], b"\n# "),
+    # /dev/net/tun is there, and a read before TUNSETIFF is EBADFD
+    # (src/lxtun.bastio; test/compat/progs/t_tun.c uses it as a VPN does).
+    ("stat -c %F /dev/net/tun; cat /dev/net/tun; echo t=$?", b"character special file\r\ncat: read error: File descriptor in bad state\r\nt=1\r\n", b"\n# "),
     # lsblk walks /sys/dev/block, which exists with no disk too.
     ("[ -d /sys/dev/block ] && [ -d /sys/block ] && echo blockdirs", b"blockdirs\r\n", b"\n# "),
     # stat on another process's /proc/PID/fd/N fills the caller's buffer (it once wrote into the other process).

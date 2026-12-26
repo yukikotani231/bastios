@@ -17,6 +17,11 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 ### Added
 - An edge-triggered epoll entry on a UDP, raw, netlink or connected unix socket is reported once per edge (something arrived, or for a unix socket the peer read, wrote or closed), not on every `epoll_wait` because the socket can be written to. Go's runtime watches every descriptor for both directions this way, so an idle Go program with such a socket (`tailscaled`) kept a processor busy (`test/compat/progs/t_etsock.c`).
 - bwm: four desktops. Ctrl-Alt-1 to 4 (or a click on the number in the task bar) show one, Ctrl-Alt-Shift-1 to 4 send the focused window to one.
+- TUN devices: `/dev/net/tun` with `TUNSETIFF` and the requests user-space VPNs make, among them a `virtio_net_hdr` before each packet and TCP segments longer than the MTU, as wireguard-go writes them (`src/tun.bastio`, `src/lxtun.bastio`, `test/compat/progs/t_tun.c`). `tailscaled` v1.106.8 runs on one.
+- Routes other than the default one: `ip route add PREFIX dev NAME` and `via GATEWAY`, in every network namespace, longest prefix first (`src/routes.bastio`). `ip rule` now says that there is no policy routing (`EOPNOTSUPP`) instead of listing no rules.
+- `SIOCSIFMTU` and `ip link set mtu` on a TUN device.
+- `lseek` on a `/proc` file moves its position, so a program that keeps one open can read it again (it answered 0 and moved nothing). In `maps` and `smaps`, read from a cursor, only a seek to the start does.
+- `/proc/PID/stat` has the user and system time of all the process's threads, and of the children it waited for; it had the first thread's user time only.
 - `pread64` on a `/proc` file reads its text from the offset and keeps the descriptor's position (it was `EBADF`; `maps` and `smaps`, read from a cursor, still are). The .NET runtime reads `/proc/PID/stat` this way, and `dotnet` stopped in `Process.StartTime`.
 - bterm: clipboard history. The four selections before the current one are kept in `/tmp/bwm.clip.1` to `.4`, and Alt-Shift-1 to Alt-Shift-4 paste them.
 - bwm: Keep on top in the window menu keeps a window above the others, however they are raised.
@@ -258,6 +263,8 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 
 ### Fixed
+- Netlink sockets keep datagram boundaries: a `recv` gives one answer or acknowledgement, or part of one dump, not everything queued, and `MSG_TRUNC` tells its length. Go's netlink packages wait for one datagram per acknowledgement, so `tailscaled` stopped at its first nftables request.
+- A `/proc`, `/sys`, `/dev/random` or `/dev/full` descriptor in an edge-triggered epoll set is reported once. `tailscaled` keeps `/proc/net/udp` open, and used a whole processor while idle.
 - An RTC alarm (`RTC_WKALM_RD`, `RTC_ALM_READ`, `/sys/class/rtc/rtc0/wakealarm`) reads back the time it was set for. It was stored as a kernel wall-clock second and turned back into clock time on each read; the CMOS clock and the kernel's wall clock turn their seconds at different moments, so a read in part of a second gave a time 1 s off.
 - The real-time share (95%) counts its period in the processor's own ticks, not the bootstrap processor's: under an emulator on a busy host a processor's ticks lag, and its non-real-time threads then got no turn at all while a `SCHED_FIFO` thread spun.
 
