@@ -19,6 +19,7 @@ import "card.bastio";
 import "netconst.bastio";
 import "nicdrv.bastio";
 import "tcpbuf.bastio";
+import "tuntab.bastio";
 import "core/endian.bastio";
 import "core/csum.bastio";
 
@@ -158,6 +159,7 @@ const IFK_ETH: u64 = 2;                // the network card (slot 1)
 const IFK_VETH: u64 = 3;
 const IFK_BRIDGE: u64 = 4;
 const IFK_WG: u64 = 5;                // a WireGuard device
+const IFK_TUN: u64 = 6;               // a TUN device (src/tun.bastio)
 
 const IF_ETH: u64 = 1;                 // the card's slot
 const IFF_UP: u64 = 1;                 // Linux's interface flags
@@ -165,6 +167,8 @@ const IFF_LOOPBACK: u64 = 8;
 const IFF_RUNNING: u64 = 64;
 const IFF_BROADCAST: u64 = 2;
 const IFF_MULTICAST: u64 = 4096;
+const IFF_POINTOPOINT: u64 = 16;
+const IFF_NOARP: u64 = 128;
 const NO_IF: u64 = 18446744073709551615;
 const NAME_LO: u64 = 0x6F6C;           // "lo"
 const NAME_ETH0: u64 = 0x30687465;     // "eth0"
@@ -214,6 +218,8 @@ const WGN_W: u64 = 12;                  // the WireGuard next session (src/wgpro
 const WGN_BASE: u64 = 11264;            //   from here (WGV_BASE + WGPN * WGV_W) in Net.wgp
 const WGPX_LEN: u64 = 12032;             // WGN_BASE + WGPN * WGN_W: the length of Net.wgp
 const WG_ALLOWED: u64 = 8;             //   allowed IPs a peer can hold
+const TUN_MTU_MIN: u64 = 68;           // the least IPv4 allows
+const TUN_MTU_MAX: u64 = 1500;
 const NATN: u64 = 256;                 // masqueraded flows (src/netns.bastio)
 const NAT_W: u64 = 5;                  // words per flow:
 const NAT_PROTO: u64 = 0;              //   IP_TCP, IP_UDP or IP_ICMP; 0: free
@@ -324,6 +330,7 @@ struct Net {
   nfb: Bytes,         // the text of its rules
   nfr: Bytes,         // the registers rules compute in
   ctw: Buf,           // tracked flows, CT_W words each
+  tt: TunTab,         // routes put in by hand, and TUN devices with their queues (src/tuntab.bastio)
 }
 
 /// The packet filter's tables are all there (src/nft.bastio).
@@ -343,7 +350,7 @@ spec fn net_ok(n: &Net) -> bool {
   && len(n.ifs) == IFN * IF_W && len(n.nss) == NNET * NS_W && n.ns < NNET && len(n.lo_if) == LOQ
   && blen(n.nlq) == NLS * NLQ && len(n.nls) == NLS * NL_W
   && len(n.nat) == NATN * NAT_W && len(n.wgd) == IFN * WG_W && len(n.wgp) == WGPX_LEN
-  && nf_ok(n)
+  && nf_ok(n) && tt_ok(n.tt)
 }
 
 
@@ -555,7 +562,7 @@ fn src_ip(n: &Net, dst: u64) -> u64
     return dst;
   }
   let i = route_if(n, dst);
-  if i < IFN {
+  if i < IFN && (n.ns != 0 || if_ip(n, i) != 0) {
     return if_ip(n, i);
   }
   if n.ns == 0 {
@@ -585,7 +592,18 @@ fn next_hop(n: &Net, ip: u64) -> u64
   requires net_ok(n)
   ensures result <= IP_MAX || result == ip
 {
-  if is_local(n, ip) || route_if(n, ip) < IFN {
+  if is_local(n, ip) {
+    return ip;
+  }
+  let r = route_sel(n, ip);           // a route put in by hand (src/routes.bastio)
+  if r < RTN {
+    let g = rtw(n, r, RT_GW);
+    if g != 0 && g <= IP_MAX {
+      return g;
+    }
+    return ip;
+  }
+  if route_if(n, ip) < IFN {
     return ip;
   }
   if n.ns != 0 {
@@ -640,6 +658,12 @@ fn arp_send(n: &mut Net, op: u64, eth_dst: u64, tmac: u64, tip: u64) -> bool
 fn lo_full(n: &Net, ip: u64) -> bool
   requires net_ok(n)
 {
+  if n.tt.cap > 0 && !is_local(n, ip) {
+    let o = route_if(n, ip);
+    if o < IFN && iw(n, o, IF_KIND) == IFK_TUN {
+      return tun_full(n, o);          // the way there is the device's own queue
+    }
+  }
   return (n.lo_n >= LOQ || LO_BYTES - n.lo_used < 2 * NET_BUF) && (is_local(n, ip) || route_if(n, ip) < IFN || n.ns != 0);
 }
 
@@ -786,7 +810,7 @@ fn send_nowg(n: &mut Net, hop: u64, flen: u64) -> bool
     if iw(n, o, IF_KIND) == IFK_WG {
       return true;
     }
-    return virt_send(&mut n, o, hop, flen);
+    return if_send(&mut n, o, hop, flen);
   }
   if n.ns != 0 {
     return false;                     // no route out of this namespace
@@ -1020,7 +1044,7 @@ fn udp_in(n: &mut Net, total: u64)
     return;
   }
   let dport = be16(n.pkt, 36);
-  if dport == PORT_DHCP_CLIENT && n.ns == 0 {
+  if dport == PORT_DHCP_CLIENT && n.ns == 0 && n.in_if == IF_ETH {
     dhcp_in(&mut n, ulen);
     return;
   }
@@ -2029,7 +2053,7 @@ fn udp_sendto(n: &mut Net, s: u64, to: u64, port: u64, buf: &Bytes, size: u64) -
   // before it, but the answers it causes queue again (FINs, ACKs, resends
   // that a slow host lets pile up), so it may take several polls to drain.
   let mut spin = 0;
-  while spin < 256 && lo_full(n, ip)
+  while spin < 256 && n.lo_n > 0 && lo_full(n, ip)
     invariant spin <= 256 && net_ok(n)
   {
     net_poll(&mut n);
@@ -2329,7 +2353,8 @@ fn net_up(d: Card) -> Nic
     ns: 0, ifs: alloc(IFN * IF_W), nss: alloc(NNET * NS_W), ns_seq: 0, lo_if: alloc(LOQ), in_if: IF_ETH,
     nlq: balloc(NLS * NLQ), nls: alloc(NLS * NL_W), nl_at: 0, nl_lim: 0, nl_msg: 0, nl_full: false,
     nat: alloc(NATN * NAT_W), nat_next: 0, wgd: alloc(IFN * WG_W), wgp: alloc(WGPX_LEN),
-    nfw: alloc(NF_WORDS), nfb: balloc(NFS * NFSB), nfr: balloc(NF_REGS), ctw: alloc(NCT_WORDS) };
+    nfw: alloc(NF_WORDS), nfb: balloc(NFS * NFSB), nfr: balloc(NF_REGS), ctw: alloc(NCT_WORDS),
+    tt: tt_new() };
   netns_init(&mut n);
   n.iid = v6_iid(card_mac(n.dev));
   // The address comes from DHCP, sought from now on.
@@ -2698,6 +2723,7 @@ fn net_dismantle(n: Net, m: &mut Mem) -> Card
   bfree(n.nfb);
   bfree(n.nfr);
   free(n.ctw);
+  tt_free(n.tt);
   free(n.v6);
   return n.dev;
 }

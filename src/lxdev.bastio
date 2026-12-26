@@ -68,6 +68,9 @@ fn dev_at(x: &Bytes, n: u64) -> u64
   if xfer_is(x, 0, n, "dev/rtc0") || xfer_is(x, 0, n, "dev/rtc") || xfer_is(x, 0, n, "dev/misc/rtc") {
     return DEV_RTC;                         // src/lxrtc.bastio
   }
+  if xfer_is(x, 0, n, "dev/net/tun") {
+    return DEV_TUN;                         // src/lxtun.bastio
+  }
   if xfer_is(x, 0, n, "dev/fb0") {
     return DEV_FB;                          // src/lxfb.bastio
   }
@@ -132,6 +135,9 @@ fn dev_rdev(d: u64) -> u64 {
   if d == DEV_TIMER {
     return 0x7421;                          // 116:33
   }
+  if d == DEV_TUN {
+    return 0xAC8;                           // 10:200
+  }
   if d == DEV_RTC {
     return 0xA87;                           // 10:135 (the rtc misc device), /dev/rtc0
   }
@@ -178,6 +184,9 @@ fn rdev_dev(rdev: u64) -> u64 {
   }
   if rdev == 0x1D00 {
     return DEV_FB;
+  }
+  if rdev == 0xAC8 {
+    return DEV_TUN;
   }
   if rdev == 0xA87 {
     return DEV_RTC;

@@ -236,6 +236,18 @@ static int netlink_once(void) {
 
 /* FIONREAD (SIOCINQ) on a TCP connection: the bytes waiting to be read (the
  * Dart VM sizes its reads by it and reads one byte at a time when it fails). */
+/* A generated /proc file is always ready, so it is one edge, when it is added:
+ * Go keeps every file it opens in its epoll instance. */
+static int proc_file_once(void) {
+    int ep = epoll_create1(0), f = open("/proc/net/udp", O_RDONLY), ok;
+    struct epoll_event e = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.fd = f}, o;
+    ok = f >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, f, &e) == 0 && epoll_wait(ep, &o, 1, 0) == 1 &&
+         epoll_wait(ep, &o, 1, 0) == 0 && epoll_wait(ep, &o, 1, 50) == 0;
+    close(f);
+    close(ep);
+    return ok;
+}
+
 static int tcp_fionread(void) {
     int s, c = pair(&s);
     if (c < 0 || s < 0) return 0;
@@ -290,6 +302,7 @@ int main(void) {
     EXPECT("a unix peer that closes is an edge", unix_hup_edge());
     EXPECT("room in a full unix stream socket is an edge", unix_room_edge());
     EXPECT("an idle edge-triggered netlink socket is reported once per answer", netlink_once());
+    EXPECT("an edge-triggered /proc file is reported once", proc_file_once());
     EXPECT("FIONREAD on a TCP connection counts the bytes waiting", tcp_fionread());
     EXPECT("FIONREAD on a unix stream socket counts the bytes waiting", unix_fionread());
     EXPECT("FIONREAD on a listening socket fails with EINVAL", listener_fionread());

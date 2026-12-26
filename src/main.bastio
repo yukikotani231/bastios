@@ -100,6 +100,7 @@ import "lxsnd.bastio";
 import "lxalsa.bastio";
 import "lxalsac.bastio";
 import "lxrtc.bastio";
+import "lxtun.bastio";
 import "lxmouse.bastio";
 import "lxfb.bastio";
 import "lxserial.bastio";

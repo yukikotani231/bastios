@@ -1,0 +1,639 @@
+// TUN devices: network interfaces whose other end is a program. A packet the
+// stack routes to the interface is queued for the program that made it (with
+// TUNSETIFF on /dev/net/tun, src/lxtun.bastio) to read, and a packet the
+// program writes comes in as if it had arrived on the interface. VPNs that
+// run in user space (Tailscale, wireguard-go, OpenVPN) are built on them.
+//
+// Up to TUNS devices, TUN_W words each (src/tuntab.bastio): the interface slot, the
+// MTU, the flags it was made with, a queue of up to TUNQ packets of up to
+// TUN_SLOT bytes, and a count of what was queued. The queue
+// memory grows with the devices in use (tun_room) and is kept for the next
+// one. A full queue drops the packet, as Linux's does; TCP waits instead
+// (tun_full in lo_full).
+//
+// Only IPv4 packets go through (IFF_TUN): no Ethernet frames (IFF_TAP), and
+// an IPv6 packet written is dropped, as this stack has IPv6 on the card only.
+//
+// With IFF_VNET_HDR each packet has a struct virtio_net_hdr before it. What
+// is read never needs its fields (packets are whole and their checksums
+// done). What is written may leave the checksum to the kernel, or be a TCP
+// segment of up to 64 KiB for the kernel to cut up (TUN_F_TSO4): one for
+// this machine goes in in pieces as long as the stack takes, and only one to
+// be forwarded is cut to the wire's size.
+
+// The tables and the queues' memory are in src/tuntab.bastio.
+
+const GSO_NONE: u64 = 0;               // gso_type, less the ECN bit
+const GSO_TCPV4: u64 = 1;
+
+fn tuw(n: &Net, t: u64, f: u64) -> u64
+  requires net_ok(n) && t < TUNS && f < TUN_W
+{
+  return tt_dev(n.tt, t, f);
+}
+
+fn tuset(n: &mut Net, t: u64, f: u64, v: u64)
+  requires net_ok(n) && t < TUNS && f < TUN_W
+  ensures net_ok(n) && n.tt.cap == old(n.tt.cap)
+{
+  tt_dev_set(&mut n.tt, t, f, v);
+}
+
+/// The device whose interface is slot i, or TUNS.
+fn tun_of(n: &Net, i: u64) -> u64
+  requires net_ok(n)
+  ensures result <= TUNS
+{
+  let mut t = 0;
+  while t < TUNS
+    invariant t <= TUNS
+  {
+    if i < IFN && tuw(n, t, TU_IF) == i + 1 {
+      return t;
+    }
+    t = t + 1;
+  }
+  return TUNS;
+}
+
+/// Device t's MTU.
+fn tun_mtu(n: &Net, t: u64) -> u64
+  requires net_ok(n) && t < TUNS
+  ensures TUN_MTU_MIN <= result && result <= TUN_MTU_MAX
+{
+  let m = tuw(n, t, TU_MTU);
+  if m < TUN_MTU_MIN || m > TUN_MTU_MAX {
+    return TUN_MTU_MAX;
+  }
+  return m;
+}
+
+/// The MTU of interface i, a TUN device's.
+fn if_tun_mtu(n: &Net, i: u64) -> u64
+  requires net_ok(n)
+  ensures TUN_MTU_MIN <= result && result <= TUN_MTU_MAX
+{
+  let t = tun_of(n, i);
+  if t < TUNS {
+    return tun_mtu(n, t);
+  }
+  return TUN_MTU_MAX;
+}
+
+/// How many packets device t has queued.
+fn tun_count(n: &Net, t: u64) -> u64
+  requires net_ok(n) && t < TUNS
+  ensures result <= TUNQ
+{
+  let c = tuw(n, t, TU_COUNT);
+  if c > TUNQ || t >= n.tt.cap {
+    return 0;
+  }
+  return c;
+}
+
+/// Is the queue of interface i, a TUN device's, full?
+fn tun_full(n: &Net, i: u64) -> bool
+  requires net_ok(n)
+{
+  let t = tun_of(n, i);
+  return t < TUNS && tun_count(n, t) >= TUNQ;
+}
+
+/// Grows the queues to hold those of devices 0..count; false when memory
+/// runs out.
+fn tun_room(n: &mut Net, count: u64) -> bool
+  requires net_ok(n) && count <= TUNS
+  ensures net_ok(n) && (result ==> count <= n.tt.cap)
+{
+  return tt_room(&mut n.tt, count);
+}
+
+// ---------------------------------------------------------------- to the program
+
+/// Queues bytes for the program: the len at the start of the next slot of
+/// device t, which the caller has filled.
+fn tun_commit(n: &mut Net, t: u64, slot: u64, len: u64)
+  requires net_ok(n) && t < TUNS && slot < TUNQ
+  ensures net_ok(n) && n.tt.cap == old(n.tt.cap)
+{
+  tt_len_set(&mut n.tt, t, slot, len);
+  tuset(&mut n, t, TU_COUNT, tun_count(n, t) + 1);
+  tuset(&mut n, t, TU_GEN, tuw(n, t, TU_GEN) % 1099511627776 + 1);
+  if n.rx < 18446744073709551615 {
+    n.rx = n.rx + 1;                  // whoever waits for the network looks again (sock_wake)
+  }
+}
+
+/// The packet in the outgoing frame (n.out, flen bytes with the Ethernet
+/// header) goes out of interface i, a TUN device's: to its program. One
+/// longer than the MTU goes in fragments, or nowhere if it must not be
+/// fragmented. False if it was not queued.
+fn tun_tx(n: &mut Net, i: u64, flen: u64) -> bool
+  requires net_ok(n) && flen <= NET_BUF
+  ensures net_ok(n)
+{
+  let t = tun_of(n, i);
+  if t >= TUNS || t >= n.tt.cap || flen < 34 || flen > FRAME_MAX {
+    return false;
+  }
+  let tot = be16(n.out, 16);
+  if tot < 20 || 14 + tot > flen {
+    return false;
+  }
+  let mtu = tun_mtu(n, t);
+  let have = tun_count(n, t);
+  if tot <= mtu {
+    if have >= TUNQ {
+      return false;
+    }
+    let slot = (tuw(n, t, TU_HEAD) % TUNQ + have) % TUNQ;
+    tt_put(&mut n.tt, t, slot, 0, n.out, 14, tot);
+    tun_commit(&mut n, t, slot, tot);
+    return true;
+  }
+  let frag = be16(n.out, 20);
+  if frag / 16384 % 2 == 1 || bget(n.out, 14) != 0x45 {
+    return false;                     // DF is set
+  }
+  // Every fragment but the last carries as many whole 8-byte units as fit.
+  let step = (mtu - 20) / 8 * 8;
+  let data = tot - 20;
+  let mut off = 0;
+  while off < data
+    invariant off <= data && data + 34 <= FRAME_MAX && 8 <= step && step <= mtu - 20 && mtu <= TUN_MTU_MAX && t < TUNS && t < n.tt.cap && net_ok(n)
+  {
+    let q = tun_count(n, t);
+    if q >= TUNQ {
+      return false;
+    }
+    let mut l = data - off;
+    let mut more = frag / 8192 % 2;
+    if l > step {
+      l = step;
+      more = 1;
+    }
+    let slot = (tuw(n, t, TU_HEAD) % TUNQ + q) % TUNQ;
+    tt_put(&mut n.tt, t, slot, 0, n.out, 14, 20);
+    tt_put(&mut n.tt, t, slot, 20, n.out, 34 + off, l);
+    tt_frag(&mut n.tt, t, slot, 20 + l, (frag % 8192 + off / 8) % 8192 + 8192 * more);
+    tun_commit(&mut n, t, slot, 20 + l);
+    off = off + l;
+  }
+  return true;
+}
+
+/// Takes the oldest packet queued on device t into out from byte `at` on:
+/// its length, or 0 if none is queued.
+fn tun_take(n: &mut Net, t: u64, out: &mut Bytes, at: u64) -> u64
+  requires net_ok(n) && t < TUNS && at + TUN_SLOT <= blen(out)
+  ensures net_ok(n) && blen(out) == old(blen(out)) && result <= TUN_SLOT
+{
+  let have = tun_count(n, t);
+  if have == 0 || t >= n.tt.cap {
+    return 0;
+  }
+  let slot = tuw(n, t, TU_HEAD) % TUNQ;
+  let l = tt_len(n.tt, t, slot);
+  tuset(&mut n, t, TU_HEAD, (slot + 1) % TUNQ);
+  tuset(&mut n, t, TU_COUNT, have - 1);
+  if l > TUN_SLOT {
+    return 0;
+  }
+  tt_take(n.tt, t, slot, &mut out, at, l);
+  return l;
+}
+
+// ---------------------------------------------------------------- from the program
+
+/// What a struct virtio_net_hdr asks for: finish the checksum of what is
+/// from `start` on, and put it `coff` bytes further; cut the TCP segment
+/// into ones of gso bytes (0: whole as it is).
+struct TunAsk { need: bool, start: u64, coff: u64, gso: u64 }
+
+/// Queues the frame in n.out as arrived on interface i. A full loopback
+/// queue is first taken in, a few times at most; then the frame is lost.
+fn tun_push(n: &mut Net, i: u64, flen: u64)
+  requires net_ok(n) && i < IFN && flen <= NET_BUF
+  ensures net_ok(n)
+{
+  put48(&mut n.out, 0, 0);
+  put48(&mut n.out, 6, 0);
+  put16(&mut n.out, 12, ETH_IP);
+  q_send(&mut n, i, flen);
+}
+
+/// Makes room in the loopback queue for a frame of flen bytes. A frame that
+/// starts over at the queue's front leaves fewer than flen bytes unused at
+/// its end (q_put), so twice the length is always enough.
+fn tun_drain(n: &mut Net, flen: u64)
+  requires net_ok(n) && flen <= NET_BUF
+  ensures net_ok(n)
+{
+  let mut k = 0;
+  while k < 8 && (n.lo_n >= LOQ || LO_BYTES - n.lo_used < 2 * flen)
+    invariant k <= 8 && net_ok(n)
+  {
+    net_poll(&mut n);
+    k = k + 1;
+  }
+}
+
+/// The program of device t wrote the packet b[off..off + len]: it comes in
+/// on its interface. Returns 0 (also when the packet is one a host drops
+/// silently), or an errno.
+fn tun_in(n: &mut Net, t: u64, b: &Bytes, off: u64, len: u64, ask: TunAsk) -> u64
+  requires net_ok(n) && t < TUNS && off + len <= blen(b) && blen(b) <= 1048576
+  ensures net_ok(n)
+{
+  let x = tuw(n, t, TU_IF);
+  if x == 0 || x > IFN {
+    return NE_BADFD;
+  }
+  let i = x - 1;
+  let ns = iw(n, i, IF_NS);
+  if !if_up(n, i) || ns >= NNET {
+    return NE_IO;
+  }
+  if len == 0 {
+    return NE_INVAL;
+  }
+  let v = cast[u64](bget(b, off)) / 16;
+  if v == 6 {
+    return 0;                         // no IPv6 on this interface
+  }
+  if v != 4 {
+    return NE_INVAL;
+  }
+  if len < 20 {
+    return 0;
+  }
+  let ihl = cast[u64](bget(b, off)) % 16 * 4;
+  let tot = be16(b, off + 2);
+  if ihl < 20 || tot < ihl || tot > len {
+    return 0;
+  }
+  // Addresses a host never takes from a link: loopback, its own and class D
+  // and E ones as a source (an IPv6 peer's token is one of those), loopback
+  // and class D and E ones as a destination.
+  let src = be32(b, off + 12);
+  let dst = be32(b, off + 16);
+  if src / 16777216 == LO_NET || dst / 16777216 == LO_NET || src >= 3758096384 || dst >= 3758096384 || is_local_in(n, ns, src) {
+    return 0;
+  }
+  let local = is_local_in(n, ns, dst);
+  let proto = cast[u64](bget(b, off + 9));
+  if ask.gso > 0 {
+    if proto != IP_TCP || ihl != 20 || be16(b, off + 6) % 16384 != 0 {
+      return NE_INVAL;
+    }
+    return tun_cut(&mut n, i, b, off, tot, ask.gso, local);
+  }
+  if 14 + tot > NET_BUF || (14 + tot > FRAME_MAX && !(local && proto == IP_TCP)) {
+    return 0;
+  }
+  if ask.need && (ask.start < ihl || ask.start > tot || ask.coff > tot || ask.start + ask.coff + 2 > tot) {
+    return NE_INVAL;
+  }
+  // A TCP segment that comes round the loopback queue is not summed again
+  // (tcp_in), so one from outside is checked here.
+  if !ask.need && proto == IP_TCP && be16(b, off + 6) % 16384 == 0
+    && csum_sum16(b, off + ihl, tot - ihl, csum_pseudo4(src, dst, IP_TCP, tot - ihl)) != 65535 {
+    return 0;
+  }
+  tun_drain(&mut n, 14 + tot);
+  bcopy(&mut n.out, 14, b, off, tot);
+  if ask.need {
+    // The field holds the pseudo-header's sum already.
+    let mut c = csum(n.out, 14 + ask.start, tot - ask.start);
+    if c == 0 && proto == IP_UDP {
+      c = 65535;
+    }
+    put16(&mut n.out, 14 + ask.start + ask.coff, c);
+  }
+  tun_push(&mut n, i, 14 + tot);
+  return 0;
+}
+
+/// tun_in for a TCP segment of tot bytes with its headers, to be cut into
+/// ones with gso bytes of data each: as many of those at once as a frame of
+/// the loopback queue takes if it is for this machine.
+fn tun_cut(n: &mut Net, i: u64, b: &Bytes, off: u64, tot: u64, gso: u64, local: bool) -> u64
+  requires net_ok(n) && i < IFN && tot <= 65535 && off + tot <= blen(b) && blen(b) <= 1048576 && gso > 0
+  ensures net_ok(n)
+{
+  if tot < 40 {
+    return NE_INVAL;
+  }
+  let hl = 20 + cast[u64](bget(b, off + 32)) / 16 * 4;
+  if hl < 40 || hl > tot {
+    return NE_INVAL;
+  }
+  let data = tot - hl;
+  let mut room = FRAME_MAX - 14 - hl;
+  if local {
+    room = NET_BUF - 14 - hl;
+  }
+  if gso > room {
+    return 0;                         // no wire takes these
+  }
+  let step = room / gso * gso;
+  let mut cut = gso;
+  if local && gso <= step && step <= room {
+    cut = step;
+  }
+  let id = be16(b, off + 4);
+  let seq = be32(b, off + 24);
+  let flags = cast[u64](bget(b, off + 33));
+  let src = be32(b, off + 12);
+  let dst = be32(b, off + 16);
+  let mut at = 0;
+  let mut k = 0;
+  while at < data
+    invariant at <= data && data + hl == tot && 40 <= hl && hl <= 80 && tot <= 65535 && off + tot <= blen(b)
+    invariant 0 < cut && 14 + hl + cut <= NET_BUF && i < IFN && k <= at && flags <= 255 && net_ok(n)
+  {
+    let mut l = data - at;
+    if l > cut {
+      l = cut;
+    }
+    tun_drain(&mut n, 14 + hl + l);
+    bcopy(&mut n.out, 14, b, off, hl);
+    bcopy(&mut n.out, 14 + hl, b, off + hl + at, l);
+    put16(&mut n.out, 16, hl + l);
+    put16(&mut n.out, 18, (id + k) % 65536);
+    put16(&mut n.out, 24, 0);
+    let hc = csum(n.out, 14, 20);
+    put16(&mut n.out, 24, hc);
+    put32(&mut n.out, 38, (seq + at) % 4294967296);
+    // CWR is on the first segment only, FIN and PSH on the last.
+    let mut f = flags;
+    if at > 0 {
+      f = f % 128;
+    }
+    if at + l < data {
+      f = f / 128 * 128 + f % 128 / 16 * 16 + f % 8 / 2 * 2;
+    }
+    bset(&mut n.out, 47, cast[u8](f % 256));
+    put16(&mut n.out, 50, 0);
+    if !local {
+      let c = 65535 - l4_sum(n.out, src, dst, IP_TCP, hl - 20 + l);
+      put16(&mut n.out, 50, c);
+    }
+    tun_push(&mut n, i, 14 + hl + l);
+    at = at + l;
+    k = k + 1;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------- making and ending one
+
+/// Attaches a description to the TUN interface named w0/w1 in namespace ns,
+/// made if there is none: the device, or TUNS + an errno.
+fn tun_attach(n: &mut Net, ns: u64, w0: u64, w1: u64, flags: u64) -> u64
+  requires net_ok(n) && ns < NNET && w0 != 0
+  ensures net_ok(n)
+{
+  let have = if_by_name(n, ns, w0, w1);
+  if have < IFN {
+    let t = tun_of(n, have);
+    if iw(n, have, IF_KIND) != IFK_TUN || t >= TUNS {
+      return TUNS + NE_INVAL;         // another kind of interface has the name
+    }
+    if tuw(n, t, TU_FDS) != 0 {
+      return TUNS + NE_BUSY;
+    }
+    tuset(&mut n, t, TU_FDS, 1);
+    tuset(&mut n, t, TU_FLAGS, flags);
+    tuset(&mut n, t, TU_VNET, 10);
+    return t;
+  }
+  let mut t = 0;
+  while t < TUNS && (tuw(n, t, TU_IF) != 0 || tuw(n, t, TU_FDS) != 0)
+    invariant t <= TUNS
+  {
+    t = t + 1;
+  }
+  let i = if_free_slot(n);
+  if t >= TUNS || i >= IFN {
+    return TUNS + NE_NOSPC;
+  }
+  if !tun_room(&mut n, t + 1) {
+    return TUNS + NE_NOMEM;
+  }
+  if_make(&mut n, i, IFK_TUN, ns, w0, w1);
+  iset(&mut n, i, IF_MAC, 0);
+  tuset(&mut n, t, TU_IF, i + 1);
+  tuset(&mut n, t, TU_MTU, 1500);
+  tuset(&mut n, t, TU_FLAGS, flags);
+  tuset(&mut n, t, TU_HEAD, 0);
+  tuset(&mut n, t, TU_COUNT, 0);
+  tuset(&mut n, t, TU_PERSIST, 0);
+  tuset(&mut n, t, TU_OWNER, 0);
+  tuset(&mut n, t, TU_FDS, 1);
+  tuset(&mut n, t, TU_VNET, 10);
+  rt_event(&mut n, i, RTNLGRP_LINK_BIT, RTM_NEWLINK);
+  return t;
+}
+
+/// The description attached to device t closed: its interface goes, unless
+/// TUNSETPERSIST keeps it for the next.
+fn tun_detach(n: &mut Net, t: u64)
+  requires net_ok(n) && t < TUNS
+  ensures net_ok(n)
+{
+  tuset(&mut n, t, TU_FDS, 0);
+  tuset(&mut n, t, TU_COUNT, 0);
+  let x = tuw(n, t, TU_IF);
+  if x == 0 || x > IFN || tuw(n, t, TU_PERSIST) != 0 {
+    return;
+  }
+  rt_event(&mut n, x - 1, RTNLGRP_LINK_BIT, RTM_DELLINK);
+  if_drop(&mut n, x - 1);
+}
+
+/// Interface i is going (if_drop): the device it belongs to, if any, is
+/// free once its description closes.
+fn tun_gone(n: &mut Net, i: u64)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  let t = tun_of(n, i);
+  if t < TUNS {
+    tuset(&mut n, t, TU_IF, 0);
+    tuset(&mut n, t, TU_COUNT, 0);
+    tuset(&mut n, t, TU_GEN, tuw(n, t, TU_GEN) % 1099511627776 + 1);
+  }
+}
+
+// ---------------------------------------------------------------- for system calls
+
+fn nic_tun_attach(c: &mut Nic, ns: u64, w0: u64, w1: u64, flags: u64) -> u64
+  requires nic_ok(c) && ns < NNET && w0 != 0
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => { c = Nic::None; return TUNS + NE_NODEV; },
+    Nic::Up(mut n) => {
+      let r = tun_attach(&mut n, ns, w0, w1, flags);
+      c = Nic::Up(n);
+      return r;
+    },
+  }
+}
+
+fn nic_tun_detach(c: &mut Nic, t: u64)
+  requires nic_ok(c)
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => { c = Nic::None; },
+    Nic::Up(mut n) => {
+      if t < TUNS {
+        tun_detach(&mut n, t);
+      }
+      c = Nic::Up(n);
+    },
+  }
+}
+
+/// Word f of device t (0 with no network).
+fn nic_tun_word(c: &Nic, t: u64, f: u64) -> u64
+  requires nic_ok(c) && f < TUN_W
+{
+  match c {
+    Nic::None => { return 0; },
+    Nic::Up(n) => {
+      if t >= TUNS {
+        return 0;
+      }
+      return tuw(n, t, f);
+    },
+  }
+}
+
+fn nic_tun_set(c: &mut Nic, t: u64, f: u64, v: u64)
+  requires nic_ok(c) && f < TUN_W
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => { c = Nic::None; },
+    Nic::Up(mut n) => {
+      if t < TUNS {
+        tuset(&mut n, t, f, v);
+      }
+      c = Nic::Up(n);
+    },
+  }
+}
+
+/// tun_take, for the call that reads it.
+fn nic_tun_take(c: &mut Nic, t: u64, out: &mut Bytes, at: u64) -> u64
+  requires nic_ok(c) && at + TUN_SLOT <= blen(out)
+  ensures nic_ok(c) && blen(out) == old(blen(out)) && result <= TUN_SLOT
+{
+  match c {
+    Nic::None => { c = Nic::None; return 0; },
+    Nic::Up(mut n) => {
+      let mut l = 0;
+      if t < TUNS {
+        l = tun_take(&mut n, t, &mut out, at);
+      }
+      c = Nic::Up(n);
+      return l;
+    },
+  }
+}
+
+/// tun_in for the call that writes it, and then what it queued is taken in
+/// at once, answers and all, instead of at the next poll.
+fn nic_tun_in(c: &mut Nic, t: u64, b: &Bytes, off: u64, len: u64, ask: TunAsk) -> u64
+  requires nic_ok(c) && off + len <= blen(b) && blen(b) <= 1048576
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => { c = Nic::None; return NE_BADFD; },
+    Nic::Up(mut n) => {
+      let mut e = NE_BADFD;
+      if t < TUNS {
+        e = tun_in(&mut n, t, b, off, len, ask);
+        net_poll(&mut n);
+      }
+      c = Nic::Up(n);
+      return e;
+    },
+  }
+}
+
+/// Sets the MTU of interface i: 0, or an errno. Only a TUN device's changes;
+/// the others take the one they have.
+fn if_set_mtu(n: &mut Net, i: u64, mtu: u64) -> u64
+  requires net_ok(n) && i < IFN
+  ensures net_ok(n)
+{
+  let t = tun_of(n, i);
+  if t >= TUNS {
+    if mtu == if_mtu(n, i) {
+      return 0;
+    }
+    return NE_OPNOTSUPP;
+  }
+  if mtu < TUN_MTU_MIN || mtu > TUN_MTU_MAX {
+    return NE_INVAL;
+  }
+  if tuw(n, t, TU_MTU) != mtu {
+    tuset(&mut n, t, TU_MTU, mtu);
+    rt_event(&mut n, i, RTNLGRP_LINK_BIT, RTM_NEWLINK);
+  }
+  return 0;
+}
+
+fn if_mtu(n: &Net, i: u64) -> u64
+  requires net_ok(n) && i < IFN
+{
+  let k = iw(n, i, IF_KIND);
+  if k == IFK_LO {
+    return 65536;
+  }
+  if k == IFK_WG {
+    return 1420;
+  }
+  if k == IFK_TUN {
+    return if_tun_mtu(n, i);
+  }
+  return 1500;
+}
+
+fn nic_if_set_mtu(c: &mut Nic, i: u64, mtu: u64) -> u64
+  requires nic_ok(c)
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => { c = Nic::None; return NE_NODEV; },
+    Nic::Up(mut n) => {
+      let mut e = NE_NODEV;
+      if i < IFN {
+        e = if_set_mtu(&mut n, i, mtu);
+      }
+      c = Nic::Up(n);
+      return e;
+    },
+  }
+}
+
+/// The user (+ 1) TUNSETOWNER gave interface i to; 0 if it said none.
+fn nic_tun_owner(c: &Nic, i: u64) -> u64
+  requires nic_ok(c)
+{
+  match c {
+    Nic::None => { return 0; },
+    Nic::Up(n) => {
+      let t = tun_of(n, i);
+      if t < TUNS {
+        return tuw(n, t, TU_OWNER);
+      }
+      return 0;
+    },
+  }
+}
