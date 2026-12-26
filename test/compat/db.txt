@@ -43,3 +43,36 @@ $ M="bb chroot /disk/s /usr/bin/mariadb --no-defaults -uroot -S /run/mysqld/s.so
 == db: the data survives a restart
 $ M="bb chroot /disk/s /usr/bin/mariadb --no-defaults -uroot -S /run/mysqld/s.sock -N"; P=$(bb pidof mariadbd); kill $P; i=0; while [ -S /disk/s/run/mysqld/s.sock ] && [ $i -lt 100 ]; do bb sleep 0.2; i=$((i+1)); done; bb chroot /disk/s /usr/sbin/mariadbd --no-defaults --user=root --datadir=/var/lib/mysql --basedir=/usr --socket=/run/mysqld/s.sock --skip-networking --skip-name-resolve --default-storage-engine=aria --skip-innodb --log-warnings=0 > /disk/s/tmp/db2.log 2>&1 & i=0; while [ ! -S /disk/s/run/mysqld/s.sock ] && [ $i -lt 100 ]; do bb sleep 0.2; i=$((i+1)); done; $M -e 'select count(*), sum(qty) from shop.t' | bb cat
 7	35
+
+== db: mariadb stops
+$ kill $(bb pidof mariadbd); i=0; while [ -S /disk/s/run/mysqld/s.sock ] && [ $i -lt 100 ]; do bb sleep 0.2; i=$((i+1)); done; bb pidof mariadbd; echo status $?
+status 1
+
+== db: postgres initialises a cluster
+$ bb mkdir -p /disk/s/bin /disk/s/pg /disk/s/run/postgresql; bb cp /disk/busybox /disk/s/bin/busybox; bb ln -s busybox /disk/s/bin/sh; printf 'pg:x:101:101::/pg:/bin/sh\n' >> /disk/s/etc/passwd; printf 'pg:x:101:\n' >> /disk/s/etc/group; bb chown 101:101 /disk/s/pg /disk/s/run/postgresql; PG() { bb chroot /disk/s /bin/busybox su pg -s /bin/sh -c "PATH=/usr/lib/postgresql/16/bin $*"; }; PG "initdb -D /pg/data -E UTF8 --locale=C -A trust" 2>&1 | bb grep -c Success
+1
+
+== db: postgres starts and answers a query
+$ PG() { bb chroot /disk/s /bin/busybox su pg -s /bin/sh -c "PATH=/usr/lib/postgresql/16/bin $*"; }; PG "pg_ctl -D /pg/data -l /pg/log -o '-c listen_addresses=127.0.0.1 -c unix_socket_directories=/run/postgresql -c dynamic_shared_memory_type=mmap -c shared_buffers=16MB -c max_connections=20' -w start" 2>&1 | bb grep -c 'server started'; PG "psql -h /run/postgresql -d postgres -At -c 'select 6*7'" 2>&1 | bb tail -n 3
+1
+42
+
+== db: postgres creates tables, joins and aggregates
+$ PG() { bb chroot /disk/s /bin/busybox su pg -s /bin/sh -c "PATH=/usr/lib/postgresql/16/bin $*"; }; PG "psql -h /run/postgresql -d postgres -At -c 'create table t (id int primary key, name text, qty int); create table o (tid int references t(id), n int); insert into t values (1,\$\$apple\$\$,3),(2,\$\$pear\$\$,5),(3,\$\$fig\$\$,7); insert into o values (1,2),(1,4),(3,1); update t set qty=qty+10 where id=3; select t.name, sum(o.n), t.qty from t join o on o.tid=t.id group by t.id order by t.id'" 2>&1 | bb grep -v '^INSERT\|^UPDATE\|^CREATE'
+apple|6|3
+fig|1|17
+
+== db: postgres is reached over TCP with a transaction rolled back
+$ PG() { bb chroot /disk/s /bin/busybox su pg -s /bin/sh -c "PATH=/usr/lib/postgresql/16/bin $*"; }; PG "psql -h 127.0.0.1 -d postgres -At -c 'begin; delete from o; rollback; select count(*) from o'" 2>&1 | bb tail -n 1
+3
+
+== db: several postgres clients at once
+$ PG() { bb chroot /disk/s /bin/busybox su pg -s /bin/sh -c "PATH=/usr/lib/postgresql/16/bin $*"; }; W=; for i in 1 2 3 4; do PG "psql -h /run/postgresql -d postgres -At -c 'insert into t values (10$i, \$\$c$i\$\$, $i)'" >/dev/null 2>&1 & W="$W $!"; done; for p in $W; do wait $p; done; PG "psql -h /run/postgresql -d postgres -At -c 'select count(*), sum(qty) from t where id>100'" 2>&1 | bb tail -n 1
+4|10
+
+== db: postgres keeps its data across a restart and dumps it
+$ PG() { bb chroot /disk/s /bin/busybox su pg -s /bin/sh -c "PATH=/usr/lib/postgresql/16/bin $*"; }; PG "pg_ctl -D /pg/data -m fast -w stop" 2>&1 | bb grep -c 'server stopped'; PG "pg_ctl -D /pg/data -l /pg/log2 -o '-c listen_addresses= -c unix_socket_directories=/run/postgresql -c dynamic_shared_memory_type=mmap -c shared_buffers=16MB -c max_connections=20' -w start" 2>&1 | bb grep -c 'server started'; PG "psql -h /run/postgresql -d postgres -At -c 'select count(*), sum(qty) from t'" 2>&1 | bb tail -n 1; PG "pg_dump -h /run/postgresql -d postgres -t o --data-only" 2>&1 | bb grep -c '^1	'
+1
+1
+7|35
+2

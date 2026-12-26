@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes the database disk for the compat suite (test/compat/db.txt):
-MariaDB 10.11 of Ubuntu 24.04, with the glibc and the libraries it
+MariaDB 10.11 and PostgreSQL 16 of Ubuntu 24.04, with the glibc and the libraries it
 links against, as a tar file (/disk/root.tar) next to a static BusyBox at
 /disk/busybox. The checks unpack the root under /disk/s, chroot into it and
 run the server and its client.
@@ -85,6 +85,72 @@ PACKAGES = (
      "508daa855e99959acaa945e6a89d218e0be6b5727fd28773580942ff37cf5805"),
     ("pool/main/libx/libxcrypt/libcrypt1_4.4.36-4build1_amd64.deb",
      "9474785cd6f398512bf8c305c3901dbb111569dccb6f5832002373c0a8ac5832"),
+    ("pool/main/p/postgresql-16/libpq5_16.2-1ubuntu4_amd64.deb",
+     "1e0fc42cdf4de9323e454a7bb3ccdf3efc087784b396a094da92d79ba3a707d5"),
+    ("pool/main/o/openldap/libldap2_2.6.7+dfsg-1~exp1ubuntu8_amd64.deb",
+     "35294f2750d3601b3f134eb90500e4b542b0f60c7f411e0b024bd00018c80c24"),
+    ("pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-5ubuntu3_amd64.deb",
+     "9a5b0cf88b19de419e585b91b3837c4d7621df229f78a0a58935761866ca1f4d"),
+    ("pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28+dfsg1-5ubuntu3_amd64.deb",
+     "490d4c86d1212021ed3ff3ce0146cfb902ac4c98db9907c0da7c8a9b4bf3a93c"),
+    ("pool/main/d/db5.3/libdb5.3t64_5.3.28+dfsg2-7_amd64.deb",
+     "a78a25c8fad8fdd0b7bc6b297da5d5685579be1e57732aa47870830e4a13161e"),
+    ("pool/main/g/gnutls28/libgnutls30t64_3.8.3-1.1ubuntu3_amd64.deb",
+     "fdaa2c2fd34d7ac4ebd7d62e5b5d94c3cf9322b1fa1760d70b8e86425e9f6c36"),
+    ("pool/main/libu/libunistring/libunistring5_1.1-2build1_amd64.deb",
+     "78acc4c141a499e0c1e4cc47ca8e9082996f3972662c4d92337669ecc9b0a519"),
+    ("pool/main/libt/libtasn1-6/libtasn1-6_4.19.0-3build1_amd64.deb",
+     "e30d8b4b7769966185b5acb40ac81205467022c96d7b1688bf06a3eaded2b98c"),
+    ("pool/main/p/p11-kit/libp11-kit0_0.25.3-4ubuntu2_amd64.deb",
+     "2496ec055ee1660b8733e267fa0aa27068869548bc7a898773607024f2df50c3"),
+    ("pool/main/libf/libffi/libffi8_3.4.6-1build1_amd64.deb",
+     "637e6a7744de08cd331a41f4efd0d24e6ea9064843dea9d1c6ca87bdb5f038a2"),
+    ("pool/main/n/nettle/libnettle8t64_3.9.1-2.2build1_amd64.deb",
+     "4cac2064e2984c4bc5a31659d4f00c7efe0c4b691559d536dd726c05d3632a57"),
+    ("pool/main/libi/libidn2/libidn2-0_2.3.7-2build1_amd64.deb",
+     "f1be32391a2fabf06c27618a2000ae8f9a26c30fad1b482a007049ae8156d19c"),
+    ("pool/main/n/nettle/libhogweed6t64_3.9.1-2.2build1_amd64.deb",
+     "594a82d7b70ecff393753ee0ab6611b0b18226c4f922d27ccb3f66caeae3d5d1"),
+    ("pool/main/g/gmp/libgmp10_6.3.0+dfsg-2ubuntu6_amd64.deb",
+     "649a5ee5f74f0aa1e1b9c4f169eabbae56a79aa5aac51ef733eb9e18700bd8fc"),
+    ("pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2_amd64.deb",
+     "0e22fb29a907ef6deeb56543bcbf9f736500cb37da2e3a6257c1bedf7c0783db"),
+    ("pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2_amd64.deb",
+     "5a6aa4d7f11ccad8f4bdfbce5e718827875d9440b1fb3d40c82dff0d9edb6e9b"),
+    ("pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2_amd64.deb",
+     "212318ab9c98e151cfd331b9310827d43316dcf33e1e0e8d3d9fc2b3fbd88cfb"),
+    ("pool/main/e/e2fsprogs/libcom-err2_1.47.0-2.4~exp1ubuntu4_amd64.deb",
+     "c95d59cad331f88ddffa3a85f1119bac98dd956916af642c60dd66a485ee97df"),
+    ("pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2_amd64.deb",
+     "10ab284396a94349aa319c7c0a59cc747c5d75ba8b81e0ffcbdae96d8d8a2a78"),
+    ("pool/main/k/keyutils/libkeyutils1_1.6.3-3build1_amd64.deb",
+     "0679f198b0128179e46cdf956fb2022c23c758664c00bc8efa0382d509683a8a"),
+    ("pool/main/p/postgresql-16/postgresql-client-16_16.2-1ubuntu4_amd64.deb",
+     "d9f308ba17d9ac027d3a44fd07e5464e3d69407fb609a7d3ecd6e81937e5282d"),
+    ("pool/main/r/readline/libreadline8t64_8.2-4build1_amd64.deb",
+     "563977a16df03b611f5239cc1e9a0426e86479fcc616b5c9e200ea32063119e5"),
+    ("pool/main/r/readline/readline-common_8.2-4build1_all.deb",
+     "879bfd7f8a9bc4c0f7cdc777cdd8bc6de5f8c4a2ac80c060322a1b22f13504bb"),
+    ("pool/main/s/sensible-utils/sensible-utils_0.0.22_all.deb",
+     "410c29ff82c6916d14e235b511287e67a45cb78d509b19aab48608acdc941254"),
+    ("pool/main/p/postgresql-16/postgresql-16_16.2-1ubuntu4_amd64.deb",
+     "7f25383e8f39ca99f4886b7b2cbb31c62534ac924e3a61da3f0e8e6456091e69"),
+    ("pool/main/libx/libxslt/libxslt1.1_1.1.39-0exp1build1_amd64.deb",
+     "152684a8e830291d02999bbc7f35b807d365e4aa52ff921db625bb6b04c3b229"),
+    ("pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3_amd64.deb",
+     "8c4efd7abe155df3cf0f9b64d659f2d866215785f8e8c44234fbb341d58cc967"),
+    ("pool/main/i/icu/libicu74_74.2-1ubuntu3_amd64.deb",
+     "d29c97a21a3e3254731cfac186e4d4e611e5e67d2c9a0430f6acfbd9acaefa2e"),
+    ("pool/main/libs/libselinux/libselinux1_3.5-2ubuntu2_amd64.deb",
+     "c0fe6dfac61d458f3e65c4a2bf6a920030a97d2429e33d0b405a8c4a63ef2864"),
+    ("pool/main/p/pam/libpam0g_1.5.3-5ubuntu5_amd64.deb",
+     "4f82423cce72fb29c6a52d86cd060bed427fb393b86a45e1b404a1785e5c4ae2"),
+    ("pool/main/a/audit/libaudit1_3.1.2-2.1build1_amd64.deb",
+     "ab7708324073d0978b3355e0bc265192c57711e81847d01458c305332ea7f98e"),
+    ("pool/main/libc/libcap-ng/libcap-ng0_0.8.4-2build2_amd64.deb",
+     "cf1e9437ac7ddf6539dbe87b68858cbdef84d78c6aac243ab3b6e564a52ed930"),
+    ("pool/main/a/audit/libaudit-common_3.1.2-2.1build1_all.deb",
+     "f2dd99597b416cff8cefeb350c1e4eb7e15fc6f7a57cd37f4a4c11f4a8049a92"),
 )
 
 
@@ -146,7 +212,7 @@ def main():
     root = work + "/root.tar"
     with tarfile.open(root, "w", format=tarfile.PAX_FORMAT) as t:
         t.add(work + "/root", arcname=".")
-    env = dict(os.environ, MKDISK_FREE_MB="100")   # room for the unpacked root
+    env = dict(os.environ, MKDISK_FREE_MB="450")   # room for the unpacked root
     os.execve(sys.executable, [sys.executable, os.path.join(HERE, "mkdisk.py"), out,
                                f"busybox={work}/bb/usr/bin/busybox", f"root.tar={root}"], env)
 
