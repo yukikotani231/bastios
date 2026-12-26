@@ -49,7 +49,7 @@ int main(void)
         return 1;
     }
     close(fd);
-    fd = open("/dev/psaux", O_RDONLY);
+    fd = open("/dev/psaux", O_RDWR);              /* the mode is changed by a write */
     if (fd < 0) {
         printf("mmouse: open /dev/psaux: errno %d\n", errno);
         return 1;
