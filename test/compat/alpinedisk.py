@@ -71,12 +71,14 @@ def fetch(url, token, accept=None):
     with opened(urllib.request.Request(url, headers=h)) as r:
         return r.read()
 
-def download(url, token, path, size):
+def download(url, token, path, size, renew=None):
     """Fetches url into path, resuming where a cut connection left off
-    (large layers often are cut)."""
+    (large layers often are cut). A failed attempt waits a little and asks
+    renew() for a fresh token, since a token lasts only minutes and a slow
+    download can outlive it."""
     with open(path, "wb"):
         pass
-    for _ in range(20):
+    for i in range(20):
         have = os.path.getsize(path)
         if have >= size:
             return
@@ -90,8 +92,14 @@ def download(url, token, path, size):
                     if not chunk:
                         break
                     f.write(chunk)
-        except (OSError, http.client.HTTPException):
-            pass
+        except (OSError, http.client.HTTPException) as e:
+            print(f"alpinedisk: {url}: {e}; trying again", file=sys.stderr)
+            time.sleep(min(5 * (i + 1), 30))
+            if renew:
+                try:
+                    token = renew()
+                except (OSError, http.client.HTTPException):
+                    pass
     sys.exit(f"alpinedisk: {url}: the download keeps failing")
 
 def sound(path, digest):
@@ -118,8 +126,10 @@ def layers(image, cache):
         paths = [os.path.join(cache, d.replace(":", "-") + ".tar.gz") for d in ds]
         if all(sound(p, d) for p, d in zip(paths, ds)):
             return paths
-    token = json.load(opened(
-        "https://auth.docker.io/token?service=registry.docker.io&scope=repository:" + name + ":pull"))["token"]
+    def renew():
+        return json.load(opened(
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:" + name + ":pull"))["token"]
+    token = renew()
     m = json.loads(fetch(f"{REGISTRY}/{name}/manifests/{digest}", token, ACCEPT))
     if "manifests" in m:
         d = [x for x in m["manifests"] if x.get("platform", {}).get("architecture") == DOCKER_ARCH
@@ -129,7 +139,7 @@ def layers(image, cache):
     for l in m["layers"]:
         path = os.path.join(cache, l["digest"].replace(":", "-") + ".tar.gz")
         if not sound(path, l["digest"]):
-            download(f"{REGISTRY}/{name}/blobs/{l['digest']}", token, path + ".part", l["size"])
+            download(f"{REGISTRY}/{name}/blobs/{l['digest']}", token, path + ".part", l["size"], renew)
             with open(path + ".part", "rb") as f:
                 if "sha256:" + hashlib.sha256(f.read()).hexdigest() != l["digest"]:
                     sys.exit(f"alpinedisk: {image}: layer {l['digest']} does not match its digest")
