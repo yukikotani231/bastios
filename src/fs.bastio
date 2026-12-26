@@ -2222,6 +2222,13 @@ fn vfs_set_owner(v: &mut Vfs, f0: u64, uid: u64, gid: u64) -> bool
   return false;
 }
 
+// The type bits of a directory are 0, or one of these: marked opaque for
+// overlay mounts (src/lxovl.bastio) by trusted.overlay.opaque, by
+// user.overlay.opaque, or by both.
+const T_OPQ_T: u64 = 0x3000;
+const T_OPQ_U: u64 = 0x5000;
+const T_OPQ_BOTH: u64 = 0x7000;
+
 /// Sets handle f's permission bits (when `mode` is below 4096) and its
 /// modification time (when `mtime` is not NO_FILE). False if f names
 /// nothing that keeps them, or the disk fails.
@@ -2229,12 +2236,47 @@ fn vfs_set_meta(v: &mut Vfs, f0: u64, mode: u64, mtime: u64) -> bool
   requires vfs_ok(v)
   ensures vfs_ok(v)
 {
-  let f = vfs_target(&mut v, f0);
   let mut m = 65536;
   if mode < 4096 {
-    let cur = vfs_meta(&mut v, f);
+    let cur = vfs_meta(&mut v, f0);
     m = cur.mode % 65536 / 4096 * 4096 + mode;   // the type bits stay (a link stays a link)
   }
+  return vfs_put_meta(&mut v, f0, m, mtime);
+}
+
+/// Marks directory f0 opaque for overlay mounts (`which`: T_OPQ_T or
+/// T_OPQ_U), or takes the mark away. False if f0 is no directory that keeps
+/// a mode, or the disk fails.
+fn vfs_set_opaque(v: &mut Vfs, f0: u64, which: u64, on: bool) -> bool
+  requires vfs_ok(v) && (which == T_OPQ_T || which == T_OPQ_U)
+  ensures vfs_ok(v)
+{
+  let cur = vfs_meta(&mut v, f0);
+  if !cur.ok || !vfs_is_dir(&mut v, f0) {
+    return false;
+  }
+  let t = cur.mode % 65536 / 4096 * 4096;
+  let has_t = t == T_OPQ_T || t == T_OPQ_BOTH;
+  let has_u = t == T_OPQ_U || t == T_OPQ_BOTH;
+  let want_t = (which == T_OPQ_T && on) || (which != T_OPQ_T && has_t);
+  let want_u = (which == T_OPQ_U && on) || (which != T_OPQ_U && has_u);
+  let mut n = 0;
+  if want_t && want_u {
+    n = T_OPQ_BOTH;
+  } else if want_t {
+    n = T_OPQ_T;
+  } else if want_u {
+    n = T_OPQ_U;
+  }
+  return vfs_put_meta(&mut v, f0, n + cur.mode % 4096, NO_FILE);
+}
+
+/// vfs_set_meta with the type bits in m as well; 65536 leaves the mode.
+fn vfs_put_meta(v: &mut Vfs, f0: u64, m: u64, mtime: u64) -> bool
+  requires vfs_ok(v) && m <= 65536
+  ensures vfs_ok(v)
+{
+  let f = vfs_target(&mut v, f0);
   if f < NFILES {
     return ram_set_meta(&mut v.ram, f, m, mtime);
   }

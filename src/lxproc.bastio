@@ -1592,7 +1592,10 @@ fn ns_applet(j: u64) -> Str {
   if j == 3 {
     return "hostname";
   }
-  return "nsenter";
+  if j == 4 {
+    return "nsenter";
+  }
+  return "mknod";
 }
 
 /// The applets past applet 23, which deal with users: su and passwd first

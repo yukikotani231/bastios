@@ -1920,8 +1920,8 @@ fn proc_entry(k: &mut Kernel, pid: u64, dir: u64, i: u64) -> Ent
   if p >= NPROC {
     return end;
   }
-  if state(k.procs, p) == FREE {
-    return Ent { len: 0, dir: false, end: false };
+  if state(k.procs, p) == FREE || tgid(k.procs, p) != p {
+    return Ent { len: 0, dir: false, end: false };   // none, or a thread: /proc/TID opens but is not listed
   }
   let v = vpid_of(k, pid, p);
   if v == 0 {
@@ -2012,7 +2012,7 @@ fn maps_line(k: &mut Kernel, r: u64, o: &mut Bytes, at: u64, from: u64, to: u64,
     } else if cls == 3 {
       a = put_s(&mut o, a, "[vdso]");
     } else {
-      let e = file_path(&mut k, r, f, &mut o, a);
+      let e = file_path(&mut k, r, f, OVT_ANY, &mut o, a);
       if e != NO_RESULT {
         a = e;
       }
@@ -4533,10 +4533,45 @@ fn root_row(k: &mut Kernel, r: u64, p: u64) -> u64
   return h;
 }
 
+/// The token of the overlay mount that descriptor fd of row p was opened
+/// through, or 0.
+fn fd_token(k: &Kernel, p: u64, fd: u64) -> u64
+  requires kok(k) && p < NPROC
+{
+  let h = fd_ofd(k, p, fd);
+  if h >= OFD_N {
+    return 0;
+  }
+  return of_get(k.ofd, h, OF_OVT);
+}
+
+/// The logical name of the file-layer path in the first n bytes of the
+/// transfer buffer as process q sees it: in the merge of the overlay mount
+/// tok names, or else below a mount of q's namespace (ns_back), or else,
+/// with OVT_ANY, in any overlay mount that has it. Into o, with no leading
+/// "/"; returns its length, or NO_RESULT if no mount shows it.
+fn name_back(k: &Kernel, q: u64, tok: u64, n: u64, o: &mut Bytes) -> u64
+  requires kok(k) && q < NPROC && n <= FNAME_MAX && FNAME_MAX <= blen(o)
+  ensures result == NO_RESULT || result <= FNAME_MAX
+{
+  if tok != 0 && tok != OVT_ANY {
+    let a = ovl_back(k, q, tok, n, &mut o);
+    if a != NO_RESULT {
+      return a;
+    }
+  }
+  let b = ns_back(k, ns_of(k, q), n, &mut o);
+  if b != NO_RESULT || tok != OVT_ANY {
+    return b;
+  }
+  return ovl_back(k, q, tok, n, &mut o);
+}
+
 /// The path of file handle f as process q (whose root and mount namespace
-/// count) sees it, appended to o at `at`; returns the end, or NO_RESULT if
+/// count) sees it, opened through the overlay mount tok names (0: none,
+/// OVT_ANY: unknown), appended to o at `at`; returns the end, or NO_RESULT if
 /// f names no file.
-fn file_path(k: &mut Kernel, q: u64, f: u64, o: &mut Bytes, at: u64) -> u64
+fn file_path(k: &mut Kernel, q: u64, f: u64, tok: u64, o: &mut Bytes, at: u64) -> u64
   requires kok(k) && q < NPROC && blen(o) == PROC_OUT && at <= PROC_OUT
   ensures kok(k) && blen(o) == PROC_OUT
   ensures result <= PROC_OUT || result == NO_RESULT
@@ -4550,7 +4585,7 @@ fn file_path(k: &mut Kernel, q: u64, f: u64, o: &mut Bytes, at: u64) -> u64
   // reads under the mount's name, not the file layer's; and below the
   // process's root (chroot, pivot_root) from there.
   let mut lg = balloc(FNAME_MAX);
-  let ln = ns_back(k, ns_of(k, q), smaller(n, FNAME_MAX), &mut lg);
+  let ln = name_back(k, q, tok, smaller(n, FNAME_MAX), &mut lg);
   if ln != NO_RESULT && ln < PROC_OUT {
     let mut j = root_skip(k, q, lg, ln);
     while j < ln
@@ -4607,7 +4642,7 @@ fn fd_link(k: &mut Kernel, r: u64, p: u64, fd: u64, o: &mut Bytes) -> u64
   if d.kind == K_FILE {
     let f = vfs_row_file(k.fs, d.x);
     if f != NO_FILE {
-      let a = file_path(&mut k, q, f, &mut o, 0);
+      let a = file_path(&mut k, q, f, fd_token(k, fd_home(k, p), fd), &mut o, 0);
       if a != NO_RESULT {
         return a;
       }
@@ -4706,8 +4741,9 @@ fn magic_link(k: &mut Kernel, pid: u64, n: u64) -> u64
   return r;
 }
 
-/// Does file f lie inside process p's root?
-fn file_in_root(k: &mut Kernel, p: u64, f: u64) -> bool
+/// Does file f, opened through the overlay mount tok names, lie inside
+/// process p's root?
+fn file_in_root(k: &mut Kernel, p: u64, f: u64, tok: u64) -> bool
   requires kok(k) && p < NPROC
   ensures kok(k)
 {
@@ -4716,7 +4752,7 @@ fn file_in_root(k: &mut Kernel, p: u64, f: u64) -> bool
     return false;
   }
   let mut lg = balloc(FNAME_MAX);
-  let ln = ns_back(k, ns_of(k, p), n, &mut lg);
+  let ln = name_back(k, p, tok, n, &mut lg);
   let mut inside = false;
   if ln != NO_RESULT {
     inside = root_skip(k, p, lg, ln) > 0;
@@ -4747,7 +4783,7 @@ fn magic_target(k: &mut Kernel, pid: u64, n: u64) -> u64
   if d.kind == K_FILE {
     fr = vfs_row_file(k.fs, d.x);
   }
-  let inroot = fr != NO_FILE && file_in_root(&mut k, pid, fr);
+  let inroot = fr != NO_FILE && file_in_root(&mut k, pid, fr, fd_token(k, fd_home(k, t), fd));
   // Only a directory (or the pts directory) is followed to a path, and a
   // file only if it lies inside the process's root (a chroot, a container),
   // as outside it its name resolves to nothing; open and exec reopen a file
@@ -4991,24 +5027,39 @@ fn lx_readlink(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, va: u64, size: u
     return ENOENT;                          // a zombie has left its namespaces
   }
   let mut out = balloc(PROC_OUT);
-  let full = proc_text(&mut k, pid, f, &mut out);
+  let mut full = proc_text(&mut k, pid, f, &mut out);
   if is_exe_file(f) && full == 0 {
     bfree(out);
     return ENOENT;                          // a zombie has no program any more
+  }
+  let mut q = pid;                          // whose root counts
+  if is_exe_file(f) && ns_of(k, t) != ns_of(k, pid) {
+    q = t;                                  // a container's program, seen from outside: as it sees it itself
+  }
+  if is_exe_file(f) && full > 1 && full - 1 <= FNAME_MAX {
+    // Below a mount of the namespace: under the mount's name.
+    bytes_copy_span(&mut k.fs.xfer, 0, out, 1, full);
+    let mut lg = balloc(FNAME_MAX);
+    let ln = name_back(k, q, OVT_ANY, full - 1, &mut lg);
+    if ln != NO_RESULT && ln < PROC_OUT {
+      bytes_copy_span(&mut out, 1, lg, 0, ln);
+      full = ln + 1;
+    }
+    bfree(lg);
   }
   // The program's name is from the top of the file system; the reader sees
   // it from its own root (chroot), as on Linux. A program outside the
   // root keeps its full name.
   let mut cut = 0;
-  let rl = root_len(k, pid);
+  let rl = root_len(k, q);
   if is_exe_file(f) && rl > 0 && full > rl + 1 {
     // out is "/" and the name; the root is kept without the "/".
     let mut same = true;
     let mut j = 0;
     while same && j < rl
-      invariant j <= rl && rl + 1 < full && full <= PROC_OUT && rl <= FNAME_MAX && blen(out) == PROC_OUT && kok(k) && pid < NPROC
+      invariant j <= rl && rl + 1 < full && full <= PROC_OUT && rl <= FNAME_MAX && blen(out) == PROC_OUT && kok(k) && q < NPROC
     {
-      if cast[u64](bget(out, j + 1)) != rbyte(k.croot, k.crootx, pid, j) {
+      if cast[u64](bget(out, j + 1)) != rbyte(k.croot, k.crootx, q, j) {
         same = false;
       }
       j = j + 1;

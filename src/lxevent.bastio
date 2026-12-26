@@ -1237,10 +1237,14 @@ fn lx_mknod(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, mode: u64, dev: u64
   if e != 0 {
     return e;
   }
-  if device && id_get(k.procs, pid, F_UID, true) != 0 {
-    return EPERM;                           // CAP_MKNOD
+  let wh = ty == T_CHR && dev % 0x100000000 == 0;   // a whiteout (src/lxovl.bastio)
+  if wh && ovl_went(k) {
+    return EPERM;                           // not inside an overlay mount, as on Linux
   }
-  if device && !dv_mknod_ok(k, pid, ty, dev) {
+  if device && !wh && id_get(k.procs, pid, F_UID, true) != 0 {
+    return EPERM;                           // CAP_MKNOD; anyone may make a whiteout
+  }
+  if device && !wh && !dv_mknod_ok(k, pid, ty, dev) {
     return EPERM;                           // the device filter of a cgroup (src/lxbpf.bastio)
   }
   let own = new_owner(&mut k, pid, n);

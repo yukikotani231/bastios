@@ -1006,6 +1006,7 @@ fn ofd_new(k: &mut Kernel, kind: u64, x: u64) -> u64
   of_set(&mut k.ofd, h, OF_CRED, 0);
   of_set(&mut k.ofd, h, OF_ASYNC, 0);
   of_set(&mut k.ofd, h, OF_ACC, 0);
+  of_set(&mut k.ofd, h, OF_OVT, 0);
   return h;
 }
 
@@ -1283,7 +1284,13 @@ fn lx_open_fd_link(k: &mut Kernel, pid: u64, t: u64, tfd: u64, flags: u64, mode:
         return lx_open_orphan(&mut k, pid, f, flags);   // unlinked while open: no name to open, only the file
       }
       if nm != NO_FILE && nm <= FNAME_MAX && nm <= XBUF {
-        return lx_open_n(&mut k, pid, nm, flags, mode);
+        let tok = of_get(k.ofd, smaller(fd_ofd(k, t, tfd), OFD_N - 1), OF_OVT);
+        let r = lx_open_n(&mut k, pid, nm, flags, mode);
+        let h = fd_ofd(k, pid, r);
+        if h < OFD_N {
+          of_set(&mut k.ofd, h, OF_OVT, tok);   // known by the same name in an overlay mount
+        }
+        return r;
       }
     }
     return ENOENT;
@@ -1731,6 +1738,7 @@ fn lx_open_node(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64, fh: u64
     vfs_close(&mut k.fs, &mut k.mem, row);
     return ENFILE;
   }
+  of_set(&mut k.ofd, h, OF_OVT, get(k.mns, MNS_OVT));
   of_set(&mut k.ofd, h, 3, flags / LO_NONBLOCK % 2);
   of_set(&mut k.ofd, h, OF_ASYNC, flags / LO_DIRECT % 2 * 2);   // O_DIRECT is kept for F_GETFL, not enforced   // kept for F_GETFL only
   let fd = fd_install(&mut k, pid, h);

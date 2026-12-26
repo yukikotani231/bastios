@@ -15,6 +15,7 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- Overlay mounts use the on-disk format of Linux's overlayfs: whiteouts are character devices 0:0 and opaque directories carry the `trusted.overlay.opaque` (or `user.overlay.opaque`) attribute, a mount can have up to 500 layers in a page of options, and devices and FIFOs are copied up. Docker's `overlay2`, containerd's `overlayfs` snapshotter and Podman's `overlay` driver can therefore keep their layers on it (`test/compat/progs/t_ovl.c`). The `.wh.NAME` files of before no longer hide anything.
 - bwm: `/etc/bwm.autolock` (seconds) locks the screen after that long without a key or pointer event.
 - bwm: Power off... in the launcher menu, Ctrl-Alt-End and Alt-F4 on an empty desktop open a dialog to restart or power off the machine from the desktop.
 - The auxiliary vector carries `AT_EXECFN` (the first argument string, where Linux has the file name exec was given). Rust's standard library asks for it at start-up and took the length of a null pointer: Ubuntu 26.04's `id`, `ls` and the other uutils coreutils (and the rabbitmq image built on it) died with a page fault before they ran. `/proc/self/exe` of a program run through a hard link now names the link it was run by (uutils compares it with its own name and refused to run `id` as `coreutils`). 

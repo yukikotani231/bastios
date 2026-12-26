@@ -74,6 +74,7 @@ import "lxmount.bastio";
 import "lxmountapi.bastio";
 import "lxlandlock.bastio";
 import "lxns.bastio";
+import "lxovl.bastio";
 import "lxnsk.bastio";
 import "lxuser.bastio";
 import "lxcgroup.bastio";
@@ -460,6 +461,9 @@ fn finish(s: &mut Sys, cpu: &mut Cpu, mmu: &Mmu, p: u64, fpu: Frame, v: u64) -> 
     let nr = pget(s.k.procs, p, F_REGS + R_LXNR);
     pc_balance(&mut s.k);                 // src/lxmem.bastio
     let what = linux_syscall(&mut s.con, &mut s.k, mmu, p);
+    if get(s.k.mns, MNS_OVP) != 0 {
+      ovl_settle(&mut s.k);               // a name made over a whiteout, or not (src/lxovl.bastio)
+    }
     ino_after(&mut s.k, p);
     set_clock(&mut s, cpu);
     if s.k.ns > began {
@@ -1039,6 +1043,7 @@ fn main(con: &mut Serial, pool: &mut Pool, win: &mut MmioSpace, mmu: &mut Mmu, c
   free(s.k.swp);
   bfree(s.k.mstr);
   bfree(s.k.xab);
+  bfree(s.k.ovb);
   pool = s.k.mem.pool;
   return 0;
 }

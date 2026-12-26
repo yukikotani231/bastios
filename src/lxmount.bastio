@@ -278,7 +278,7 @@ fn mount_size(k: &mut Kernel, pid: u64) -> u64
     bfree(d);
     return 0;
   }
-  let r = size_value(k, d, at / 4096, at % 4096);
+  let r = size_value(k, d, at / OPT_AT, at % OPT_AT);
   bfree(d);
   return r;
 }
