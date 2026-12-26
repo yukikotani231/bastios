@@ -921,8 +921,9 @@ fn xfer_load(k: &mut Kernel, t: &Bytes, at: u64, n: u64)
 }
 
 /// Makes room for a rename to the name in the first m bytes of the
-/// transfer buffer: removes a file there, or an empty directory when a
-/// directory is moving (src_dir). 0, or the error.
+/// transfer buffer: removes a file there (one on the disk is left for
+/// vfs_rename to replace), or an empty directory when a directory is moving
+/// (src_dir). 0, or the error.
 fn rename_clear(k: &mut Kernel, m: u64, src_dir: bool, noreplace: bool) -> u64
   requires kok(k) && m <= FNAME_MAX
   ensures kok(k)
@@ -938,6 +939,9 @@ fn rename_clear(k: &mut Kernel, m: u64, src_dir: bool, noreplace: bool) -> u64
   if is_file {
     if src_dir {
       return ENOTDIR;
+    }
+    if vfs_on_disk(&mut k.fs, m) {
+      return 0;                             // vfs_rename replaces it
     }
     if !vfs_unlink(&mut k.fs, &mut k.mem, m) {
       return ENOENT;
@@ -958,8 +962,9 @@ fn rename_clear(k: &mut Kernel, m: u64, src_dir: bool, noreplace: bool) -> u64
 
 /// rename, renameat and renameat2 (RENAME_NOREPLACE, or RENAME_EXCHANGE
 /// for two names that are not directories; other flags are refused). A
-/// file or empty directory at the new name is replaced, by removing it
-/// first: not atomically, as Linux does it.
+/// file at the new name is replaced: on the disk, a power cut leaves the
+/// name to the one or the other, as Linux does it. An empty directory there
+/// is removed first, so a cut may leave the name to neither.
 fn lx_rename(k: &mut Kernel, pid: u64, odir: u64, opath: u64, ndir: u64, npath: u64, flags: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
@@ -1091,7 +1096,7 @@ fn lx_rename(k: &mut Kernel, pid: u64, odir: u64, opath: u64, ndir: u64, npath: 
     return r;
   }
   xfer_load(&mut k, t, 0, n + m);
-  if !vfs_rename(&mut k.fs, n, m) {
+  if !vfs_rename(&mut k.fs, n, m, d == NO_FILE) {
     bfree(t);
     bfree(lg);
     return ENOENT;                          // no such directory, or a directory into itself
