@@ -2294,6 +2294,8 @@ t_file: read into a read-only buffer is EFAULT
 t_file: read into an unmapped buffer is EFAULT
 t_file: read into untouched anonymous memory
 t_file: read sees a store through a shared mapping
+t_fsmodel: files in /tmp match a model of them
+t_fsmodel: files on the disk match a model of them
 t_genl: GETFAMILY by id finds nlctrl
 t_genl: GETFAMILY by name finds nlctrl
 t_genl: GETFAMILY without an attribute is EINVAL
