@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What BastiOS does when it runs out of memory: boots a small machine (65 MiB
+# What BastiOS does when it runs out of memory: boots a small machine (64 MiB
 # of RAM, about 30 MiB of it for programs), runs user/mhog.c on it, and checks
 #   - the page cache goes back before anything is killed (reclaim),
 #   - the out-of-memory killer picks the process with the highest oom_score,
@@ -13,7 +13,7 @@ set -u
 cd "$(dirname "$0")/.."
 KERNEL=${KERNEL:-build/bastios.elf}
 TIMEOUT=${TIMEOUT:-300}
-MEM=${MEM:-65M}
+MEM=${MEM:-64M}
 SMP=${SMP:-1}
 
 python3 - "$KERNEL" "$TIMEOUT" "$MEM" "$SMP" <<'PY'
