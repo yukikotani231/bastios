@@ -477,6 +477,13 @@ def until(cond, secs):
         pump()
     return cond()
 
+# How long to wait for the prompt after a guest program that ends by its own
+# timeout: 15 s of the guest's ticks (UDP_WAIT in user/sh.bastio), which take
+# longer here when the host is busy and ticks are lost. Going on too early
+# leaves the script one prompt ahead of the guest, and a later check fails
+# for no reason of its own.
+GIVE_UP = 60
+
 def type_line(line):
     qemu.stdin.write(line.encode() + b"\r")
     qemu.stdin.flush()
@@ -528,7 +535,7 @@ def echo_run(name, data, setup, secs=60):
           f"{name}: {len(data)} bytes echoed intact")
     if not finished:
         print(f"     state {p.state}, got {len(p.got)} of {len(data)}, una {p.una} max {p.max}")
-        until(lambda: b"bastios> " in out[mark:], 20)
+        until(lambda: b"bastios> " in out[mark:], GIVE_UP)
     net.peer = None
     return p
 
@@ -655,7 +662,7 @@ def zero_window_scenario():
           f"zero window: {len(data)} bytes echoed intact once it reopened")
     if not finished:
         print(f"     state {q.state}, got {len(q.got)}, una {q.una} max {q.max}")
-        until(lambda: b"bastios> " in out[mark:], 20)
+        until(lambda: b"bastios> " in out[mark:], GIVE_UP)
     net.peer = None
 zero_window_scenario()
 
@@ -696,7 +703,7 @@ def reset_scenario():
     q.output()
     check(up and until(lambda: q.state == "RESET", 5),
           "forged reset: a reset with the expected sequence number closes the connection")
-    until(lambda: b"bastios> " in out[mark:], 20)
+    until(lambda: b"bastios> " in out[mark:], GIVE_UP)
     net.peer = None
 reset_scenario()
 
@@ -849,7 +856,7 @@ def no_ack_scenario():
     check(up and ignored, "no ACK: data in a segment without ACK is dropped")
     check(taken, "no ACK: the same data with ACK is taken")
     q.emit(RST, q.abs_seq(5))
-    until(lambda: b"bastios> " in out[mark:], 20)
+    until(lambda: b"bastios> " in out[mark:], GIVE_UP)
     net.peer = None
 no_ack_scenario()
 
@@ -912,7 +919,7 @@ byts = sum(sent.values())
 check(sent and byts <= 14600, f"slow start: {byts} bytes in the first round trip with nothing acknowledged (at most 14600)")
 p.ack_cap = None
 p.emit(RST, p.abs_seq(0))
-until(lambda: b"bastios> " in out[mark:], 20)
+until(lambda: b"bastios> " in out[mark:], GIVE_UP)
 net.peer = None
 link.in_rule = lambda f: 0
 link.out_rule = lambda f: 0
@@ -1016,7 +1023,7 @@ else:
     check(False, "simultaneous open: no SYN seen")
 link.in_rule = lambda f: 0
 net.peer = None
-until(lambda: b"bastios> " in out[mark:], 20)
+until(lambda: b"bastios> " in out[mark:], GIVE_UP)
 
 # 6i. Path MTU (RFC 1191, RFC 5927 4.2): our segments carry DF, so an ICMP
 #     "fragmentation needed" for one of them with a next hop MTU of 600 makes

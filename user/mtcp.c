@@ -10,6 +10,10 @@
  *                          127.0.0.1 (a forked child writes, we read and
  *                          check every byte): loopback segments are longer
  *                          than a card's frames
+ *   mtcp mix SEED          40 rounds of four such connections at once, with
+ *                          writes and reads of 1 to 100000 bytes at any
+ *                          offset; some readers pause until the window
+ *                          shuts, and some close early
  *   mtcp many N            N connections to ourselves over 127.0.0.1 at once
  *                          (2N connections in the kernel), a byte each way
  *                          on every one, then 250 UDP sockets that each get
@@ -21,10 +25,12 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int fail(const char *what)
@@ -177,6 +183,103 @@ static int loop(unsigned long total)
     return got == total && bad == 0 ? 0 : 1;
 }
 
+#define MIX 4
+#define MIX_BUF 100000
+
+static unsigned rnd;
+
+/* 0 to n - 1, small numbers often. */
+static unsigned pick(unsigned n)
+{
+    rnd = rnd * 1103515245 + 12345;
+    unsigned x = rnd >> 8;
+    if (x % 4 == 0)
+        n = n / 64 + 1;
+    return (x >> 2) % n;
+}
+
+static int mix(unsigned seed)
+{
+    static unsigned char buf[MIX_BUF];
+    unsigned long all = 0, bad = 0, lost = 0, cut = 0;
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9101) };
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (l < 0 || bind(l, (struct sockaddr *)&a, sizeof a) != 0 || listen(l, MIX) != 0)
+        return fail("listen");
+    signal(SIGPIPE, SIG_IGN);
+    for (unsigned round = 0; round < 40; round++) {
+        int c[MIX], s[MIX];
+        pid_t kid[MIX];
+        unsigned long total[MIX], got[MIX] = { 0 };
+        int early[MIX], open_n = MIX;
+        for (int j = 0; j < MIX; j++) {
+            rnd = seed * 7919 + round * 131 + j;
+            total[j] = 1 + pick(700000);
+            early[j] = pick(5) == 4;
+            c[j] = socket(AF_INET, SOCK_STREAM, 0);
+            if (c[j] < 0 || connect(c[j], (struct sockaddr *)&a, sizeof a) != 0)
+                return fail("connect");
+            s[j] = accept(l, 0, 0);
+            if (s[j] < 0)
+                return fail("accept");
+            kid[j] = fork();
+            if (kid[j] < 0)
+                return fail("fork");
+            if (kid[j] == 0) {
+                for (int i = 0; i <= j; i++)
+                    close(s[i]);
+                for (unsigned long at = 0; at < total[j];) {
+                    size_t n = 1 + pick(MIX_BUF);
+                    if (n > total[j] - at)
+                        n = total[j] - at;
+                    for (size_t i = 0; i < n; i++)
+                        buf[i] = pat(at + i) ^ j;
+                    ssize_t w = write(c[j], buf, n);
+                    if (w <= 0)
+                        _exit(2);       /* the reader closed early */
+                    at += w;
+                }
+                _exit(0);
+            }
+            close(c[j]);
+        }
+        if (round % 8 == 7)
+            usleep(50000);              /* the rings fill, the windows shut */
+        while (open_n > 0) {
+            for (int j = 0; j < MIX; j++) {
+                if (s[j] < 0)
+                    continue;
+                if (early[j] && got[j] > total[j] / 3) {
+                    close(s[j]);        /* unread data: the writer gets a reset */
+                    s[j] = -1;
+                    cut++;
+                    open_n--;
+                    continue;
+                }
+                ssize_t r = read(s[j], buf, 1 + pick(MIX_BUF));
+                if (r <= 0) {
+                    if (got[j] != total[j])
+                        lost++;
+                    close(s[j]);
+                    s[j] = -1;
+                    open_n--;
+                    continue;
+                }
+                for (ssize_t i = 0; i < r; i++)
+                    if (buf[i] != (unsigned char)(pat(got[j] + i) ^ j))
+                        bad++;
+                got[j] += r;
+                all += r;
+            }
+        }
+        for (int j = 0; j < MIX; j++)
+            waitpid(kid[j], 0, 0);
+    }
+    printf("mtcp: mix %u: %lu wrong, %lu short (%lu bytes, %lu closed early)\n", seed, bad, lost, all, cut);
+    return bad == 0 && lost == 0 ? 0 : 1;
+}
+
 #define MANY_MAX 480
 
 /* N connections open at once to ourselves, then UDP sockets side by side:
@@ -256,6 +359,8 @@ int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "many") == 0)
         return many(atoi(argv[2]));
+    if (argc == 3 && strcmp(argv[1], "mix") == 0)
+        return mix(atoi(argv[2]));
     if (argc == 3 && strcmp(argv[1], "loop") == 0)
         return loop(strtoul(argv[2], 0, 10));
     if (argc == 3 && strcmp(argv[1], "echo") == 0)

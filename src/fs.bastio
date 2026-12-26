@@ -261,6 +261,14 @@ fn on_disk(v: &Vfs, n: u64) -> bool
     && bget(v.xfer, 3) == 107 && bget(v.xfer, 4) == 47;
 }
 
+/// Is that name on the disk, or on a mounted disk image?
+fn vfs_on_disk(v: &mut Vfs, n: u64) -> bool
+  requires vfs_ok(v) && n <= XBUF
+  ensures vfs_ok(v)
+{
+  return on_disk(v, n) || lo_pfx(&mut v, n) != 0;
+}
+
 /// When a disk image is mounted on a loop device and the name in the first
 /// n bytes of the transfer buffer lies below its directory, the length of
 /// that directory's name and the "/" after it (less than n); else 0.
@@ -815,21 +823,12 @@ fn vfs_read(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
   let mut on_disk = false;
   if fget(v.ftab, row, FD_FS) == FS_DISK && node < DSLOTS && fget(v.ftab, row, FD_MODE) / O_READ % 2 == 1 {
     on_disk = true;
-    if pc_on(v.pc) {
-      // Pages cached by earlier reads (pc_fill) or mappings answer without
-      // the disk.
-      let size = disk_size(v.disk, node);
-      if size != NO_DISK_FILE && off < size {
-        let mut want = size - off;
-        if want > n {
-          want = n;
-        }
-        let f = vfs_row_file(v, row);
-        if pc_have(&mut v.pc, f, off, want) {
-          pc_overlay(&mut v.pc, f, off, &mut v.xfer, want);
-          return want;
-        }
-      }
+    // Pages cached by earlier reads (pc_fill) or mappings answer without
+    // the disk.
+    let f = vfs_row_file(v, row);
+    let c = pc_answer(&mut v, node, f, off, n);
+    if c <= n {
+      return c;
     }
   }
   let r = read_row(&mut v, row, n);
@@ -837,10 +836,22 @@ fn vfs_read(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
     let f = vfs_row_file(v, row);
     pc_overlay(&mut v.pc, f, off, &mut v.xfer, r);
     if on_disk {
-      pc_fill(&mut v.pc, &mut mem, f, off, v.xfer, r, r < n);
+      let eof = r < n || row_at_end(v, node, off, r);
+      pc_fill(&mut v.pc, &mut mem, f, off, v.xfer, r, eof);
     }
   }
   return r;
+}
+
+/// Whether the n bytes from offset off on are the last of disk file `node`.
+fn row_at_end(v: &Vfs, node: u64, off: u64, n: u64) -> bool
+  requires vfs_ok(v)
+{
+  if node >= DSLOTS {
+    return false;
+  }
+  let size = disk_size(v.disk, node);
+  return size != NO_DISK_FILE && (off >= size || n >= size - off);
 }
 
 /// vfs_read without the page cache's bytes over the file's.
@@ -904,8 +915,11 @@ fn vfs_write(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
     if fget(v.ftab, row, FD_FS) == FS_DISK {
       // The pages this write filled whole are what a reader of the file, or
       // a mapping of it, wants next: cache them (as a read does) instead of
-      // reading them back from the disk.
-      pc_fill(&mut v.pc, &mut mem, f, end - w, v.xfer, w, false);
+      // reading them back from the disk. So is a last page only partly
+      // filled: the rest of it reads as zeros, and a write that goes on
+      // from there updates it (pc_wrote).
+      let eof = row_at_end(v, fget(v.ftab, row, FD_NODE), end - w, w);
+      pc_fill(&mut v.pc, &mut mem, f, end - w, v.xfer, w, eof);
     }
   }
   return w;
@@ -1130,6 +1144,15 @@ fn dk_unlink(d: &mut DiskFs, nopen: &Buf, x: &Bytes, p: u64, n: u64, fs: u64) ->
   if e >= DSLOTS || dent_dir(d, e) {
     return false;
   }
+  return dk_drop(&mut d, nopen, e, fs);
+}
+
+/// Takes its name from file e of disk file system d (fs in the table): it
+/// goes, unless a hard link names it too or it is open.
+fn dk_drop(d: &mut DiskFs, nopen: &Buf, e: u64, fs: u64) -> bool
+  requires disk_ok(d) && nopen_ok(nopen) && e < DSLOTS
+  ensures disk_ok(d)
+{
   let l = disk_link_to(d, e);
   if l < DSLOTS {
     return disk_take_name(&mut d, e, l);
@@ -1138,6 +1161,29 @@ fn dk_unlink(d: &mut DiskFs, nopen: &Buf, x: &Bytes, p: u64, n: u64, fs: u64) ->
     return disk_orphan(&mut d, e);
   }
   return disk_remove(&mut d, e);
+}
+
+/// Moves entry i of disk file system d (fs in the table) to the path
+/// x[p..p + n]. A file there is replaced if `over`: it keeps the name until
+/// the disk has i under it (disk_move).
+fn dk_move(d: &mut DiskFs, nopen: &Buf, i: u64, x: &Bytes, p: u64, n: u64, over: bool, fs: u64) -> bool
+  requires disk_ok(d) && nopen_ok(nopen) && i < DSLOTS && p + n <= blen(x)
+  ensures disk_ok(d)
+{
+  let mut t = DSLOTS;
+  if over {
+    t = disk_find(d, x, p, n);
+    if t < DSLOTS && (dent_dir(d, t) || !can_drop(d, t)) {
+      return false;
+    }
+  }
+  if !disk_move(&mut d, i, x, p, n, t) {
+    return false;
+  }
+  if t < DSLOTS {
+    dk_drop(&mut d, nopen, t, fs);
+  }
+  return true;
 }
 
 /// vfs_lookup without following a hard link: the handle of the directory
@@ -1277,16 +1323,9 @@ fn vfs_read_at(v: &mut Vfs, f0: u64, off: u64, n: u64) -> u64
     // Pages cached by earlier reads and writes answer without the disk.
     let f = vfs_target(&mut v, f0);
     if f >= NFILES && f - NFILES < DSLOTS {
-      let size = disk_size(v.disk, f - NFILES);
-      if size != NO_DISK_FILE && off < size {
-        let mut want = size - off;
-        if want > n {
-          want = n;
-        }
-        if pc_have(&mut v.pc, f, off, want) {
-          pc_overlay(&mut v.pc, f, off, &mut v.xfer, want);
-          return want;
-        }
+      let c = pc_answer(&mut v, f - NFILES, f, off, n);
+      if c <= n {
+        return c;
       }
     }
   }
@@ -1298,17 +1337,48 @@ fn vfs_read_at(v: &mut Vfs, f0: u64, off: u64, n: u64) -> u64
   return r;
 }
 
+/// The disk file's bytes from offset off on, up to n of them, from the
+/// page cache into the start of the transfer buffer: how many, or NO_FD if
+/// the cache does not hold them all (or off is past the end).
+fn pc_answer(v: &mut Vfs, node: u64, f: u64, off: u64, n: u64) -> u64
+  requires vfs_ok(v) && node < DSLOTS && n <= XFER
+  ensures vfs_ok(v)
+  ensures result <= n || result == NO_FD
+{
+  if !pc_on(v.pc) {
+    return NO_FD;
+  }
+  let size = disk_size(v.disk, node);
+  if size == NO_DISK_FILE || off >= size {
+    return NO_FD;
+  }
+  let mut want = size - off;
+  if want > n {
+    want = n;
+  }
+  if !pc_have(&mut v.pc, f, off, want) {
+    return NO_FD;
+  }
+  pc_overlay(&mut v.pc, f, off, &mut v.xfer, want);
+  return want;
+}
+
 /// vfs_read_at for a caller that can sleep: VFS_MISS, with the reads of
 /// what is missing queued, where vfs_read_at would wait for the disk file
-/// system's queue. The other file systems answer as vfs_read_at does.
-fn vfs_read_try(v: &mut Vfs, f0: u64, off: u64, n: u64) -> u64
-  requires vfs_ok(v) && n <= XFER
-  ensures vfs_ok(v)
+/// system's queue. What it reads stays in the page cache, as with
+/// vfs_read. The other file systems answer as vfs_read_at does.
+fn vfs_read_try(v: &mut Vfs, mem: &mut Mem, f0: u64, off: u64, n: u64) -> u64
+  requires vfs_ok(v) && mem_ok(mem) && n <= XFER
+  ensures vfs_ok(v) && mem_ok(mem)
   ensures result <= n || result == NO_FD || result == VFS_MISS
 {
   let f = vfs_target(&mut v, f0);
-  if f < NFILES || f >= LO0 {
+  if f < NFILES || f >= LO0 || f - NFILES >= DSLOTS {
     return vfs_read_at(&mut v, f0, off, n);
+  }
+  let c = pc_answer(&mut v, f - NFILES, f, off, n);
+  if c <= n {
+    return c;
   }
   let r = disk_read(&mut v.disk, f - NFILES, off, &mut v.xfer, n);
   if r == DISK_MISS {
@@ -1319,6 +1389,8 @@ fn vfs_read_try(v: &mut Vfs, f0: u64, off: u64, n: u64) -> u64
   }
   if pc_on(v.pc) {
     pc_overlay(&mut v.pc, f, off, &mut v.xfer, r);
+    let eof = r < n || row_at_end(v, f - NFILES, off, r);
+    pc_fill(&mut v.pc, &mut mem, f, off, v.xfer, r, eof);
   }
   return r;
 }
@@ -1956,11 +2028,12 @@ fn vfs_child(d: u64, i: u64) -> u64
 
 /// Renames the file or directory named by the first n bytes of the
 /// transfer buffer to the next m bytes. Both names must be on the same
-/// file system, the new one free and its directory existing, and a
+/// file system, the new one free (or, if `over`, a file on the disk, which
+/// is replaced) and its directory existing, and a
 /// directory cannot move into itself. Descriptors stay open on the file.
 /// On the disk this is one sector write, so a power cut leaves either
 /// name; in memory a directory's contents are renamed with it.
-fn vfs_rename(v: &mut Vfs, n: u64, m: u64) -> bool
+fn vfs_rename(v: &mut Vfs, n: u64, m: u64, over: bool) -> bool
   requires vfs_ok(v) && n <= XBUF && m <= XBUF - n
   ensures vfs_ok(v)
 {
@@ -2012,7 +2085,7 @@ fn vfs_rename(v: &mut Vfs, n: u64, m: u64) -> bool
   if on_disk(v, m) != src_disk || (mp != 0) != src_lo || !path_ok(v, m) || !parent_ok(&mut v, m) {
     return false;
   }
-  if vfs_lookup(&mut v, m) != NO_FILE {
+  if vfs_lookup(&mut v, m) != NO_FILE && !(over && (src_disk || src_lo)) {
     return false;
   }
   // Not into itself: the new name is not the old one and a "/" and more.
@@ -2032,14 +2105,14 @@ fn vfs_rename(v: &mut Vfs, n: u64, m: u64) -> bool
     }
   }
   if src_disk {
-    return node < DSLOTS && disk_move(&mut v.disk, node, v.xfer, DISK_PREFIX, m - DISK_PREFIX);
+    return node < DSLOTS && dk_move(&mut v.disk, v.nopen, node, v.xfer, DISK_PREFIX, m - DISK_PREFIX, over, FS_DISK);
   }
   if src_lo {
     let lp = lo_pfx(&mut v, m);
     if lp == 0 || node >= DSLOTS {
       return false;
     }
-    let ok = disk_move(&mut v.lo, node, v.xfer, lp, m - lp);
+    let ok = dk_move(&mut v.lo, v.nopen, node, v.xfer, lp, m - lp, over, FS_LO);
     lo_settle(&mut v);
     return ok;
   }
@@ -2557,17 +2630,17 @@ fn dk_exchange(d: &mut DiskFs, x: &Bytes, p: u64, n: u64, m: u64) -> bool
   }
   let tmp = bfrom(".rename-exchange");
   if blen(tmp) != XCHG_TMP || disk_find(d, tmp, 0, XCHG_TMP) < DSLOTS
-    || !disk_move(&mut d, i, tmp, 0, XCHG_TMP) {
+    || !disk_move(&mut d, i, tmp, 0, XCHG_TMP, DSLOTS) {
     bfree(tmp);
     return false;
   }
-  if !disk_move(&mut d, j, x, p, n - p) {
-    disk_move(&mut d, i, x, p, n - p);     // back, as it was
+  if !disk_move(&mut d, j, x, p, n - p, DSLOTS) {
+    disk_move(&mut d, i, x, p, n - p, DSLOTS);     // back, as it was
     bfree(tmp);
     return false;
   }
   bfree(tmp);
-  return disk_move(&mut d, i, x, n + p, m - p);
+  return disk_move(&mut d, i, x, n + p, m - p, DSLOTS);
 }
 
 // ---------------------------------------------------------------- mounts
