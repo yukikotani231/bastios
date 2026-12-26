@@ -1,16 +1,33 @@
 #!/usr/bin/env python3
 """Makes the ext4 images user/mext4.c checks, with mke2fs -d.
 
-    ext4img.py OUTDIR
+    ext4img.py OUTDIR [PROGRAM]
 
 Writes e4.img (ext4, 4 KiB blocks, extents, journal), e2.img (ext2, 1 KiB
 blocks, block maps with indirect blocks), e4k.img (ext4, 1 KiB blocks, no
-journal) and four that must be refused: bad-zero.img (no file system),
-bad-short.img (e4.img cut off after 1 MiB), bad-recover.img (the "journal
-needs recovery" feature set) and bad-inline.img (inline data, which is not
-read). Exits 77 if mke2fs is not installed.
+journal), recover.img (e4.img not unmounted: its journal is to be replayed)
+and four that must be refused: bad-zero.img (no file system), bad-short.img
+(e4.img cut off after 1 MiB), bad-journal.img (recover.img with a damaged
+journal) and bad-inline.img (inline data, which is not read). parts.img is a disk with an MBR and two partitions, e4.img and, at a
+sector that is not a multiple of 8, e2.img. w4.img and w2.img (ext4 and
+ext2) hold only the directory `empty` and PROGRAM, to be written to, and wparts.img has
+two such partitions: ext4 with 1 KiB blocks, and ext3 at an odd sector.
+PROGRAM is put in the top
+directory of each file system, to be run from there. Exits 77 if mke2fs is
+not installed.
 """
-import os, shutil, subprocess, sys
+import os, shutil, struct, subprocess, sys
+
+FIRSTS = (2048, 18441)                  # the partitions' first sectors
+
+def crc32c(data):
+    """The superblock's checksum: CRC-32C, not inverted at the end."""
+    c = 0xffffffff
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = c >> 1 ^ (0x82f63b78 if c & 1 else 0)
+    return c
 
 def main():
     out = sys.argv[1]
@@ -41,6 +58,8 @@ def main():
     w("dir/" + "n" * 200, b"long name\n")
     for i in range(300):
         w(f"dir/f{i:03}", f"{i}\n".encode())
+    if len(sys.argv) > 2:
+        shutil.copy(sys.argv[2], tree)
     def mk(name, *opts):
         path = os.path.join(out, name)
         if os.path.exists(path):
@@ -56,11 +75,33 @@ def main():
             f.write(data)
     bad("bad-zero.img", bytes(1 << 20))
     bad("bad-short.img", good[:1 << 20])
-    for name, bit in (("bad-recover.img", 0x4), ("bad-inline.img", 0x8000)):
+    for name, bit in (("recover.img", 0x4), ("bad-inline.img", 0x8000)):
         img = bytearray(good)
         flags = int.from_bytes(img[1024 + 0x60:1024 + 0x64], "little") | bit
         img[1024 + 0x60:1024 + 0x64] = flags.to_bytes(4, "little")
+        img[2044:2048] = crc32c(img[1024:2044]).to_bytes(4, "little")
         bad(name, bytes(img))
+        if bit == 0x4:
+            at = img.find(b"\xc0\x3b\x39\x98\0\0\0\x04")     # the journal's superblock
+            img[at + 4] ^= 1
+            bad("bad-journal.img", bytes(img))
+    shutil.rmtree(tree)
+    os.makedirs(os.path.join(tree, "empty"))
+    if len(sys.argv) > 2:
+        shutil.copy(sys.argv[2], tree)
+    mk("w4.img", "-t", "ext4", "-b", "4096")
+    mk("w2.img", "-t", "ext2", "-b", "1024")
+    mk("wp1.img", "-t", "ext4", "-b", "1024")
+    mk("wp2.img", "-t", "ext3", "-b", "4096")
+    for name, parts in (("parts.img", ("e4.img", "e2.img")), ("wparts.img", ("wp1.img", "wp2.img"))):
+        disk = bytearray((20 << 20))
+        for i, (part, first) in enumerate(zip(parts, FIRSTS)):
+            with open(os.path.join(out, part), "rb") as f:
+                data = f.read()
+            disk[first * 512:first * 512 + len(data)] = data
+            disk[446 + 16 * i:462 + 16 * i] = struct.pack("<B3sB3sII", 0, b"\0\2\0", 0x83, b"\0\0\0", first, len(data) // 512)
+        disk[510:512] = b"\x55\xaa"
+        bad(name, bytes(disk))
     shutil.rmtree(tree)
     return 0
 

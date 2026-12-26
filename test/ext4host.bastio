@@ -1,0 +1,560 @@
+// Runs src/ext4.bastio, src/ext4j.bastio and src/ext4w.bastio on the build
+// machine, on an image in memory:
+//
+//     ext4host IMAGE
+//
+// prints a line per file: path, type and mode (octal), owner, group, size,
+// links, modification time, and the CRC-32 of the contents (of a link's
+// target).
+//
+//     ext4host IMAGE SCRIPT OUT LOG
+//
+// mounts it for writing, does what SCRIPT says (see `step`), prints each
+// result, unmounts, and writes the image to OUT. LOG gets every write to
+// the device in order, from which test/ext4_test.py makes the images that
+// a power cut could leave.
+import "ext4w.bastio";
+import "core/num.bastio";
+import "core/csum.bastio";
+import "std/host.bastio";
+import "core/print.bastio";
+
+const XBUF: u64 = 8192;
+const LOG_MAX: u64 = 4294967296;
+const NOPEN: u64 = 16;
+
+struct Vfs { ex: ExtFs, xfer: Bytes, img: Bytes, now: u64, log: Bytes, ln: u64 }
+
+spec fn vfs_ok(v: &Vfs) -> bool {
+  ex_ok(v.ex) && blen(v.xfer) == XBUF && v.ln <= blen(v.log) && blen(v.log) <= LOG_MAX
+}
+
+fn xd_read(v: &mut Vfs, m: u64, off: u64, n: u64) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  if n > 4096 || off > blen(v.img) || n > blen(v.img) - off {
+    return false;
+  }
+  bcopy(&mut v.ex.tmp, 0, v.img, off, n);
+  return true;
+}
+
+/// Makes room in the log for n bytes more. False if it is full.
+fn log_room(v: &mut Vfs, n: u64) -> bool
+  requires vfs_ok(v) && n <= 8192
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn) && (result ==> v.ln + n <= blen(v.log))
+{
+  if v.ln + n <= blen(v.log) {
+    return true;
+  }
+  let to = blen(v.log) * 2 + 65536;
+  if to > LOG_MAX {
+    return false;
+  }
+  let mut b = balloc(to);
+  bcopy(&mut b, 0, v.log, 0, v.ln);
+  bfree(v.log);
+  v.log = b;
+  return true;
+}
+
+/// Writes the first n bytes of v.ex.tmp to byte `off` of the image.
+fn xd_write(v: &mut Vfs, m: u64, off: u64, n: u64) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  if n > 4096 || off > blen(v.img) || n > blen(v.img) - off || !log_room(&mut v, 8192) {
+    return false;
+  }
+  store_le64(&mut v.log, v.ln, off + 1);
+  store_le32(&mut v.log, v.ln + 8, cast[u32](n));
+  bcopy(&mut v.log, v.ln + 12, v.ex.tmp, 0, n);
+  v.ln = v.ln + 12 + n;
+  bcopy(&mut v.img, off, v.ex.tmp, 0, n);
+  return true;
+}
+
+/// In the log a flush is a write to nowhere of 0 bytes; the end of step i
+/// of the script one of i + 1.
+fn mark(v: &mut Vfs, i: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  if log_room(&mut v, 12) {
+    store_le64(&mut v.log, v.ln, 0);
+    store_le32(&mut v.log, v.ln + 8, cast[u32](i % 4294967296));
+    v.ln = v.ln + 12;
+  }
+}
+
+fn xd_flush(v: &mut Vfs, m: u64) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  mark(&mut v, 0);
+  return true;
+}
+
+fn put_num(t: &mut Vec[u8], x: u64) {
+  vec_push(&mut t, 32);
+  fmt_u64(&mut t, x);
+}
+
+/// Prints inode `ino`, named `path`, and what is under it.
+fn dump(v: &mut Vfs, g: Ext, t: &mut Vec[u8], ino: u64, path: &Vec[u8], depth: u64)
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let i = x4_inode(&mut v, g, ino);
+  let mut c = crc32_start();
+  let mut off = 0;
+  let ty = x4_type(i);
+  if ty != XT_DIR {
+    let mut more = true;
+    while more
+      invariant vfs_ok(v) && ext_ok(g)
+    {
+      let n = x4_read(&mut v, g, ino, off, 4096);
+      if n == XNONE || n == 0 || off > X_BLK_MAX {
+        more = false;
+        if n == XNONE {
+          off = XNONE;
+        }
+      } else {
+        c = crc32_update(c, v.xfer, 0, n);
+        off = off + n;
+      }
+    }
+  }
+  let mut k = 0;
+  while k < vec_len(path)
+    invariant k <= vlen(path)
+  {
+    vec_push(&mut t, vec_get(path, k));
+    k = k + 1;
+  }
+  put_num(&mut t, i.mode);
+  put_num(&mut t, i.uid);
+  put_num(&mut t, i.gid);
+  put_num(&mut t, i.size);
+  put_num(&mut t, i.links);
+  put_num(&mut t, i.mtime);
+  put_num(&mut t, off);
+  put_num(&mut t, cast[u64](crc32_end(c)));
+  vec_push(&mut t, 10);
+  if ty != XT_DIR || depth == 0 {
+    return;
+  }
+  let mut at = 0;
+  let mut go = true;
+  while go && at < X_U32
+    invariant vfs_ok(v) && ext_ok(g) && depth > 0
+  {
+    let e = x4_list(&mut v, g, ino, at);
+    if e.end {
+      go = false;
+    } else {
+      let mut sub = vec_new[u8]();
+      let mut j = 0;
+      while j < vec_len(path)
+        invariant j <= vlen(path)
+      {
+        vec_push(&mut sub, vec_get(path, j));
+        j = j + 1;
+      }
+      vec_push(&mut sub, 47);
+      j = 0;
+      while j < e.nl
+        invariant j <= e.nl && vfs_ok(v) && e.nl < 256 && e.at <= 4096
+      {
+        vec_push(&mut sub, cast[u8](x8(v, e.s, e.at + j)));
+        j = j + 1;
+      }
+      dump(&mut v, g, &mut t, e.ino, sub, depth - 1);
+      vec_free(sub);
+      at = e.pos + 1;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- scripts
+
+/// A script being read: its text, and where the next word starts.
+struct Text { b: Bytes, at: u64 }
+
+/// The next word of the script's current line: bytes a..e; empty at the
+/// end of the line.
+struct Word { a: u64, e: u64 }
+
+fn word(t: &mut Text) -> Word
+  ensures blen(t.b) == blen(old(t).b) && result.a <= result.e && result.e <= blen(t.b)
+{
+  let n = blen(t.b);
+  let mut a = smaller(t.at, n);
+  while a < n && bget(t.b, a) == 32
+    invariant a <= n && n == blen(t.b)
+  {
+    a = a + 1;
+  }
+  let mut e = a;
+  while e < n && bget(t.b, e) != 32 && bget(t.b, e) != 10
+    invariant a <= e && e <= n && n == blen(t.b)
+  {
+    e = e + 1;
+  }
+  t.at = e;
+  return Word { a: a, e: e };
+}
+
+fn num(t: &mut Text) -> u64
+  ensures blen(t.b) == blen(old(t).b)
+{
+  let w = word(&mut t);
+  let mut x = 0;
+  let mut i = w.a;
+  while i < w.e
+    invariant w.e <= blen(t.b)
+  {
+    x = wrap_add(wrap_mul(x, 10), cast[u64](bget(t.b, i)) % 16);
+    i = i + 1;
+  }
+  return x;
+}
+
+/// A name in the transfer buffer: nl bytes from `from`, in directory `dir`
+/// (0: there is no such directory); ino is what it names now, 0 if
+/// nothing.
+struct Name { dir: u64, from: u64, nl: u64, ino: u64 }
+
+/// Reads a path from the script to byte `at` of the transfer buffer.
+fn name(v: &mut Vfs, g: Ext, t: &mut Text, at: u64) -> Name
+  requires vfs_ok(v) && ext_ok(g) && at <= 4096
+  ensures vfs_ok(v) && result.from <= 8192 && result.nl <= 4096
+{
+  let mut w = word(&mut t);
+  if w.a < w.e && bget(t.b, w.a) == 47 {
+    w = Word { a: w.a + 1, e: w.e };
+  }
+  let n = smaller(w.e - w.a, 4096);
+  let mut cut = 0;
+  let mut i = 0;
+  while i < n
+    invariant i <= n && n <= 4096 && at <= 4096 && cut <= n && w.a + n <= blen(t.b) && vfs_ok(v)
+  {
+    let c = bget(t.b, w.a + i);
+    bset(&mut v.xfer, at + i, c);
+    if c == 47 {
+      cut = i + 1;
+    }
+    i = i + 1;
+  }
+  let mut dir = X_ROOT_INO;
+  if cut > 1 {
+    let d = x4_walk(&mut v, g, at, at + cut - 1);
+    dir = d.ino;
+  }
+  let me = x4_walk(&mut v, g, at, at + n);
+  return Name { dir: dir, from: at + cut, nl: n - cut, ino: me.ino };
+}
+
+/// Fills the first n bytes of the transfer buffer with a pattern, that of
+/// byte `off` of a stream numbered `seed`: test/ext4_test.py makes the same.
+fn fill(v: &mut Vfs, seed: u64, off: u64, n: u64)
+  requires vfs_ok(v) && n <= XBUF
+  ensures vfs_ok(v)
+{
+  let mut i = 0;
+  while i < n
+    invariant i <= n && n <= XBUF && vfs_ok(v)
+  {
+    let p = wrap_add(off, i);
+    let x = wrap_add(wrap_mul(seed, 31), wrap_add(wrap_mul(p, 7), p / 256));
+    bset(&mut v.xfer, i, cast[u8](x % 256));
+    i = i + 1;
+  }
+}
+
+/// Writes len bytes of stream `seed` to inode `ino` from byte off.
+fn put(v: &mut Vfs, g: Ext, ino: u64, off: u64, len: u64, seed: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let mut done = 0;
+  while done < len
+    invariant done <= len && vfs_ok(v) && ext_ok(g)
+  {
+    let at = wrap_add(off, done);
+    let n = smaller(len - done, 4096 - at % 4096);
+    fill(&mut v, seed, at, n);
+    let r = x4_write(&mut v, g, ino, at, n);
+    if r != EX_OK {
+      return r;
+    }
+    done = done + n;
+  }
+  return EX_OK;
+}
+
+/// Closes open file number i. A file with no name goes with the last of
+/// them.
+fn shut(v: &mut Vfs, g: Ext, i: u64, hold: &mut Buf) -> u64
+  requires vfs_ok(v) && ext_ok(g) && len(hold) == NOPEN && i < NOPEN
+  ensures vfs_ok(v) && len(hold) == NOPEN
+{
+  let e = wrap_sub(get(hold, i), 1);
+  if get(hold, i) == 0 {
+    return EX_OK;
+  }
+  let ino = x4_ino_of(v, e);
+  hold = set(hold, i, 0);
+  let c = xr_get(v, e, XR_OPEN);
+  if c > 0 {
+    xr_set(&mut v, e, XR_OPEN, c - 1);
+  }
+  let n = x4_inode(&mut v, g, ino);
+  if c == 1 && n.links == 0 && !x4_gone(&mut v, g, ino) {
+    return XE_IO;
+  }
+  return EX_OK;
+}
+
+/// Does one line of the script; hold keeps the rows of open files. The
+/// result is EX_OK or an XE_ code.
+fn step(v: &mut Vfs, g: Ext, t: &mut Text, hold: &mut Buf) -> u64
+  requires vfs_ok(v) && ext_ok(g) && len(hold) == NOPEN
+  ensures vfs_ok(v) && len(hold) == NOPEN
+{
+  let w = word(&mut t);
+  if w.a == w.e {
+    return EX_OK;
+  }
+  let op = bget(t.b, w.a);
+  if op == 109 {                         // m PATH MODE UID GID DEV: make a file, a directory or a node
+    let n = name(&mut v, g, &mut t, 0);
+    let mode = num(&mut t);
+    let uid = num(&mut t);
+    let gid = num(&mut t);
+    let dev = num(&mut t);
+    let r = x4_make(&mut v, g, n.dir, n.from, n.nl, mode, uid, gid, dev, 0, 0);
+    return r.err;
+  }
+  if op == 108 {                         // l PATH TARGET: a symbolic link
+    let n = name(&mut v, g, &mut t, 0);
+    let a = word(&mut t);
+    let k = smaller(a.e - a.a, 4096);
+    let mut i = 0;
+    while i < k
+      invariant i <= k && k <= 4096 && a.a + k <= blen(t.b) && vfs_ok(v)
+    {
+      bset(&mut v.xfer, 4096 + i, bget(t.b, a.a + i));
+      i = i + 1;
+    }
+    let r = x4_make(&mut v, g, n.dir, n.from, n.nl, 41471, 0, 0, 0, 4096, k);
+    return r.err;
+  }
+  if op == 119 {                         // w PATH OFF LEN SEED: write
+    let n = name(&mut v, g, &mut t, 0);
+    let off = num(&mut t);
+    let len = num(&mut t);
+    let seed = num(&mut t);
+    if n.ino == 0 {
+      return XE_NAME;
+    }
+    return put(&mut v, g, n.ino, off, len, seed);
+  }
+  if op == 116 {                         // t PATH SIZE: truncate
+    let n = name(&mut v, g, &mut t, 0);
+    let to = num(&mut t);
+    if n.ino == 0 {
+      return XE_NAME;
+    }
+    return x4_resize(&mut v, g, n.ino, to);
+  }
+  if op == 117 || op == 114 {            // u PATH: unlink; r PATH: rmdir
+    let n = name(&mut v, g, &mut t, 0);
+    return x4_remove(&mut v, g, n.dir, n.from, n.nl, op == 114);
+  }
+  if op == 110 || op == 120 || op == 104 {   // n FROM TO OVER: rename; x A B: exchange; h OLD NEW: link
+    let a = name(&mut v, g, &mut t, 0);
+    let b = name(&mut v, g, &mut t, 4096);
+    if op == 104 {
+      if a.ino == 0 {
+        return XE_NAME;
+      }
+      return x4_link(&mut v, g, a.ino, b.dir, b.from, b.nl);
+    }
+    if op == 120 {
+      return x4_swap2(&mut v, g, a.dir, a.from, a.nl, b.dir, b.from, b.nl);
+    }
+    let over = num(&mut t);
+    return x4_rename(&mut v, g, a.dir, a.from, a.nl, b.dir, b.from, b.nl, over == 1);
+  }
+  if op == 97 {                          // a PATH PERM UID GID MTIME: attributes
+    let n = name(&mut v, g, &mut t, 0);
+    let perm = num(&mut t);
+    let uid = num(&mut t);
+    let gid = num(&mut t);
+    let mt = num(&mut t);
+    if n.ino == 0 {
+      return XE_NAME;
+    }
+    return x4_chattr(&mut v, g, n.ino, perm, uid, gid, mt);
+  }
+  if op == 111 {                         // o PATH I: open as number I
+    let n = name(&mut v, g, &mut t, 0);
+    let i = num(&mut t);
+    let e = x4_row_for(&mut v, 0, n.ino, n.dir);
+    if n.ino == 0 || e == XNONE || i >= NOPEN || get(hold, i) != 0 {
+      return XE_NAME;
+    }
+    let c = xr_get(v, e, XR_OPEN);
+    if c < 100 {
+      xr_set(&mut v, e, XR_OPEN, c + 1);
+    }
+    hold = set(hold, i, wrap_add(e, 1));
+    return EX_OK;
+  }
+  if op == 87 || op == 99 {              // W I OFF LEN SEED: write to number I; c I: close it
+    let i = num(&mut t);
+    if i >= NOPEN || get(hold, i) == 0 {
+      return XE_NAME;
+    }
+    let e = get(hold, i) - 1;
+    let ino = x4_ino_of(v, e);
+    if op == 87 {
+      let off = num(&mut t);
+      let len = num(&mut t);
+      let seed = num(&mut t);
+      return put(&mut v, g, ino, off, len, seed);
+    }
+    return shut(&mut v, g, i, &mut hold);
+  }
+  if op == 121 {                         // y: sync
+    if !x4_sync(&mut v, g) {
+      return XE_IO;
+    }
+    return EX_OK;
+  }
+  if op == 107 {                         // k: commit, without a flush after it
+    if !x4_commit(&mut v, g) {
+      return XE_IO;
+    }
+    return EX_OK;
+  }
+  return XE_KIND;
+}
+
+/// Runs the script on mount 0 and prints the results.
+fn run(v: &mut Vfs, con: &mut Serial, t: &mut Text)
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let g = x4_geo(v, 0);
+  let mut hold = alloc(NOPEN);
+  let mut i = 0;
+  while t.at < blen(t.b)
+    invariant vfs_ok(v) && ext_ok(g) && len(hold) == NOPEN
+  {
+    v.now = wrap_add(v.now, 1000000007);
+    let r = step(&mut v, g, &mut t, &mut hold);
+    let mut out = vec_new[u8]();
+    fmt_u64(&mut out, r);
+    vec_push(&mut out, 10);
+    print_text(con, out);
+    vec_free(out);
+    mark(&mut v, wrap_add(i, 1));
+    i = wrap_add(i, 1);
+    // To the start of the next line.
+    while t.at < blen(t.b) && bget(t.b, t.at) != 10
+      invariant vfs_ok(v)
+    {
+      t.at = t.at + 1;
+    }
+    if t.at < blen(t.b) {
+      t.at = t.at + 1;
+    }
+  }
+  // Nothing may stay open at the unmount.
+  i = 0;
+  while i < NOPEN
+    invariant i <= NOPEN && vfs_ok(v) && ext_ok(g) && len(hold) == NOPEN
+  {
+    shut(&mut v, g, i, &mut hold);
+    i = i + 1;
+  }
+  free(hold);
+}
+
+/// The file that argument i names, in memory; empty if it cannot be read.
+fn load(host: &Host, i: u64) -> Bytes {
+  let mut b = balloc(0);
+  let path = host_arg(host, i);
+  if !host_read(host, path, &mut b) {
+    eprint_str(host, "ext4host: cannot read a file\n");
+  }
+  bfree(path);
+  return b;
+}
+
+fn save(host: &Host, i: u64, b: &Bytes) -> bool {
+  let path = host_arg(host, i);
+  let ok = host_write(host, path, b);
+  bfree(path);
+  return ok;
+}
+
+fn main(con: &mut Serial, host: &mut Host) -> u64 {
+  let img = load(host, 1);
+  let mut v = Vfs { ex: ex_new(), xfer: balloc(XBUF), img: img, now: 1767225600000000000, log: balloc(0), ln: 0 };
+  let mut rc = 2;
+  if ex_room(&mut v, XC_MIN) {
+    let size = blen(v.img);
+    rc = x4_mount(&mut v, 0, XD_FILE, 0, size);
+    if rc == EX_OK && host_argc(host) > 4 {
+      rc = x4_rw(&mut v, 0);
+      if rc == EX_OK {
+        let mut t = Text { b: load(host, 2), at: 0 };
+        run(&mut v, &mut con, &mut t);
+        bfree(t.b);
+        if !x4_end(&mut v, 0) {
+          rc = 20;
+        }
+      }
+      if !save(host, 3, v.img) || !save_log(&mut v, host) {
+        rc = 21;
+      }
+      if xm_get(v, 0, XM_KIND) != 0 {
+        x4_close(&mut v, 0);
+      }
+    } else if rc == EX_OK {
+      let g = x4_geo(v, 0);
+      let mut t = vec_new[u8]();
+      let root = vec_new[u8]();
+      dump(&mut v, g, &mut t, X_ROOT_INO, root, 64);
+      print_text(con, t);
+      vec_free(t);
+      vec_free(root);
+      x4_close(&mut v, 0);
+    }
+  }
+  if rc != 0 {
+    eprint_str(host, "ext4host: failed\n");
+  }
+  ex_free(v.ex);
+  bfree(v.xfer);
+  bfree(v.img);
+  bfree(v.log);
+  return rc;
+}
+
+fn save_log(v: &mut Vfs, host: &Host) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let mut b = balloc(v.ln);
+  bcopy(&mut b, 0, v.log, 0, v.ln);
+  let ok = save(host, 4, b);
+  bfree(b);
+  return ok;
+}

@@ -2247,21 +2247,80 @@ fails += not ok
 # Mounting ext4 (src/ext4.bastio): images made on this machine with mke2fs
 # -d (test/ext4img.py) sit on the disk, and user/mext4.c mounts each of
 # them, checks every file, link, hole and refusal of a write, and unmounts.
-# Four damaged or unsupported images must be refused with EINVAL.
+# Four damaged or unsupported images must be refused with EINVAL. Others are
+# written to, and then checked on this machine with e2fsck.
 img_dir = os.path.join(disk_dir.name, "ext4")
-if subprocess.run([sys.executable, "test/ext4img.py", img_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+if subprocess.run([sys.executable, "test/ext4img.py", img_dir, "build/user/mext4.elf"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
     subprocess.run([sys.executable, "test/compat/mkdisk.py", disk, "mext4=build/user/mext4.elf"]
-                   + [f"{n}={img_dir}/{f}.img" for n, f in (("e4", "e4"), ("e2", "e2"), ("e4k", "e4k"), ("bz", "bad-zero"), ("bs", "bad-short"), ("br", "bad-recover"), ("bi", "bad-inline"))], check=True)
+                   + [f"{n}={img_dir}/{f}.img" for n, f in (("e4", "e4"), ("e2", "e2"), ("e4k", "e4k"), ("rec", "recover"), ("bz", "bad-zero"), ("bs", "bad-short"), ("bj", "bad-journal"), ("bi", "bad-inline"), ("w4", "w4"), ("w2", "w2"))], check=True)
     qemu = boot(2, with_disk=True)
     session("ext4", False, [
         ("ash", b"", b"\n# "),
         ("mkdir m; /disk/mext4 tree /disk/e4 m", b"mext4: clean", b"\n# "),
         ("mkdir m; /disk/mext4 tree /disk/e2 m ext2", b"mext4: clean", b"\n# "),
         ("mkdir m; /disk/mext4 tree /disk/e4k m", b"mext4: clean", b"\n# "),
-        ("for i in bz bs br bi; do mkdir m; /disk/mext4 refuse /disk/$i m; rmdir m; done", b"mext4: clean\r\nmext4: clean\r\nmext4: clean\r\nmext4: clean", b"\n# "),
+        ("for i in bz bs bj bi; do mkdir m; /disk/mext4 refuse /disk/$i m; rmdir m; done", b"mext4: clean\r\nmext4: clean\r\nmext4: clean\r\nmext4: clean", b"\n# "),
         ("mkdir fz; /disk/mext4 fuzz /disk/e4k fz 100 1", b"mext4: clean", b"\n# "),
+        ("/disk/mext4 fuzz /disk/e4k fz 15 2 rw; /disk/mext4 fuzz /disk/e2 fz 25 3 rw", b"mext4: clean\r\nmext4: fuzz 25 rounds", b"\n# "),
+        # Written to: on the disk, in memory, and after a crash's journal.
+        ("mkdir w; /disk/mext4 write /disk/w4 w", b"mext4: clean", b"\n# "),
+        ("cp /disk/w2 /tmp/w2; /disk/mext4 write /tmp/w2 w ext2; cp /tmp/w2 /disk/w2; rm /tmp/w2", b"mext4: clean", b"\n# "),
+        ("mount -t ext4 /disk/rec w; mv w/dir w/empty/; echo more >> w/small; cat w/empty/dir/hard; umount w", b"hello ext4\r\nmore\r\n#", b"\n# "),
+        # Over a directory of the disk, through a loop device, and a mount
+        # that is busy or already there.
+        ("mkdir /disk/mp m; mount -t ext4 /disk/e4 /disk/mp; cat /disk/mp/small; cat /proc/mounts; mount -t ext4 /disk/e4 m; umount /disk/mp && ls /disk/mp",
+         [b"hello ext4\r\n", b"ext4 /disk/mp ext4 rw", b"mount: mounting /disk/e4 on m failed: Resource busy\r\n#"], b"\n# "),
+        ("mount -t ext4 /disk/e4 m; echo x > /disk/e4; sleep 2 < m/small & sleep 1; umount m; sleep 2; umount m && echo gone; echo >> /disk/e4",
+         [b"can't create /disk/e4: Resource busy", b"umount: can't unmount /m: Resource busy", b"gone\r\n"], b"\n# "),
         ("exit", b"", b"bastios> "),
     ], halt=True)
+    def e2fsck(what, data):
+        path = os.path.join(img_dir, "check.img")
+        with open(path, "wb") as f:
+            f.write(data)
+        r = subprocess.run(["e2fsck", "-fn", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        print(("FAIL" if r.returncode else "ok  "), f"e2fsck finds nothing wrong with the ext4 {what}")
+        if r.returncode:
+            print(r.stdout.decode(errors="replace")[-1500:])
+        return r.returncode != 0
+    sys.path.insert(0, "test")
+    import crashsim
+    with open(disk, "rb") as f:
+        images = crashsim.files(f.read())
+    for i in ("w4", "w2", "rec"):
+        fails += e2fsck(f"image {i}", images[i])
+    # Two partitions of a disk that is not BastiOS's: a program run from one
+    # checks the other. Not a byte of the disk may change: they are mounted
+    # read-only.
+    parts = os.path.join(img_dir, "parts.img")
+    with open(parts, "rb") as f:
+        before = f.read()
+    qemu = boot(2, extra=("-drive", f"file={parts},format=raw,if=ide,index=0"))
+    session("ext4 partitions", False, [
+        ("ash", b"", b"\n# "),
+        ("mkdir m n; mount -o ro -t ext4 /dev/sda1 m; cat /proc/mounts; stat -f -c '%T %s' m", [b"/dev/sda1 /m ext4 ro", b"ext2/ext3 4096\r\n"], b"\n# "),
+        ("m/mext4.elf tree /dev/sda2 n ext2", b"mext4: clean", b"\n# "),
+        ("umount m; mount -t ext4 /dev/sda m; mount -t ext4 /dev/sda3 m", [b"mounting /dev/sda on m failed: Invalid argument", b"mounting /dev/sda3 on m failed: No such device"], b"\n# "),
+        ("exit", b"", b"bastios> "),
+    ], halt=True)
+    with open(parts, "rb") as f:
+        good = f.read() == before
+    print(("ok  " if good else "FAIL"), "(ext4 partitions boot) not a byte of the disk changed")
+    fails += not good
+    parts = os.path.join(img_dir, "wparts.img")
+    qemu = boot(2, extra=("-drive", f"file={parts},format=raw,if=ide,index=0"))
+    session("ext4 partitions written", False, [
+        ("ash", b"", b"\n# "),
+        ("mkdir m; mount -t ext4 /dev/sda1 m; cp m/mext4.elf x; m/mext4.elf write /dev/sda2 m/empty ext3", b"mext4: clean", b"\n# "),
+        ("umount m; ./x write /dev/sda1 m", b"mext4: clean", b"\n# "),
+        # Halted with the file system mounted: nothing may be left undone.
+        ("mount -t ext4 /dev/sda1 m; echo last > m/last", b"", b"\n# "),
+        ("exit", b"", b"bastios> "),
+    ], halt=True)
+    with open(parts, "rb") as f:
+        data = f.read()
+    for i, first in enumerate((2048, 18441)):
+        fails += e2fsck(f"partition {i + 1}", data[first * 512:(first + 16384) * 512])
 else:
     print("SKIP ext4: mke2fs is missing")
 # Mounting FAT16 and FAT32 images (src/fat.bastio), made with mkfs.fat and

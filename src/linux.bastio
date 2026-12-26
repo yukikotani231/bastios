@@ -2293,7 +2293,7 @@ fn lx_write_fd(con: &mut Con, k: &mut Kernel, pid: u64, fd: u64, va: u64, n0: u6
     if vfs_offset(k.fs, d.x) >= limit {
       return EFBIG;
     }
-    return ENOSPC;
+    return fs_err(&mut k, ENOSPC);
   }
   return total;
 }
@@ -3360,16 +3360,5 @@ fn read_only(k: &mut Kernel, pid: u64, first: u64, pages: u64, prot: u64)
 fn row_file(v: &Vfs, row: u64) -> u64
   requires vfs_ok(v) && row < FD_ROWS
 {
-  let fs = fget(v.ftab, row, FD_FS);
-  let node = fget(v.ftab, row, FD_NODE);
-  if fs == FS_RAM && node < NFILES {
-    return node;
-  }
-  if fs == FS_DISK && node < DSLOTS {
-    return NFILES + node;
-  }
-  if fs == FS_LO && node < DSLOTS {
-    return LO0 + node;
-  }
-  return NO_FILE;
+  return vfs_row_file(v, row);
 }

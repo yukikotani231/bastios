@@ -447,6 +447,80 @@ fn file_write(f: &mut RamFile, mem: &mut Mem, off: u64, buf: &Bytes, n: u64) -> 
   return k;
 }
 
+/// Gives every hole of the file a page of zeros. False if memory runs out
+/// (the pages given so far stay).
+fn file_solid(f: &mut RamFile, mem: &mut Mem) -> bool
+  requires file_ok(f) && mem_ok(mem)
+  ensures file_ok(f) && mem_ok(mem)
+{
+  if f.dir || f.size > FILE_MAX {
+    return false;
+  }
+  let n = (f.size + 4095) / 4096;
+  while vec_len(f.pages) < n
+    invariant file_ok(f) && mem_ok(mem) && n <= FILE_PAGES
+  {
+    vec_push(&mut f.pages, Slot::Hole);
+  }
+  let mut p = 0;
+  while p < n && p < vec_len(f.pages)
+    invariant file_ok(f) && mem_ok(mem)
+  {
+    match vec_swap(&mut f.pages, p, Slot::Hole) {
+      Slot::Page(fr) => { put_page(&mut f.pages, p, fr); },
+      Slot::Hole => {
+        let i = find_free(&mut mem);
+        if i >= NPAGES {
+          return false;
+        }
+        let mut fr = take_page(&mut mem, i);
+        let mut j = 0;
+        while j < 4096
+          invariant j <= 4096
+        {
+          frame_write8(&mut fr, j, 0);
+          j = j + 1;
+        }
+        put_page(&mut f.pages, p, fr);
+      },
+    }
+    p = p + 1;
+  }
+  return true;
+}
+
+/// Writes the first n bytes of buf at offset off of a file that has a page
+/// for each of them already, and its size: no memory is needed. False if
+/// it has not; some of the bytes may be written then.
+fn file_put(f: &mut RamFile, off: u64, buf: &Bytes, n: u64) -> bool
+  requires file_ok(f) && n <= blen(buf)
+  ensures file_ok(f)
+{
+  if f.size > FILE_MAX || off > f.size || n > f.size - off {
+    return false;
+  }
+  let mut k = 0;
+  while k < n
+    invariant k <= n && n <= blen(buf) && off + n <= FILE_MAX && file_ok(f)
+  {
+    let p = (off + k) / 4096;
+    let m = page_chunk(off + k, n - k);
+    if p >= vec_len(f.pages) {
+      return false;
+    }
+    match vec_swap(&mut f.pages, p, Slot::Hole) {
+      Slot::Hole => { return false; },
+      Slot::Page(x) => {
+        let mut fr = x;
+        bytes_to_frame(&mut fr, (off + k) % 4096, buf, k, m);
+        put_page(&mut f.pages, p, fr);
+      },
+    }
+    k = k + m;
+  }
+  return true;
+}
+
 /// Gives every page of the file back and makes it empty.
 fn file_truncate(f: &mut RamFile, mem: &mut Mem)
   requires file_ok(f) && mem_ok(mem)

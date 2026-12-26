@@ -907,12 +907,19 @@ fn lock_line(k: &Kernel, obs: u64, i: u64, n: u64, o: &mut Bytes, at: u64) -> u6
   } else {
     a = put_n(&mut o, a, vpid_of(k, obs, who));
   }
-  a = put_s(&mut o, a, " 00:00:");
   let mut fh = 0;
   if file > 0 {
     fh = (file - 1) % HFILES;
   }
-  a = put_n(&mut o, a, INO_FILES + fh);
+  if fh >= EX0 {                            // as stat numbers it: EXT_DEV + the mount, and the inode
+    a = put_s(&mut o, a, " 00:");
+    a = put_h(&mut o, a, 32 + x4_mount_of(k.fs, fh - EX0));
+    a = put_s(&mut o, a, ":");
+    a = put_n(&mut o, a, x4_ino_of(k.fs, fh - EX0));
+  } else {
+    a = put_s(&mut o, a, " 00:00:");
+    a = put_n(&mut o, a, INO_FILES + fh);
+  }
   a = put_c(&mut o, a, 32);
   a = put_n(&mut o, a, get(k.locks, i * LK_W + 3));
   a = put_c(&mut o, a, 32);
@@ -2794,12 +2801,13 @@ fn mounts_text(k: &mut Kernel, p: u64, o: &mut Bytes, mi: bool) -> u64
     if i < NFILES {
       let l = ram_name(&mut k.fs.ram, i, &mut k.fs.name);
       let st = name_in_root(k, p, k.fs.name, smaller(l, NAMEBUF));
-      if l != NO_FILE && st != NO_RESULT {
+      if l != NO_FILE && st != NO_RESULT && !tmpfs_made(k.fs.name, smaller(l, NAMEBUF)) {
         let ext = vfs_mount_ext(k.fs, s);
         if vfs_mount_vfat(k.fs, s) {
           a = put_s(&mut o, a, "vfat /");
         } else if ext {
-          a = put_s(&mut o, a, "ext4 /");
+          a = ext_src_text(k, ex_mount_on(k.fs, i), &mut o, a);
+          a = put_s(&mut o, a, " /");
         } else {
           a = put_s(&mut o, a, "tmpfs /");
         }
@@ -2811,39 +2819,42 @@ fn mounts_text(k: &mut Kernel, p: u64, o: &mut Bytes, mi: bool) -> u64
           j = j + 1;
         }
         if ext {
-          a = put_s(&mut o, a, " ext4 ro 0 0\n");
+          a = put_s(&mut o, a, " ext4");
+        } else if vfs_mount_vfat(k.fs, s) {
+          a = put_s(&mut o, a, " vfat");
         } else {
-          if vfs_mount_ro(k.fs, s) {
-            a = put_s(&mut o, a, " tmpfs ro");
-          } else {
-            a = put_s(&mut o, a, " tmpfs rw");
-          }
-          let mf = vfs_mount_flags(k.fs, s);
-          if mf / 2 % 2 == 1 {
-            a = put_s(&mut o, a, ",nosuid");
-          }
-          if mf / 4 % 2 == 1 {
-            a = put_s(&mut o, a, ",nodev");
-          }
-          if mf / 8 % 2 == 1 {
-            a = put_s(&mut o, a, ",noexec");
-          }
-          if mf / 1024 % 2 == 1 {
-            a = put_s(&mut o, a, ",noatime");
-          } else {
-            a = put_s(&mut o, a, ",relatime");     // the default; atime is kept as relatime keeps it
-          }
-          if mf / 2048 % 2 == 1 {
-            a = put_s(&mut o, a, ",nodiratime");
-          }
-          let lim = vfs_quota_limit(k.fs, i);
-          if lim > 0 {
-            a = put_s(&mut o, a, ",size=");
-            a = put_n(&mut o, a, lim / 1024);
-            a = put_c(&mut o, a, 107);              // k
-          }
-          a = put_s(&mut o, a, " 0 0\n");
+          a = put_s(&mut o, a, " tmpfs");
         }
+        if vfs_mount_ro(k.fs, s) {
+          a = put_s(&mut o, a, " ro");
+        } else {
+          a = put_s(&mut o, a, " rw");
+        }
+        let mf = vfs_mount_flags(k.fs, s);
+        if mf / 2 % 2 == 1 {
+          a = put_s(&mut o, a, ",nosuid");
+        }
+        if mf / 4 % 2 == 1 {
+          a = put_s(&mut o, a, ",nodev");
+        }
+        if mf / 8 % 2 == 1 {
+          a = put_s(&mut o, a, ",noexec");
+        }
+        if mf / 1024 % 2 == 1 {
+          a = put_s(&mut o, a, ",noatime");
+        } else {
+          a = put_s(&mut o, a, ",relatime");     // the default; atime is kept as relatime keeps it
+        }
+        if mf / 2048 % 2 == 1 {
+          a = put_s(&mut o, a, ",nodiratime");
+        }
+        let lim = vfs_quota_limit(k.fs, i);
+        if lim > 0 {
+          a = put_s(&mut o, a, ",size=");
+          a = put_n(&mut o, a, lim / 1024);
+          a = put_c(&mut o, a, 107);              // k
+        }
+        a = put_s(&mut o, a, " 0 0\n");
       }
     }
     s = s + 1;
@@ -2876,7 +2887,7 @@ fn mounts_text(k: &mut Kernel, p: u64, o: &mut Bytes, mi: bool) -> u64
     }
   }
   if p < NPROC {
-    a = ns_mounts_text(k, p, &mut o, a, mi);   // the mount namespace's own (src/lxns.bastio)
+    a = ns_mounts_text(&mut k, p, &mut o, a, mi);   // the mount namespace's own (src/lxns.bastio)
   }
   return a;
 }

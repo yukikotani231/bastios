@@ -313,7 +313,7 @@ fn lx_fsconfig(k: &mut Kernel, pid: u64, fd: u64, cmd: u64, key: u64, value: u64
       return 0;
     }
     if t == FST_EXT4 {
-      let e = ext_image(&mut k, pid, value);
+      let e = ext_source(&mut k, pid, value);
       if e == NO_FILE {
         return k.perr;
       }

@@ -1,159 +1,722 @@
-// Reading ext4 (docs/design/ext4-readonly.md). An ext4 image in an
-// in-memory file is read once, at mount: its directories, files, symbolic
-// links, hard links and device nodes become ordinary in-memory nodes below
-// the mount point (ex_import), and the mount is read-only. Nothing is
-// written back and the image is not kept open.
+// ext4 (and ext2 and ext3), read where it lies: docs/design/ext4.md.
 //
-// What is proved: every read from the image goes through the bounds of
-// `Bytes`, every offset and block number is bounded before it is multiplied
-// (a block number is below 2^48, a block size at most 4096), and every
-// loop over a count the image holds (extent entries, tree depth, directory
-// entries, directory depth) has a bound that the code checks. What is not:
-// that the tree shown is the one Linux would show.
-import "elf.bastio";
-import "fs.bastio";
+// A mounted ext4 file system is a row of `ExtFs.tab` (its geometry and
+// where its bytes are), and everything read from it goes through one cache
+// of blocks that all mounts share. Nothing is copied at mount: a lookup, a
+// read or a listing brings in the blocks it needs.
+//
+// The rest of the kernel names a file by a small number (a handle,
+// src/fs.bastio). An ext4 inode gets one, a row of the inode table `sl`,
+// when it is first looked up, and keeps it until the unmount.
+//
+// This file knows ext4 and nothing about where the bytes are: xd_read
+// (src/extfs.bastio; test/ext4host has another for running this file on
+// the build machine) reads the device of a mount into `tmp`.
+//
+// What is proved: every access to the cache and to the tables is in
+// bounds, and no sum or product of numbers the disk holds overflows. The
+// numbers are checked where they are read (`Ext`, `Run`), and a block of the
+// cache is only reached through x8, x16, x32 and xw8 to xw32, which check
+// the offset. Every loop over a count the disk holds has a bound that the code
+// checks, so a damaged file system can show wrong files or give an error, but
+// can neither make the kernel touch other memory nor loop for ever. What is
+// not proved: that the files shown are the ones Linux shows
+// (test/ext4img.py and test/ext4host check that against e2fsprogs).
+import "core/endian.bastio";
+import "core/bytes.bastio";
+import "smaller.bastio";
 
+const XM_N: u64 = 8;                  // ext4 file systems mounted at once
+const XM_W: u64 = 64;                 // words of a mount's row
+const XM_LEN: u64 = 512;              // XM_N * XM_W
+
+// A mount's row. Words XM_G to XM_G + XG_N hold its Ext (x4_geo_put).
+const XM_KIND: u64 = 0;               // 0: free, XD_FILE or XD_PART
+const XM_DEV: u64 = 1;                // the image's file handle, or the partition's first sector
+const XM_SIZE: u64 = 2;               // bytes of the device
+const XM_AT: u64 = 3;                 // the in-memory directory it is mounted on, + 1
+const XM_RO: u64 = 4;                 // 1: mounted read-only
+const XM_OPEN: u64 = 5;               // rows and holds open on its files
+const XM_FLAGS: u64 = 6;              // the mount flags kept (MS_NOSUID, ..)
+const XM_SRC: u64 = 7;                // what /proc/mounts calls the device (ext_source, src/lxmount.bastio)
+const XM_BASE: u64 = 8;               // where in the image's file the file system starts (a loop device's offset)
+const XM_G: u64 = 16;
+// For writing (src/ext4j.bastio, src/ext4w.bastio); all 0 on a read-only mount.
+const XM_SEED: u64 = 28;              // what every checksum of the file system starts from
+const XM_JINO: u64 = 29;              // the journal's inode; 0: it has none
+const XM_JLEN: u64 = 30;              // blocks of the journal
+const XM_JFIRST: u64 = 31;            // the first one of its log
+const XM_JHEAD: u64 = 32;             // where the next transaction goes
+const XM_JSEQ: u64 = 33;              // and its number
+const XM_JFEAT: u64 = 34;             // the journal's incompatible features (XJ_*)
+const XM_JSEED: u64 = 35;             // what the journal's checksums start from
+const XM_NM: u64 = 36;                // slots in state XC_META
+const XM_ND: u64 = 37;                // slots in state XC_DATA
+const XM_ERR: u64 = 38;               // 1: a write failed or the file system is damaged: nothing more is written
+const XM_LIM: u64 = 39;               // slots a transaction may change
+const XM_LOOSE: u64 = 40;             // 1: data has been written home since the last flush
+const XM_FIRST: u64 = 41;             // the first block of group 0
+const XM_XISZ: u64 = 42;              // bytes a new inode has past the first 128
+const XM_INO1: u64 = 43;              // the first inode that is not reserved
+const XM_PEND: u64 = 44;              // blocks in the table of pending frees
+const XM_LOG: u64 = 45;               // where the journal's last transaction starts, + 1; 0: the log is empty
+
+const XM_SINCE: u64 = 46;            // the tick the running transaction was first seen at, + 1; 0: nothing is to be written
+
+const XD_FILE: u64 = 1;               // the device is a file, in memory or on the disk
+const XD_PART: u64 = 2;               // the device is a partition of the machine's disk
+
+// The block cache: `cn` slots of 4096 bytes in `cd` (a smaller block takes
+// the front of its slot), XC_W words each in `ck`, and `ch`, the heads of
+// the chains that find a slot by its key.
+const XC_MIN: u64 = 512;              // slots on a small machine (2 MiB)
+const XC_BIG: u64 = 4096;             // slots with memory to spare (16 MiB)
+const XC_W: u64 = 5;
+const XC_KEY: u64 = 0;                // x4_key of the block held; 0: none
+const XC_STATE: u64 = 1;              // XC_CLEAN, XC_DATA or XC_META
+const XC_STAMP: u64 = 2;              // `seq` when it was last asked for
+const XC_NEXT: u64 = 3;               // the next slot of its chain, + 1
+const XC_KIND: u64 = 4;               // what checksum the block has (XK_*, src/ext4j.bastio), once that is known
+const XC_CLEAN: u64 = 0;              // the device has the same
+const XC_DATA: u64 = 1;               // changed, and may be written home at any time
+const XC_META: u64 = 2;               // changed by the running transaction: written home only once that is in the journal
+const XC_HN: u64 = 4096;              // chain heads
+const XC_KEEP: u64 = 64;              // a slot asked for less than this many gets ago is not given away: a caller may use a slot until it has asked for this many others
+const XNONE: u64 = 18446744073709551615;
+
+// The inode table: a row of XR_W words per inode that has a handle.
+const XR_N: u64 = 262144;             // rows, at most (EX_SLOTS in src/fs.bastio)
+const XR_START: u64 = 1024;           // rows it starts with: it doubles
+const XR_W: u64 = 4;
+const XR_KEY: u64 = 0;                // (mount + 1) * 2^32 + inode number; 0: free
+const XR_DIR: u64 = 1;                // the inode of the directory it was last found in
+const XR_OPEN: u64 = 2;               // rows and holds open on it
+const XR_NEXT: u64 = 3;               // the next row of its chain, + 1
+
+// Recently found names: a hint, checked against the directory entry itself.
+const XN_N: u64 = 2048;
+const XN_W: u64 = 4;                  // the directory's x4_ikey, the name's hash, the block, and the entry's offset in it
+const XN_LEN: u64 = 8192;
+
+const X_U32: u64 = 4294967296;
+const X_BUF: u64 = 8192;             // XBUF (src/fs.bastio): the size of the transfer buffer
+const X_BLK_MAX: u64 = 281474976710656;   // 2^48: no file system has more blocks
+const X_ROOT_INO: u64 = 2;
+const X_LINK_MAX: u64 = 4095;         // the longest symbolic link
+
+const XI_READ: u64 = 25542;           // the incompatible features it reads: filetype, recover (the journal is replayed first), extents, 64bit, mmp, flex_bg, csum_seed, largedir
+const XI_64BIT: u64 = 128;
+const XI_FILETYPE: u64 = 2;
+const XF_EXTENTS: u64 = 524288;       // inode flags: EXT4_EXTENTS_FL
+const XF_BAD: u64 = 268437504;        // encrypted, or its data in the inode: not read
+
+const XT_FIFO: u64 = 4096;            // the type bits of a mode
+const XT_CHR: u64 = 8192;
+const XT_DIR: u64 = 16384;
+const XT_BLK: u64 = 24576;
+const XT_REG: u64 = 32768;
+const XT_LNK: u64 = 40960;
+const XT_SOCK: u64 = 49152;
+
+// Why a mount is refused.
 const EX_OK: u64 = 0;
 const EX_BAD: u64 = 1;                // not ext4, or damaged
 const EX_UNSUP: u64 = 2;              // a feature it does not read
-const EX_FULL: u64 = 3;               // no free node, or a name taken twice
-const EX_LONG: u64 = 4;               // a path over FNAME_MAX bytes
-const EX_BIG: u64 = 5;                // a file over FILE_MAX bytes
+const EX_FULL: u64 = 3;               // XM_N mounted already
 const EX_MEM: u64 = 6;
 
-const EX_BLK_MAX: u64 = 281474976710656;     // 2^48: no image has more blocks
-const EX_U32: u64 = 4294967296;
-const EX_DEPTH: u64 = 100;            // directories open at once (a path has at most FNAME_MAX / 2 parts)
-const EX_FR: u64 = 6;                 // words of a directory frame: inode, position, path length, size, flags, block
-const EX_HL: u64 = 4096;              // slots of the hard-link table
-const EX_DIR_MAX: u64 = 268435456;    // the largest directory read
-const EX_ITER: u64 = 16777216;        // directory entries one mount reads, at most
-const EX_INCOMPAT: u64 = 25538;       // filetype, extents, 64bit, mmp, flex_bg, csum_seed, largedir
-const EX_FL_EXTENTS: u64 = 524288;    // EXT4_EXTENTS_FL
-const EX_FL_BAD: u64 = 268437504;     // inline data, encrypted: not read
-const EX_FL_EAINODE: u64 = 2097152;
+struct ExtFs {
+  tab: Buf,             // the mounts
+  on: u64,              // how many there are
+  cn: u64,              // slots of the block cache: 0 until the first mount
+  ck: Buf,
+  ch: Buf,
+  cd: Bytes,
+  hand: u64,            // the clock hand: where the search for a slot to reuse goes on
+  seq: u64,             // counts the calls of x4_block
+  sn: u64,              // rows the inode table has
+  sl: Buf,
+  sh: Buf,              // sn chain heads
+  sfree: u64,           // no free row below this one
+  dc: Buf,              // recently found names
+  ld: u64,              // where x4_list stopped: the directory (x4_ikey),
+  lp: u64,              // and an offset in it at which an entry starts
+  tmp: Bytes,           // what xd_read read, or xd_write is to write
+  nd: u64,              // slots of the cache that are not clean
+  pd: Buf,              // blocks the running transactions freed (XPD_*, src/ext4w.bastio): not used again before those are safe
+  pn: u64,              // rows of pd in use
+  ct: Buf,              // the table for CRC-32C; empty until the first writable mount
+  jb: Bytes,            // the journal descriptor being built or read
+  wd: u64,              // a directory (x4_ikey) whose blocks before wl have no room for a new entry
+  wl: u64,
+  pad: Bytes,           // 4 KiB of the disk being put together from smaller writes (xd_put_sectors, src/extfs.bastio),
+  padl: u64,            // their first sector / 8 + 1 (0: none), and
+  padm: u64,            // the mount that wrote to them last
+  why: u64,             // why the last operation that changes files failed (an XE_ or EX_ code): the file layer's own answers are only yes or no
+}
+const XPD_N: u64 = 512;                // rows of pd
+const XPD_W: u64 = 3;
+const XPD_LEN: u64 = 1536;
+const XCRC_N: u64 = 256;
 
-const EX_T_DIR: u64 = 16384;          // the type bits of a mode
-const EX_T_REG: u64 = 32768;
-const EX_T_LNK: u64 = 40960;
-const EX_T_CHR: u64 = 8192;
-const EX_T_BLK: u64 = 24576;
-const EX_T_FIFO: u64 = 4096;
-const EX_T_SOCK: u64 = 49152;
+spec fn ex_ok(x: &ExtFs) -> bool {
+  len(x.tab) == XM_LEN && x.cn <= XC_BIG && len(x.ck) == x.cn * XC_W && blen(x.cd) == x.cn * 4096
+    && len(x.ch) == XC_HN && x.sn <= XR_N && len(x.sl) == x.sn * XR_W && len(x.sh) == x.sn && len(x.dc) == XN_LEN && blen(x.tmp) == 4096
+    && len(x.pd) == XPD_LEN && x.pn <= XPD_N && (len(x.ct) == 0 || len(x.ct) == XCRC_N) && blen(x.jb) == 4096 && blen(x.pad) == 4096
+}
+
+fn ex_new() -> ExtFs
+  ensures ex_ok(result)
+{
+  return ExtFs { tab: alloc(XM_LEN), on: 0, cn: 0, ck: alloc(0), ch: alloc(XC_HN), cd: balloc(0), hand: 0, seq: XC_KEEP, sn: 0, sl: alloc(0), sh: alloc(0),
+    sfree: 0, dc: alloc(XN_LEN), ld: 0, lp: 0, tmp: balloc(4096), nd: 0, pd: alloc(XPD_LEN),
+    pn: 0, ct: alloc(0), jb: balloc(4096), wd: 0, wl: 0, pad: balloc(4096), padl: 0, padm: 0, why: 0 };
+}
+
+fn ex_free(x: ExtFs) {
+  free(x.tab);
+  free(x.ck);
+  free(x.ch);
+  bfree(x.cd);
+  free(x.sl);
+  free(x.sh);
+  free(x.dc);
+  bfree(x.tmp);
+  free(x.pd);
+  free(x.ct);
+  bfree(x.jb);
+  bfree(x.pad);
+}
+
+fn xm_get(v: &Vfs, m: u64, f: u64) -> u64
+  requires vfs_ok(v)
+{
+  if m >= XM_N || f >= XM_W {
+    return 0;
+  }
+  return get(v.ex.tab, m * XM_W + f);
+}
+
+fn xm_set(v: &mut Vfs, m: u64, f: u64, x: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  if m < XM_N && f < XM_W {
+    v.ex.tab = set(v.ex.tab, m * XM_W + f, x);
+  }
+}
+
+/// Makes the tables the first mount needs, with room for `slots` blocks in
+/// the cache. False if there is no memory for them. They stay until power
+/// off: the kernel's allocator gives a freed block only to a request of the
+/// same size.
+fn ex_room(v: &mut Vfs, slots: u64) -> bool
+  requires vfs_ok(v) && slots >= XC_MIN && slots <= XC_BIG
+  ensures vfs_ok(v)
+{
+  if v.ex.cn == 0 {
+    let ck = try_alloc(slots * XC_W);
+    let cd = try_balloc(slots * 4096);
+    if len(ck) != slots * XC_W || blen(cd) != slots * 4096 {
+      free(ck);
+      bfree(cd);
+      return false;
+    }
+    free(v.ex.ck);
+    bfree(v.ex.cd);
+    v.ex.ck = ck;
+    v.ex.cd = cd;
+    v.ex.cn = slots;
+  }
+  if v.ex.sn == 0 {
+    return x4_grow(&mut v);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------- the block cache
+
+fn xc_get(v: &Vfs, s: u64, f: u64) -> u64
+  requires vfs_ok(v)
+{
+  if s >= v.ex.cn || f >= XC_W {
+    return 0;
+  }
+  return get(v.ex.ck, s * XC_W + f);
+}
+
+fn xc_set(v: &mut Vfs, s: u64, f: u64, x: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  if s < v.ex.cn && f < XC_W {
+    v.ex.ck = set(v.ex.ck, s * XC_W + f, x);
+  }
+}
+
+/// The key of block b of mount m, never 0.
+fn x4_key(m: u64, b: u64) -> u64
+  requires m < XM_N && b < X_BLK_MAX
+{
+  return (m + 1) * X_BLK_MAX + b;
+}
+
+fn x4_hash(k: u64) -> u64
+  ensures result < XC_HN
+{
+  return (k ^ (k >> 12) ^ (k >> 45)) % XC_HN;
+}
+
+/// The slot that holds the block with key k, or XNONE.
+fn xc_find(v: &Vfs, k: u64) -> u64
+  requires vfs_ok(v)
+  ensures result < v.ex.cn || result == XNONE
+{
+  let mut s = get(v.ex.ch, x4_hash(k));
+  let mut i = 0;
+  while s != 0 && s <= v.ex.cn && i < XC_BIG
+    invariant vfs_ok(v) && i <= XC_BIG
+  {
+    if xc_get(v, s - 1, XC_KEY) == k {
+      return s - 1;
+    }
+    s = xc_get(v, s - 1, XC_NEXT);
+    i = i + 1;
+  }
+  return XNONE;
+}
+
+/// Adds one to word f of mount m.
+fn xm_inc(v: &mut Vfs, m: u64, f: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let x = xm_get(v, m, f);
+  if x < X_BLK_MAX {
+    xm_set(&mut v, m, f, x + 1);
+  }
+}
+
+/// Takes one from it, down to 0.
+fn xm_dec(v: &mut Vfs, m: u64, f: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let x = xm_get(v, m, f);
+  if x > 0 {
+    xm_set(&mut v, m, f, x - 1);
+  }
+}
+
+/// Gives slot s the state st and keeps the counts of changed slots.
+fn xc_state(v: &mut Vfs, s: u64, st: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let was = xc_get(v, s, XC_STATE);
+  let k = xc_get(v, s, XC_KEY) / X_BLK_MAX;
+  if s >= v.ex.cn || was == st || k == 0 {
+    return;
+  }
+  if was != XC_CLEAN {
+    if v.ex.nd > 0 {
+      v.ex.nd = v.ex.nd - 1;
+    }
+    if was == XC_META {
+      xm_dec(&mut v, k - 1, XM_NM);
+    } else {
+      xm_dec(&mut v, k - 1, XM_ND);
+    }
+  }
+  if st != XC_CLEAN {
+    if v.ex.nd < XC_BIG {
+      v.ex.nd = v.ex.nd + 1;
+    }
+    if st == XC_META {
+      xm_inc(&mut v, k - 1, XM_NM);
+    } else {
+      xm_inc(&mut v, k - 1, XM_ND);
+    }
+  }
+  xc_set(&mut v, s, XC_STATE, st);
+}
+
+/// Takes slot s out of the cache. What was changed in it is lost.
+fn xc_drop(v: &mut Vfs, s: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let k = xc_get(v, s, XC_KEY);
+  if k == 0 || s >= v.ex.cn {
+    return;
+  }
+  xc_state(&mut v, s, XC_CLEAN);
+  let h = x4_hash(k);
+  let nx = xc_get(v, s, XC_NEXT);
+  let mut p = get(v.ex.ch, h);
+  if p == s + 1 {
+    v.ex.ch = set(v.ex.ch, h, nx);
+  } else {
+    let mut i = 0;
+    while p != 0 && i < XC_BIG
+      invariant vfs_ok(v) && i <= XC_BIG && v.ex.cn == old(v.ex.cn)
+    {
+      let q = xc_get(v, p - 1, XC_NEXT);
+      if q == s + 1 {
+        xc_set(&mut v, p - 1, XC_NEXT, nx);
+        p = 0;
+      } else {
+        p = q;
+      }
+      i = i + 1;
+    }
+  }
+  xc_set(&mut v, s, XC_KEY, 0);
+  xc_set(&mut v, s, XC_NEXT, 0);
+  xc_set(&mut v, s, XC_KIND, 0);
+}
+
+/// A slot to put another block in: a free one, or one not asked for
+/// lately. XNONE if there is none (with XC_MIN slots or more there is).
+fn xc_victim(v: &mut Vfs) -> u64
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn) && (result < v.ex.cn || result == XNONE)
+{
+  let n = v.ex.cn;
+  let mut best = XNONE;
+  let mut i = 0;
+  let mut h = v.ex.hand;
+  // The first slot the hand finds that has not been asked for since it
+  // last passed about a cache's worth of blocks ago; else the oldest seen.
+  while i < n
+    invariant i <= n && n == v.ex.cn && n == old(v.ex.cn) && vfs_ok(v) && (best < n || best == XNONE)
+  {
+    if h >= n {
+      h = 0;
+    }
+    let st = xc_get(v, h, XC_STAMP);
+    if xc_get(v, h, XC_KEY) == 0 {
+      v.ex.hand = h + 1;
+      return h;
+    }
+    if xc_get(v, h, XC_STATE) == XC_CLEAN && st <= v.ex.seq {
+      let age = v.ex.seq - st;
+      if age >= n / 2 {
+        v.ex.hand = h + 1;
+        xc_drop(&mut v, h);
+        return h;
+      }
+      if age >= XC_KEEP && (best == XNONE || st < xc_get(v, best, XC_STAMP)) {
+        best = h;
+      }
+    }
+    h = h + 1;
+    i = i + 1;
+  }
+  if best != XNONE {
+    v.ex.hand = best + 1;
+    xc_drop(&mut v, best);
+  }
+  return best;
+}
+
+/// Puts block b of mount m in slot s (which xc_victim gave).
+fn xc_put(v: &mut Vfs, s: u64, m: u64, b: u64)
+  requires vfs_ok(v) && m < XM_N && b < X_BLK_MAX
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let k = x4_key(m, b);
+  let h = x4_hash(k);
+  xc_set(&mut v, s, XC_KEY, k);
+  xc_set(&mut v, s, XC_STATE, XC_CLEAN);
+  xc_set(&mut v, s, XC_KIND, 0);
+  xc_set(&mut v, s, XC_STAMP, v.ex.seq);
+  xc_set(&mut v, s, XC_NEXT, get(v.ex.ch, h));
+  if s < v.ex.cn {
+    v.ex.ch = set(v.ex.ch, h, s + 1);
+  }
+}
+
+/// The slot holding block b of the file system g, which is read if the
+/// cache does not have it. XNONE if b is not on it or the device fails.
+fn x4_block(v: &mut Vfs, g: Ext, b: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && (result < v.ex.cn || result == XNONE)
+{
+  if g.err != 0 || b >= g.blocks {
+    return XNONE;
+  }
+  if v.ex.seq < 0x4000000000000000 {
+    v.ex.seq = v.ex.seq + 1;
+  }
+  let have = xc_find(v, x4_key(g.m, b));
+  if have != XNONE {
+    xc_set(&mut v, have, XC_STAMP, v.ex.seq);
+    if have < v.ex.cn {
+      return have;
+    }
+    return XNONE;
+  }
+  if !xd_read(&mut v, g.m, b * g.bs, g.bs) {
+    return XNONE;
+  }
+  let s = xc_victim(&mut v);
+  if s >= v.ex.cn {
+    return XNONE;
+  }
+  xc_put(&mut v, s, g.m, b);
+  bcopy(&mut v.ex.cd, s * 4096, v.ex.tmp, 0, g.bs);
+  return s;
+}
+
+/// Byte `at` of slot s; 0 outside it.
+fn x8(v: &Vfs, s: u64, at: u64) -> u64
+  requires vfs_ok(v)
+  ensures result < 256
+{
+  if s >= v.ex.cn || at >= 4096 {
+    return 0;
+  }
+  return cast[u64](bget(v.ex.cd, s * 4096 + at));
+}
+
+/// The little-endian number in the 2 bytes at `at` of slot s; 0 outside it.
+fn x16(v: &Vfs, s: u64, at: u64) -> u64
+  requires vfs_ok(v)
+  ensures result < 65536
+{
+  if s >= v.ex.cn || at > 4094 {
+    return 0;
+  }
+  return cast[u64](load_le16(v.ex.cd, s * 4096 + at));
+}
+
+/// The same for 4 bytes.
+fn x32(v: &Vfs, s: u64, at: u64) -> u64
+  requires vfs_ok(v)
+  ensures result < X_U32
+{
+  if s >= v.ex.cn || at > 4092 {
+    return 0;
+  }
+  return cast[u64](load_le32(v.ex.cd, s * 4096 + at));
+}
+
+// ---------------------------------------------------------------- the superblock
 
 /// What the superblock says, once checked.
 struct Ext {
-  err: u64,       // EX_OK, or why the image is refused
-  f: u64,         // the in-memory file holding the image
-  size: u64,      // its size
+  err: u64,       // EX_OK, or why it is refused
+  m: u64,         // the mount
   bs: u64,        // block size: 1024, 2048 or 4096
   blocks: u64,    // blocks in the file system
   ipg: u64,       // inodes per group
+  bpg: u64,       // blocks per group
   isz: u64,       // bytes per inode
   inodes: u64,
   groups: u64,
   gd: u64,        // block of the group descriptors
   gsz: u64,       // bytes per group descriptor
-  wide: bool,     // 64-bit block numbers
+  compat: u64,    // the feature sets
+  incompat: u64,
+  ro: u64,
 }
+const XG_N: u64 = 12;                 // the fields from bs on, as the mount's row keeps them
 
 spec fn ext_ok(e: Ext) -> bool {
-  e.err == 0 ==> ((e.bs == 1024 || e.bs == 2048 || e.bs == 4096) && e.blocks >= 1 && e.blocks <= EX_BLK_MAX
-    && e.ipg >= 1 && e.ipg <= 131072 && e.isz >= 128 && e.isz <= 1024
-    && e.inodes >= 2 && e.inodes <= 4294967295 && e.groups >= 1 && e.groups <= 1048576
-    && e.gd >= 1 && e.gd < e.blocks && (e.gsz == 32 || (e.wide && e.gsz >= 64 && e.gsz <= 256)))
+  e.err == 0 ==> (e.m < XM_N && (e.bs == 1024 || e.bs == 2048 || e.bs == 4096) && e.blocks >= 1 && e.blocks <= X_BLK_MAX
+    && e.ipg >= 1 && e.ipg <= 131072 && e.bpg >= 1 && e.bpg <= 32768 && e.isz >= 128 && e.isz <= 4096
+    && e.inodes >= 2 && e.inodes < X_U32 && e.groups >= 1 && e.groups <= X_U32
+    && e.gd >= 1 && e.gd <= 2 && e.gsz >= 32 && e.gsz <= 1024)
 }
 
-fn ex_none() -> Ext
+fn x4_none(why: u64) -> Ext
+  requires why != 0
   ensures ext_ok(result) && result.err != 0
 {
-  return Ext { err: EX_BAD, f: 0, size: 0, bs: 0, blocks: 0, ipg: 0, isz: 0, inodes: 0, groups: 0, gd: 0, gsz: 0, wide: false };
+  return Ext { err: why, m: 0, bs: 0, blocks: 0, ipg: 0, bpg: 0, isz: 0, inodes: 0, groups: 0, gd: 0, gsz: 0, compat: 0, incompat: 0, ro: 0 };
 }
 
-/// Copies n bytes of the image at byte `off` to the start of the transfer
-/// buffer. False if they are not all in the image.
-fn ex_rd(v: &mut Vfs, e: Ext, off: u64, n: u64) -> bool
-  requires vfs_ok(v) && n <= XFER
+/// e, if its numbers are ones the code below can work with.
+fn x4_checked(e: Ext) -> Ext
+  requires e.err == 0
+  ensures ext_ok(result)
+{
+  if e.m >= XM_N || (e.bs != 1024 && e.bs != 2048 && e.bs != 4096) || e.blocks == 0 || e.blocks > X_BLK_MAX || e.ipg == 0 || e.ipg > 131072
+    || e.bpg == 0 || e.bpg > 32768 || e.isz < 128 || e.isz > 4096 || e.inodes < 2 || e.inodes >= X_U32 || e.groups == 0 || e.groups > X_U32
+    || e.gd == 0 || e.gd > 2 || e.gsz < 32 || e.gsz > 1024 {
+    return x4_none(EX_BAD);
+  }
+  return e;
+}
+
+/// The geometry of mount m (its row has been filled by x4_open).
+fn x4_geo(v: &Vfs, m: u64) -> Ext
+  requires vfs_ok(v)
+  ensures ext_ok(result)
+{
+  if m >= XM_N || xm_get(v, m, XM_KIND) == 0 {
+    return x4_none(EX_BAD);
+  }
+  return x4_checked(Ext { err: 0, m: m, bs: xm_get(v, m, XM_G), blocks: xm_get(v, m, XM_G + 1), ipg: xm_get(v, m, XM_G + 2), bpg: xm_get(v, m, XM_G + 3),
+    isz: xm_get(v, m, XM_G + 4), inodes: xm_get(v, m, XM_G + 5), groups: xm_get(v, m, XM_G + 6), gd: xm_get(v, m, XM_G + 7), gsz: xm_get(v, m, XM_G + 8),
+    compat: xm_get(v, m, XM_G + 9), incompat: xm_get(v, m, XM_G + 10), ro: xm_get(v, m, XM_G + 11) });
+}
+
+fn x4_geo_put(v: &mut Vfs, e: Ext)
+  requires vfs_ok(v)
   ensures vfs_ok(v)
 {
-  if off > e.size || n > e.size - off {
-    return false;
-  }
-  return vfs_read_at(&mut v, e.f, off, n) == n;
+  xm_set(&mut v, e.m, XM_G, e.bs);
+  xm_set(&mut v, e.m, XM_G + 1, e.blocks);
+  xm_set(&mut v, e.m, XM_G + 2, e.ipg);
+  xm_set(&mut v, e.m, XM_G + 3, e.bpg);
+  xm_set(&mut v, e.m, XM_G + 4, e.isz);
+  xm_set(&mut v, e.m, XM_G + 5, e.inodes);
+  xm_set(&mut v, e.m, XM_G + 6, e.groups);
+  xm_set(&mut v, e.m, XM_G + 7, e.gd);
+  xm_set(&mut v, e.m, XM_G + 8, e.gsz);
+  xm_set(&mut v, e.m, XM_G + 9, e.compat);
+  xm_set(&mut v, e.m, XM_G + 10, e.incompat);
+  xm_set(&mut v, e.m, XM_G + 11, e.ro);
 }
 
-/// Reads and checks the superblock of the image in file f.
-fn ex_open(v: &mut Vfs, f: u64) -> Ext
-  requires vfs_ok(v)
+/// The little-endian numbers at byte `at` of what xd_read read last.
+fn t16(v: &Vfs, at: u64) -> u64
+  requires vfs_ok(v) && at <= 4094
+  ensures result < 65536
+{
+  return cast[u64](load_le16(v.ex.tmp, at));
+}
+
+fn t32(v: &Vfs, at: u64) -> u64
+  requires vfs_ok(v) && at <= 4092
+  ensures result < X_U32
+{
+  return cast[u64](load_le32(v.ex.tmp, at));
+}
+
+/// Reads and checks the superblock of mount m, whose XM_KIND, XM_DEV and
+/// XM_SIZE say where its bytes are.
+fn x4_super(v: &mut Vfs, m: u64) -> Ext
+  requires vfs_ok(v) && m < XM_N
   ensures vfs_ok(v) && ext_ok(result)
 {
-  let size = vfs_size(&mut v, f);
-  if size == NO_FILE || size < 4096 {
-    return ex_none();
+  if xm_get(v, m, XM_SIZE) < 4096 || !xd_read(&mut v, m, 1024, 1024) || t16(v, 56) != 61267 {     // 0xEF53
+    return x4_none(EX_BAD);
   }
-  let probe = Ext { err: EX_OK, f: f, size: size, bs: 0, blocks: 0, ipg: 0, isz: 0, inodes: 0, groups: 0, gd: 0, gsz: 0, wide: false };
-  if !ex_rd(&mut v, probe, 1024, 512) {
-    return ex_none();
+  let incompat = t32(v, 96);
+  if incompat & XI_READ != incompat {
+    return x4_none(EX_UNSUP);
   }
-  if rd16(v.xfer, 56) != 61267 {                    // 0xEF53
-    return ex_none();
+  let lg = t32(v, 24);
+  if lg > 2 {
+    return x4_none(EX_BAD);
   }
-  let inodes = rd32(v.xfer, 0);
-  let blocks_lo = rd32(v.xfer, 4);
-  let first = rd32(v.xfer, 20);
-  let lg = rd32(v.xfer, 24);
-  let ipg = rd32(v.xfer, 40);
-  let rev = rd32(v.xfer, 76);
-  let incompat = rd32(v.xfer, 96);
-  let mut isz = 128;
-  if rev >= 1 {
-    isz = rd16(v.xfer, 88);
-  }
-  let wide = (incompat & 128) != 0;
-  let mut gsz = 32;
-  let mut blocks = blocks_lo;
-  if wide {
-    gsz = rd16(v.xfer, 254);
-    let hi = rd32(v.xfer, 336);
-    if hi >= 65536 {
-      return ex_none();
-    }
-    blocks = blocks_lo + hi * EX_U32;
-  }
-  if (incompat & EX_INCOMPAT) != incompat {
-    return Ext { err: EX_UNSUP, f: 0, size: 0, bs: 0, blocks: 0, ipg: 0, isz: 0, inodes: 0, groups: 0, gd: 0, gsz: 0, wide: false };
-  }
-  let mut bs = 0;
-  if lg == 0 {
-    bs = 1024;
-  }
+  let mut bs = 1024;
   if lg == 1 {
     bs = 2048;
-  }
-  if lg == 2 {
+  } else if lg == 2 {
     bs = 4096;
   }
-  if bs == 0 || ipg == 0 || ipg > 131072 || isz < 128 || isz > 1024 || inodes < 2 || inodes > 4294967295 {
-    return ex_none();
+  let first = t32(v, 20);
+  if (bs == 1024) != (first == 1) || first > 1 {
+    return x4_none(EX_BAD);
   }
-  if blocks == 0 || blocks > EX_BLK_MAX || (wide && (gsz < 64 || gsz > 256)) {
-    return ex_none();
+  let mut isz = 128;
+  if t32(v, 76) >= 1 {
+    isz = t16(v, 88);
   }
-  if bs == 1024 && first != 1 {
-    return ex_none();
+  let mut blocks = t32(v, 4);
+  let mut gsz = 32;
+  if incompat & XI_64BIT != 0 {
+    blocks = blocks + t32(v, 336) * X_U32;
+    gsz = t16(v, 254);
+    if gsz < 64 {
+      return x4_none(EX_BAD);
+    }
   }
-  if bs != 1024 && first != 0 {
-    return ex_none();
+  if blocks > X_BLK_MAX || blocks <= first + 1 || blocks > xm_get(v, m, XM_SIZE) / bs {
+    return x4_none(EX_BAD);
   }
-  let groups = (inodes + ipg - 1) / ipg;
-  if groups > 1048576 || first + 1 >= blocks {
-    return ex_none();
+  let ipg = t32(v, 40);
+  let bpg = t32(v, 32);
+  let inodes = t32(v, 0);
+  if ipg == 0 || bpg == 0 || isz < 128 || gsz < 32 || isz % 4 != 0 || gsz % 4 != 0 || bs % isz != 0 || bs % gsz != 0 {
+    return x4_none(EX_BAD);
   }
-  return Ext { err: EX_OK, f: f, size: size, bs: bs, blocks: blocks, ipg: ipg, isz: isz, inodes: inodes, groups: groups, gd: first + 1, gsz: gsz, wide: wide };
+  let groups = (blocks - first - 1) / bpg + 1;
+  if groups > X_U32 || ipg > 131072 || inodes > groups * ipg {
+    return x4_none(EX_BAD);
+  }
+  return x4_checked(Ext { err: 0, m: m, bs: bs, blocks: blocks, ipg: ipg, bpg: bpg, isz: isz, inodes: inodes, groups: groups, gd: first + 1, gsz: gsz,
+    compat: t32(v, 92), incompat: incompat, ro: t32(v, 100) });
 }
 
 // ---------------------------------------------------------------- inodes
 
+/// Where something lies in the cache: `at` bytes into slot s.
+struct Loc { ok: bool, s: u64, at: u64 }
+
+fn x4_nowhere() -> Loc
+  ensures !result.ok
+{
+  return Loc { ok: false, s: 0, at: 0 };
+}
+
+/// Where the descriptor of group i is.
+fn x4_gdesc(v: &mut Vfs, g: Ext, i: u64) -> Loc
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && (result.ok ==> result.at <= 4096)
+{
+  if g.err != 0 || i >= g.groups {
+    return x4_nowhere();
+  }
+  let at = i * g.gsz;
+  let s = x4_block(&mut v, g, g.gd + at / g.bs);
+  if s == XNONE {
+    return x4_nowhere();
+  }
+  return Loc { ok: true, s: s, at: at % g.bs };
+}
+
+/// The block number whose low half is at byte lo of group descriptor d and
+/// whose high half, on a file system with 64-bit block numbers, at hi.
+fn x4_gblock(v: &Vfs, g: Ext, d: Loc, lo: u64, hi: u64) -> u64
+  requires vfs_ok(v) && d.at <= 4096 && lo <= 4096 && hi <= 4096
+{
+  let b = x32(v, d.s, d.at + lo);
+  if g.incompat & XI_64BIT == 0 {
+    return b;
+  }
+  return b + x32(v, d.s, d.at + hi) * X_U32;
+}
+
+/// Where inode `ino` is.
+fn x4_iloc(v: &mut Vfs, g: Ext, ino: u64) -> Loc
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && (result.ok ==> result.at <= 4096)
+{
+  if g.err != 0 || ino == 0 || ino > g.inodes {
+    return x4_nowhere();
+  }
+  let d = x4_gdesc(&mut v, g, (ino - 1) / g.ipg);
+  if !d.ok {
+    return d;
+  }
+  let t = x4_gblock(v, g, d, 8, 40);
+  let at = (ino - 1) % g.ipg * g.isz;
+  if t == 0 || t >= g.blocks {
+    return x4_nowhere();
+  }
+  let s = x4_block(&mut v, g, t + at / g.bs);
+  if s == XNONE {
+    return x4_nowhere();
+  }
+  return Loc { ok: true, s: s, at: at % g.bs };
+}
+
+/// What an inode says.
 struct Ino {
   ok: bool,
   mode: u64,
@@ -163,205 +726,194 @@ struct Ino {
   mtime: u64,     // nanoseconds since the epoch
   links: u64,
   flags: u64,
-  blocks: u64,    // i_blocks: 512-byte units, low 32 bits
+  blocks: u64,    // i_blocks, the low 32 bits
 }
 
 spec fn ino_ok(i: Ino) -> bool {
-  i.ok ==> (i.mode < 65536 && i.uid < 4294967296 && i.gid < 4294967296 && i.size < EX_BLK_MAX && i.mtime < 4294967296 * 1000000000 + 1000000000
-    && i.links < 65536 && i.flags < 4294967296 && i.blocks < 4294967296)
+  i.mode < 65536 && i.uid < X_U32 && i.gid < X_U32 && i.size < X_BLK_MAX && i.links < 65536 && i.flags < X_U32
 }
 
-fn ex_no_ino() -> Ino
-  ensures ino_ok(result)
+fn x4_no_ino() -> Ino
+  ensures ino_ok(result) && !result.ok
 {
   return Ino { ok: false, mode: 0, uid: 0, gid: 0, size: 0, mtime: 0, links: 0, flags: 0, blocks: 0 };
 }
 
-/// Reads inode `ino`; its 60 bytes of block map go to ib[ibo..ibo + 64].
-fn ex_inode(v: &mut Vfs, e: Ext, ino: u64, ib: &mut Bytes, ibo: u64) -> Ino
-  requires vfs_ok(v) && ext_ok(e) && e.err == 0 && ibo + 64 <= blen(ib)
-  ensures vfs_ok(v) && blen(ib) == old(blen(ib)) && ino_ok(result)
+/// The inode at l.
+fn x4_ino_at(v: &Vfs, g: Ext, l: Loc) -> Ino
+  requires vfs_ok(v) && ext_ok(g) && (l.ok ==> l.at <= 4096)
+  ensures ino_ok(result)
 {
-  if ino == 0 || ino > e.inodes {
-    return ex_no_ino();
+  if !l.ok || g.err != 0 {
+    return x4_no_ino();
   }
-  let g = (ino - 1) / e.ipg;
-  let idx = (ino - 1) % e.ipg;
-  if g >= e.groups {
-    return ex_no_ino();
-  }
-  let mut gn = 32;
-  if e.wide {
-    gn = 64;
-  }
-  if !ex_rd(&mut v, e, e.gd * e.bs + g * e.gsz, gn) {
-    return ex_no_ino();
-  }
-  let mut itable = rd32(v.xfer, 8);
-  if e.wide {
-    let hi = rd32(v.xfer, 40);
-    if hi >= 65536 {
-      return ex_no_ino();
-    }
-    itable = itable + hi * EX_U32;
-  }
-  if itable == 0 || itable >= e.blocks {
-    return ex_no_ino();
-  }
-  let mut inb = 128;
-  if e.isz >= 144 {
-    inb = 144;                         // with the extra fields: the nanoseconds
-  }
-  if !ex_rd(&mut v, e, itable * e.bs + idx * e.isz, inb) {
-    return ex_no_ino();
+  let s = l.s;
+  let at = l.at;
+  let hi = x32(v, s, at + 108);
+  if hi >= 65536 {
+    return x4_no_ino();
   }
   let mut nsec = 0;
-  if inb == 144 && rd16(v.xfer, 128) >= 12 {
-    nsec = rd32(v.xfer, 136) / 4;      // i_mtime_extra: nanoseconds above two epoch bits
+  let mut epoch = 0;
+  if g.isz >= 144 && x16(v, s, at + 128) >= 12 {
+    let ex = x32(v, s, at + 136);        // i_mtime_extra: nanoseconds above two bits that extend the seconds
+    nsec = ex / 4;
+    epoch = ex % 4;
     if nsec > 999999999 {
       nsec = 0;
     }
   }
-  let size_hi = rd32(v.xfer, 108);
-  if size_hi >= 65536 {
-    return ex_no_ino();
+  let mut sec = x32(v, s, at + 16);        // signed: the upper half of its range is before what the epoch bits say
+  if sec >= 0x80000000 {
+    if epoch == 0 {
+      sec = 0;                             // before 1970
+    } else {
+      epoch = epoch - 1;
+    }
   }
-  bcopy(&mut ib, ibo, v.xfer, 40, 60);
-  return Ino { ok: true, mode: rd16(v.xfer, 0), uid: rd16(v.xfer, 2) + rd16(v.xfer, 120) * 65536,
-    gid: rd16(v.xfer, 24) + rd16(v.xfer, 122) * 65536, size: rd32(v.xfer, 4) + size_hi * EX_U32,
-    mtime: rd32(v.xfer, 16) * 1000000000 + nsec, links: rd16(v.xfer, 26), flags: rd32(v.xfer, 32), blocks: rd32(v.xfer, 28) };
+  let mode = x16(v, s, at);
+  let mut size = x32(v, s, at + 4);
+  if mode / 4096 * 4096 == XT_REG || mode / 4096 * 4096 == XT_DIR {
+    size = size + hi * X_U32;
+  }
+  return Ino { ok: true, mode: mode, uid: x16(v, s, at + 2) + x16(v, s, at + 120) * 65536, gid: x16(v, s, at + 24) + x16(v, s, at + 122) * 65536, size: size,
+    mtime: (sec + epoch * X_U32) * 1000000000 + nsec, links: x16(v, s, at + 26), flags: x32(v, s, at + 32), blocks: x32(v, s, at + 28) };
 }
 
-// ---------------------------------------------------------------- block maps
+fn x4_inode(v: &mut Vfs, g: Ext, ino: u64) -> Ino
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && ino_ok(result)
+{
+  let l = x4_iloc(&mut v, g, ino);
+  return x4_ino_at(v, g, l);
+}
+
+/// The type bits of i's mode.
+fn x4_type(i: Ino) -> u64
+  requires ino_ok(i)
+  ensures result < 65536
+{
+  return i.mode / 4096 * 4096;
+}
+
+// ---------------------------------------------------------------- where a file's blocks are
 
 /// What block `lblk` of a file maps to: `n` blocks from here on are the
-/// image's blocks phys, phys + 1, ... or, when phys is 0, a hole.
+/// blocks phys, phys + 1, ... or, when phys is 0, a hole (which includes
+/// blocks set aside and never written: they read as zeros too).
 struct Run { ok: bool, phys: u64, n: u64 }
 
-spec fn run_ok(r: Run, e: Ext) -> bool {
-  r.ok ==> (r.n >= 1 && r.n <= 4294967296 && r.phys < EX_BLK_MAX && (r.phys == 0 || r.phys + r.n <= e.blocks))
+spec fn run_ok(r: Run, g: Ext) -> bool {
+  r.ok ==> (r.n >= 1 && r.n <= X_U32 && (r.phys == 0 || r.phys + r.n <= g.blocks))
 }
 
-fn ex_bad_run() -> Run
-  ensures result.ok == false
+fn x4_bad_run() -> Run
+  ensures !result.ok
 {
   return Run { ok: false, phys: 0, n: 1 };
 }
 
-/// The run of the block map's single block p (a hole when p is 0).
-fn ex_one(e: Ext, p: u64) -> Run
-  requires ext_ok(e) && e.err == 0
-  ensures run_ok(result, e)
+/// x4_map for a file with an extent tree, whose root is at l.
+fn x4_extent(v: &mut Vfs, g: Ext, l: Loc, lblk: u64) -> Run
+  requires vfs_ok(v) && ext_ok(g) && g.err == 0 && l.at <= 4096 && lblk < X_U32
+  ensures vfs_ok(v) && run_ok(result, g)
 {
-  if p == 0 {
-    return Run { ok: true, phys: 0, n: 1 };
+  let mut s = l.s;
+  let mut o = l.at;
+  let mut room = 4;                       // the entries the node has room for: 4 in the inode
+  let mut limit = X_U32;                  // the end of the range this node covers
+  let mut want = 6;                       // the depth it must declare; 6: any (up to 5)
+  let mut lvl = 0;
+  while lvl < 6
+    invariant lvl <= 6 && vfs_ok(v) && o <= 4096 && room <= 341 && lblk < limit && limit <= X_U32 && want <= 6
+  {
+    let ents = x16(v, s, o + 2);
+    let depth = x16(v, s, o + 6);
+    if x16(v, s, o) != 62218 || ents > room || depth > 5 || (want != 6 && depth != want) {      // 0xF30A
+      return x4_bad_run();
+    }
+    // The last entry that starts at or before lblk, found by halving (the
+    // entries are in order; if a damaged tree's are not, the answer is wrong,
+    // and checked below like any other). The next entry ends the range.
+    let mut lo = 0;
+    let mut hi = ents;
+    while lo < hi
+      invariant lo <= hi && hi <= ents && ents <= room && room <= 341 && o <= 4096 && vfs_ok(v)
+    {
+      let mid = (lo + hi) / 2;
+      if x32(v, s, o + 12 + 12 * mid) <= lblk {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if lo < ents {
+      let nb = x32(v, s, o + 12 + 12 * lo);
+      if nb > lblk && nb < limit {
+        limit = nb;
+      }
+    }
+    if lo == 0 {
+      return Run { ok: true, phys: 0, n: limit - lblk };
+    }
+    let e = o + 12 * lo;                  // entry lo - 1
+    if depth == 0 {
+      let first = x32(v, s, e);
+      let raw = x16(v, s, e + 4);
+      let start = x32(v, s, e + 8) + x16(v, s, e + 6) * X_U32;
+      let mut len = raw;
+      if raw > 32768 {
+        len = raw - 32768;                // set aside, not written
+      }
+      if first > lblk || lblk - first >= len {
+        return Run { ok: true, phys: 0, n: limit - lblk };
+      }
+      let k = lblk - first;
+      if start == 0 || start >= g.blocks || g.blocks - start < len {
+        return x4_bad_run();
+      }
+      if raw > 32768 {
+        return Run { ok: true, phys: 0, n: len - k };
+      }
+      return Run { ok: true, phys: start + k, n: len - k };
+    }
+    let leaf = x32(v, s, e + 4) + x16(v, s, e + 8) * X_U32;
+    if leaf == 0 {
+      return x4_bad_run();
+    }
+    s = x4_block(&mut v, g, leaf);
+    if s == XNONE {
+      return x4_bad_run();
+    }
+    o = 0;
+    room = (g.bs - 12) / 12;
+    want = depth - 1;
+    lvl = lvl + 1;
   }
-  if p >= e.blocks {
-    return ex_bad_run();
+  return x4_bad_run();
+}
+
+/// The run of the block map's single block p (a hole when p is 0).
+fn x4_one(g: Ext, p: u64) -> Run
+  requires ext_ok(g) && g.err == 0
+  ensures run_ok(result, g)
+{
+  if p >= g.blocks {
+    return x4_bad_run();
   }
   return Run { ok: true, phys: p, n: 1 };
 }
 
-/// ex_map for a file with an extent tree. The tree's root is in ib[ibo..ibo + 60].
-fn ex_extent(v: &mut Vfs, e: Ext, ib: &Bytes, ibo: u64, nb: &mut Bytes, lblk: u64) -> Run
-  requires vfs_ok(v) && ext_ok(e) && e.err == 0 && ibo + 64 <= blen(ib) && blen(nb) == 4096 && lblk < EX_U32
-  ensures vfs_ok(v) && blen(nb) == 4096 && run_ok(result, e)
-{
-  bcopy(&mut nb, 0, ib, ibo, 60);
-  let mut nlen = 60;
-  let mut limit = EX_U32;                 // the end of the range this node covers
-  let mut want = 6;                       // the depth the node must declare; 6: any (up to 5)
-  let mut lvl = 0;
-  while lvl < 8
-    invariant lvl <= 8 && vfs_ok(v) && blen(nb) == 4096 && nlen >= 60 && nlen <= 4096 && lblk < limit && limit <= EX_U32 && want <= 6
-  {
-    if rd16(nb, 0) != 62218 {             // 0xF30A
-      return ex_bad_run();
-    }
-    let ents = rd16(nb, 2);
-    let depth = rd16(nb, 6);
-    if ents > (nlen - 12) / 12 || depth > 5 || (want != 6 && depth != want) {
-      return ex_bad_run();
-    }
-    if depth == 0 {
-      // A leaf: extents of (first block, length, start).
-      let mut hole = limit - lblk;
-      let mut i = 0;
-      while i < ents
-        invariant i <= ents && ents <= (nlen - 12) / 12 && nlen <= 4096 && blen(nb) == 4096 && hole >= 1 && hole <= limit - lblk && lblk < limit && limit <= EX_U32
-      {
-        let b = rd32(nb, 12 + 12 * i);
-        let raw = rd16(nb, 16 + 12 * i);
-        let mut len = raw;
-        let mut init = true;
-        if raw > 32768 {
-          len = raw - 32768;
-          init = false;
-        }
-        if len > 0 && b <= lblk && lblk - b < len {
-          let start = rd32(nb, 20 + 12 * i) + rd16(nb, 18 + 12 * i) * EX_U32;
-          if start >= e.blocks || e.blocks - start < len {
-            return ex_bad_run();
-          }
-          let k = lblk - b;
-          if !init {
-            return Run { ok: true, phys: 0, n: len - k };
-          }
-          return Run { ok: true, phys: start + k, n: len - k };
-        }
-        if b > lblk && b - lblk < hole {
-          hole = b - lblk;
-        }
-        i = i + 1;
-      }
-      return Run { ok: true, phys: 0, n: hole };
-    }
-    // An index: the last entry whose first block is at most lblk; the
-    // next entry's first block ends the range.
-    let mut pick = ents;
-    let mut best = 0;
-    let mut i = 0;
-    while i < ents
-      invariant i <= ents && ents <= (nlen - 12) / 12 && nlen <= 4096 && blen(nb) == 4096 && pick <= ents && lblk < limit && limit <= EX_U32
-    {
-      let b = rd32(nb, 12 + 12 * i);
-      if b <= lblk {
-        if pick == ents || b >= best {
-          pick = i;
-          best = b;
-        }
-      } else {
-        if b < limit {
-          limit = b;
-        }
-      }
-      i = i + 1;
-    }
-    if pick == ents {
-      return Run { ok: true, phys: 0, n: limit - lblk };
-    }
-    let leaf = rd32(nb, 16 + 12 * pick) + rd16(nb, 20 + 12 * pick) * EX_U32;
-    if leaf == 0 || leaf >= e.blocks || !ex_rd(&mut v, e, leaf * e.bs, e.bs) {
-      return ex_bad_run();
-    }
-    bcopy(&mut nb, 0, v.xfer, 0, e.bs);
-    nlen = e.bs;
-    want = depth - 1;
-    lvl = lvl + 1;
-  }
-  return ex_bad_run();
-}
-
-/// ex_map for a file with a block map (direct blocks and three levels of
-/// indirect ones). The map is in ib[ibo..ibo + 60].
-fn ex_indirect(v: &mut Vfs, e: Ext, ib: &Bytes, ibo: u64, lblk: u64) -> Run
-  requires vfs_ok(v) && ext_ok(e) && e.err == 0 && ibo + 64 <= blen(ib) && lblk < EX_U32
-  ensures vfs_ok(v) && run_ok(result, e)
+/// x4_map for a file with a block map (direct blocks and three levels of
+/// indirect ones), which is at l.
+fn x4_indirect(v: &mut Vfs, g: Ext, l: Loc, lblk: u64) -> Run
+  requires vfs_ok(v) && ext_ok(g) && g.err == 0 && l.at <= 4096 && lblk < X_U32
+  ensures vfs_ok(v) && run_ok(result, g)
 {
   if lblk < 12 {
-    return ex_one(e, rd32(ib, ibo + 4 * lblk));
+    return x4_one(g, x32(v, l.s, l.at + 4 * lblk));
   }
-  let ppb = e.bs / 4;
+  let ppb = g.bs / 4;
   let mut rem = lblk - 12;
   let mut slot = 12;
   let mut levels = 1;
@@ -378,7 +930,7 @@ fn ex_indirect(v: &mut Vfs, e: Ext, ib: &Bytes, ibo: u64, lblk: u64) -> Run
       div = ppb * ppb;
     }
   }
-  let mut blk = rd32(ib, ibo + 4 * slot);
+  let mut blk = x32(v, l.s, l.at + 4 * slot);
   let mut j = 0;
   while j < levels
     invariant j <= levels && levels <= 3 && vfs_ok(v) && div >= 1 && div <= ppb * ppb && ppb <= 1024 && ppb >= 256
@@ -388,455 +940,733 @@ fn ex_indirect(v: &mut Vfs, e: Ext, ib: &Bytes, ibo: u64, lblk: u64) -> Run
     }
     let idx = rem / div;
     rem = rem % div;
-    if blk >= e.blocks || idx >= ppb || !ex_rd(&mut v, e, blk * e.bs + 4 * idx, 4) {
-      return ex_bad_run();
+    let s = x4_block(&mut v, g, blk);
+    if s == XNONE || idx >= ppb {
+      return x4_bad_run();
     }
-    blk = rd32(v.xfer, 0);
+    blk = x32(v, s, 4 * idx);
     div = div / ppb;
     if div == 0 {
       div = 1;
     }
     j = j + 1;
   }
-  return ex_one(e, blk);
+  return x4_one(g, blk);
 }
 
-/// Block lblk of the file whose block map or extent tree is in
-/// ib[ibo..ibo + 60] (flags are its inode's): see Run. nb is scratch.
-fn ex_map(v: &mut Vfs, e: Ext, ib: &Bytes, ibo: u64, flags: u64, nb: &mut Bytes, lblk: u64) -> Run
-  requires vfs_ok(v) && ext_ok(e) && e.err == 0 && ibo + 64 <= blen(ib) && blen(nb) == 4096
-  ensures vfs_ok(v) && blen(nb) == 4096 && run_ok(result, e)
+/// Where block lblk of inode `ino` (whose flags are `flags`) is: see Run.
+fn x4_map(v: &mut Vfs, g: Ext, ino: u64, flags: u64, lblk: u64) -> Run
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && run_ok(result, g)
 {
-  if lblk >= EX_U32 {
-    return ex_bad_run();
+  if g.err != 0 || lblk >= X_U32 {
+    return x4_bad_run();
   }
-  if (flags & EX_FL_EXTENTS) != 0 {
-    return ex_extent(&mut v, e, ib, ibo, &mut nb, lblk);
+  let l = x4_iloc(&mut v, g, ino);
+  if !l.ok {
+    return x4_bad_run();
   }
-  return ex_indirect(&mut v, e, ib, ibo, lblk);
+  let map = Loc { ok: true, s: l.s, at: smaller(l.at + 40, 4096) };
+  if flags & XF_EXTENTS != 0 {
+    return x4_extent(&mut v, g, map, lblk);
+  }
+  return x4_indirect(&mut v, g, map, lblk);
 }
 
-// ---------------------------------------------------------------- the walk
+// ---------------------------------------------------------------- directories
 
-/// Loads the path pb[0..n] into the transfer buffer.
-fn ex_load(v: &mut Vfs, pb: &Bytes, n: u64)
-  requires vfs_ok(v) && n <= blen(pb) && n <= XFER
+/// A directory entry, `at` bytes into block b (which is block lblk of the
+/// directory): it names inode `ino` (0: there is no such entry).
+struct Dent { ino: u64, b: u64, at: u64, typ: u64 }
+
+fn x4_no_dent() -> Dent
+  ensures result.ino == 0
+{
+  return Dent { ino: 0, b: 0, at: 0, typ: 0 };
+}
+
+/// The length of the entry `at` bytes into the directory block in slot s,
+/// or 0 if it is damaged: an entry must hold its name and end in the block.
+fn x4_rec(v: &Vfs, g: Ext, s: u64, at: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g) && g.err == 0 && at <= 4096
+  ensures result == 0 || (result >= 8 && at + result <= g.bs)
+{
+  if at + 8 > g.bs {
+    return 0;
+  }
+  let rec = x16(v, s, at + 4);
+  if rec < 8 || rec % 4 != 0 || at + rec > g.bs || x8(v, s, at + 6) + 8 > rec {
+    return 0;
+  }
+  return rec;
+}
+
+/// Is the name of the entry `at` bytes into slot s the nl bytes of the
+/// transfer buffer from `from`?
+fn x4_named(v: &Vfs, s: u64, at: u64, from: u64, nl: u64) -> bool
+  requires vfs_ok(v) && at <= 4096
+{
+  if s >= v.ex.cn || nl > 255 || from > X_BUF - 255 || at + 8 + nl > 4096 || x8(v, s, at + 6) != nl {
+    return false;
+  }
+  return bytes_span_eq(v.ex.cd, s * 4096 + at + 8, v.xfer, from, nl);
+}
+
+/// The key of inode `ino` of mount m, never 0.
+fn x4_ikey(m: u64, ino: u64) -> u64
+  requires m < XM_N && ino < X_U32
+  ensures result == (m + 1) * X_U32 + ino
+{
+  return (m + 1) * X_U32 + ino;
+}
+
+/// A hash of the nl bytes of the transfer buffer from `from`.
+fn x4_nhash(v: &Vfs, from: u64, nl: u64) -> u64
+  requires vfs_ok(v) && from <= X_BUF && nl <= X_BUF - from
+{
+  let mut h: u64 = 14695981039346656037;
+  let mut i = 0;
+  while i < nl
+    invariant i <= nl && from <= X_BUF && nl <= X_BUF - from && vfs_ok(v)
+  {
+    h = wrap_mul(h ^ cast[u64](bget(v.xfer, from + i)), 1099511628211);
+    i = i + 1;
+  }
+  return h;
+}
+
+/// Finds the name in the nl bytes of the transfer buffer from `from` in
+/// directory `dir`.
+fn x4_find(v: &mut Vfs, g: Ext, dir: u64, from: u64, nl: u64) -> Dent
+  requires vfs_ok(v) && ext_ok(g) && from <= X_BUF
   ensures vfs_ok(v)
 {
-  bcopy(&mut v.xfer, 0, pb, 0, n);
-}
-
-/// Gives the in-memory node named by the path in the transfer buffer its
-/// permission bits (when perm is below 65536), time and owner.
-fn ex_stamp(v: &mut Vfs, n: u64, perm: u64, ino: Ino)
-  requires vfs_ok(v) && n <= XFER && ino_ok(ino) && ino.ok
-  ensures vfs_ok(v)
-{
-  let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n);
-  if i < NFILES {
-    ram_set_meta(&mut v.ram, i, perm, ino.mtime);
-    ram_set_owner(&mut v.ram, i, ino.uid + ino.gid * 4294967296);
+  if g.err != 0 || nl == 0 || nl > 255 || from > X_BUF - 255 || dir >= X_U32 {
+    return x4_no_dent();
   }
-}
-
-/// Takes node i for a moment to run `file_write` of the first m bytes of
-/// the transfer buffer at offset `at`. False if it is not there or the
-/// write is short.
-fn ex_put(v: &mut Vfs, mem: &mut Mem, i: u64, at: u64, m: u64) -> bool
-  requires vfs_ok(v) && mem_ok(mem) && i < NFILES && m <= XFER
-  ensures vfs_ok(v) && mem_ok(mem)
-{
-  let mut ok = false;
-  match take_node(&mut v.ram, i) {
-    Node::Free => {},
-    Node::File(f) => {
-      let mut g = f;
-      ok = file_write(&mut g, &mut mem, at, v.xfer, m) == m;
-      put_node(&mut v.ram, i, Node::File(g));
-    },
+  // Where the name was last found, if it is still there.
+  let key = x4_ikey(g.m, dir);
+  let h = x4_nhash(v, from, nl);
+  let c = (h ^ (h >> 32) ^ dir) % XN_N * XN_W;
+  if get(v.ex.dc, c) == key && get(v.ex.dc, c + 1) == h {
+    let b = get(v.ex.dc, c + 2);
+    let at = smaller(get(v.ex.dc, c + 3), 4096);
+    let s = x4_block(&mut v, g, b);
+    if s != XNONE && x4_rec(v, g, s, at) != 0 && x4_named(v, s, at, from, nl) && x32(v, s, at) != 0 {
+      return Dent { ino: x32(v, s, at), b: b, at: at, typ: x8(v, s, at + 7) };
+    }
   }
-  return ok;
-}
-
-/// Sets the size of in-memory node i (growing reads as zeros).
-fn ex_size(v: &mut Vfs, mem: &mut Mem, i: u64, size: u64) -> bool
-  requires vfs_ok(v) && mem_ok(mem) && i < NFILES
-  ensures vfs_ok(v) && mem_ok(mem)
-{
-  let mut ok = false;
-  match take_node(&mut v.ram, i) {
-    Node::Free => {},
-    Node::File(f) => {
-      let mut g = f;
-      ok = file_resize(&mut g, &mut mem, size);
-      put_node(&mut v.ram, i, Node::File(g));
-    },
+  let i = x4_inode(&mut v, g, dir);
+  if !i.ok || x4_type(i) != XT_DIR || i.flags & XF_BAD != 0 {
+    return x4_no_dent();
   }
-  return ok;
-}
-
-/// Copies the contents of regular file `ino` (whose map is in ib[ibo..])
-/// into in-memory node i, which is empty. Holes stay holes.
-fn ex_fill(v: &mut Vfs, mem: &mut Mem, e: Ext, ino: Ino, ib: &Bytes, ibo: u64, nb: &mut Bytes, i: u64) -> u64
-  requires vfs_ok(v) && mem_ok(mem) && ext_ok(e) && e.err == 0 && ino_ok(ino) && ino.ok && ibo + 64 <= blen(ib) && blen(nb) == 4096 && i < NFILES
-  ensures vfs_ok(v) && mem_ok(mem) && blen(nb) == 4096
-{
-  if ino.size > FILE_MAX || !ex_size(&mut v, &mut mem, i, ino.size) {
-    return EX_BIG;
-  }
-  let mut err = EX_OK;
-  let bs = e.bs;
-  let nblk = (ino.size + bs - 1) / bs;
+  let nblk = smaller(i.size / g.bs, X_U32);
   let mut lblk = 0;
-  while err == EX_OK && lblk < nblk
-    invariant lblk <= nblk && nblk <= EX_U32 && vfs_ok(v) && mem_ok(mem) && blen(nb) == 4096 && ino.size <= FILE_MAX && nblk * bs < ino.size + bs
+  let mut run = Run { ok: false, phys: 0, n: 1 };
+  let mut at0 = 0;                        // the directory block that `run` starts at
+  while lblk < nblk
+    invariant lblk <= nblk && nblk <= X_U32 && vfs_ok(v) && ext_ok(g) && g.err == 0 && at0 <= lblk && run_ok(run, g)
   {
-    let r = ex_map(&mut v, e, ib, ibo, ino.flags, &mut nb, lblk);
-    if !r.ok {
-      err = EX_BAD;
+    if !run.ok || lblk - at0 >= run.n {
+      run = x4_map(&mut v, g, dir, i.flags, lblk);
+      at0 = lblk;
+      if !run.ok {
+        return x4_no_dent();
+      }
+    }
+    if run.phys == 0 {
+      lblk = lblk + smaller(run.n, nblk - lblk);     // a hole holds no entries
     } else {
-      let mut k = r.n;
-      if k > nblk - lblk {
-        k = nblk - lblk;
+      let b = run.phys + (lblk - at0);
+      let s = x4_block(&mut v, g, b);
+      if s == XNONE {
+        return x4_no_dent();
       }
-      if r.phys != 0 {
-        // k blocks, from byte lblk * bs of the file; the last one may
-        // stop at the file's end.
-        let from = lblk * bs;
-        let mut end = (lblk + k) * bs;
-        if end > ino.size {
-          end = ino.size;
+      let mut o = 0;
+      while o < g.bs
+        invariant o <= g.bs && vfs_ok(v) && ext_ok(g) && g.err == 0
+      {
+        let rec = x4_rec(v, g, s, o);
+        if rec == 0 {
+          return x4_no_dent();
         }
-        let mut at = from;
-        while err == EX_OK && at < end
-          invariant from <= at && at <= end && end <= ino.size && ino.size <= FILE_MAX && vfs_ok(v) && mem_ok(mem)
-            && r.phys + r.n <= e.blocks && k <= r.n && k >= 1 && r.phys < EX_BLK_MAX && from == lblk * bs && lblk < nblk
-            && lblk + k <= nblk && nblk <= EX_U32 && (at - from) <= k * bs
-        {
-          let mut m = end - at;
-          if m > 4096 {
-            m = 4096;
-          }
-          if !ex_rd(&mut v, e, r.phys * bs + (at - from), m) {
-            err = EX_BAD;
-          } else {
-            if !ex_put(&mut v, &mut mem, i, at, m) {
-              err = EX_MEM;
-            }
-            at = at + m;
-          }
+        if x32(v, s, o) != 0 && x4_named(v, s, o, from, nl) {
+          v.ex.dc = set(v.ex.dc, c, key);
+          v.ex.dc = set(v.ex.dc, c + 1, h);
+          v.ex.dc = set(v.ex.dc, c + 2, b);
+          v.ex.dc = set(v.ex.dc, c + 3, o);
+          return Dent { ino: x32(v, s, o), b: b, at: o, typ: x8(v, s, o + 7) };
         }
+        o = o + rec;
       }
-      lblk = lblk + k;
+      lblk = lblk + 1;
     }
   }
-  return err;
+  return x4_no_dent();
 }
 
-/// The hard-link table: slot ino % EX_HL holds the inode, then the node + 1.
-fn ex_hl_find(hl: &Buf, ino: u64) -> u64
-  requires len(hl) == 2 * EX_HL
+/// What a path names: inode `ino` (0: nothing) in directory `dir`.
+struct Walk { ino: u64, dir: u64 }
+
+/// Follows the path in bytes p..n of the transfer buffer from the top
+/// directory. Symbolic links on the way are not followed (the Linux layer
+/// has replaced them, lx_follow).
+fn x4_walk(v: &mut Vfs, g: Ext, p: u64, n: u64) -> Walk
+  requires vfs_ok(v) && ext_ok(g) && p <= n && n <= X_BUF
+  ensures vfs_ok(v)
 {
-  let mut s = ino % EX_HL;
-  let mut k = 0;
-  while k < EX_HL
-    invariant k <= EX_HL && s < EX_HL && len(hl) == 2 * EX_HL
+  let mut dir = X_ROOT_INO;
+  let mut ino = X_ROOT_INO;
+  let mut i = p;
+  while i < n
+    invariant p <= i && i <= n && n <= X_BUF && vfs_ok(v) && ext_ok(g)
   {
-    if get(hl, 2 * s) == ino && get(hl, 2 * s + 1) != 0 {
-      return get(hl, 2 * s + 1) - 1;
+    let mut e = i;
+    while e < n && bget(v.xfer, e) != 47
+      invariant i <= e && e <= n && n <= X_BUF && vfs_ok(v)
+    {
+      e = e + 1;
     }
-    if get(hl, 2 * s + 1) == 0 {
-      return NFILES;
+    let d = x4_find(&mut v, g, ino, i, e - i);
+    if d.ino == 0 {
+      return Walk { ino: 0, dir: ino };
     }
-    s = (s + 1) % EX_HL;
-    k = k + 1;
+    dir = ino;
+    ino = d.ino;
+    if e == n {
+      return Walk { ino: ino, dir: dir };
+    }
+    i = e + 1;
   }
-  return NFILES;
+  return Walk { ino: ino, dir: dir };
 }
 
-fn ex_hl_add(hl: &mut Buf, ino: u64, node: u64)
-  requires len(hl) == 2 * EX_HL && node < NFILES
-  ensures len(hl) == 2 * EX_HL
+/// Lists directory `dir`: the first entry that starts at or after byte
+/// 4 * i of it, other than "." and "..". `end`: there is none. Otherwise
+/// pos is a quarter of its offset (entries start at multiples of 4), and its
+/// name's nl bytes are at byte `at` of slot s.
+struct Item { end: bool, pos: u64, s: u64, at: u64, nl: u64, ino: u64, typ: u64 }
+
+fn x4_no_item() -> Item
+  ensures result.end && result.nl == 0 && result.at == 0
 {
-  let mut s = ino % EX_HL;
-  let mut k = 0;
-  while k < EX_HL
-    invariant k <= EX_HL && s < EX_HL && len(hl) == 2 * EX_HL
+  return Item { end: true, pos: 0, s: 0, at: 0, nl: 0, ino: 0, typ: 0 };
+}
+
+fn x4_list(v: &mut Vfs, g: Ext, dir: u64, i: u64) -> Item
+  requires vfs_ok(v) && ext_ok(g) && i <= X_U32
+  ensures vfs_ok(v) && result.nl < 256 && result.at <= 4096 && (!result.end ==> result.pos >= i && result.pos < X_U32)
+{
+  let d = x4_inode(&mut v, g, dir);
+  if g.err != 0 || !d.ok || x4_type(d) != XT_DIR || d.flags & XF_BAD != 0 || dir >= X_U32 {
+    return x4_no_item();
+  }
+  let key = x4_ikey(g.m, dir);
+  let size = smaller(d.size, 4 * X_U32);
+  let want = 4 * i;
+  // An entry's start can only be told by walking its block from the front,
+  // except where the last call stopped.
+  let mut pos = want / g.bs * g.bs;
+  if v.ex.ld == key && v.ex.lp <= want && v.ex.lp >= pos {
+    pos = v.ex.lp;
+  }
+  while pos < size
+    invariant vfs_ok(v) && ext_ok(g) && g.err == 0 && size <= 4 * X_U32
   {
-    if get(hl, 2 * s + 1) == 0 {
-      hl = set(hl, 2 * s, ino);
-      hl = set(hl, 2 * s + 1, node + 1);
-      return;
+    let run = x4_map(&mut v, g, dir, d.flags, pos / g.bs);
+    if !run.ok {
+      return x4_no_item();
     }
-    s = (s + 1) % EX_HL;
-    k = k + 1;
-  }
-}
-
-/// Makes the node for child `ino` (a non-directory) at the path pb[0..clen]:
-/// a file, link, device node or pipe. The transfer buffer is used.
-fn ex_make(v: &mut Vfs, mem: &mut Mem, e: Ext, ino: Ino, num: u64, pb: &Bytes, clen: u64, fib: &Bytes, nb: &mut Bytes, hl: &mut Buf) -> u64
-  requires vfs_ok(v) && mem_ok(mem) && ext_ok(e) && e.err == 0 && ino_ok(ino) && ino.ok && clen >= 1 && clen <= FNAME_MAX && clen <= blen(pb)
-    && blen(fib) == 64 && blen(nb) == 4096 && len(hl) == 2 * EX_HL
-  ensures vfs_ok(v) && mem_ok(mem) && blen(nb) == 4096 && len(hl) == 2 * EX_HL
-{
-  let kind = ino.mode / 4096 * 4096;
-  let perm = ino.mode % 4096;
-  ex_load(&mut v, pb, clen);
-  if ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, clen) < NFILES {
-    return EX_FULL;                                 // a name twice
-  }
-  if kind == EX_T_REG {
-    if ino.links > 1 {
-      let t = ex_hl_find(hl, num);
-      if t < NFILES {
-        if vfs_ram_link(&mut v, clen, t) >= NFILES {
-          return EX_FULL;
-        }
-        return EX_OK;
-      }
-    }
-    let i = vfs_ram_create(&mut v, clen, false);
-    if i >= NFILES {
-      return EX_FULL;
-    }
-    ex_stamp(&mut v, clen, perm, ino);
-    if ino.links > 1 {
-      ex_hl_add(&mut hl, num, i);
-    }
-    return ex_fill(&mut v, &mut mem, e, ino, fib, 0, &mut nb, i);
-  }
-  if kind == EX_T_LNK {
-    // The target is in the map's own bytes (a "fast" link, under 60 bytes
-    // and with no blocks), or in the file's first block.
-    let m = ino.size;
-    if m == 0 || m > FNAME_MAX {
-      return EX_BAD;
-    }
-    if m < 60 && ino.blocks == 0 {
-      bcopy(&mut nb, 0, fib, 0, 60);
+    let blk = pos / g.bs * g.bs;
+    if run.phys == 0 {
+      pos = blk + g.bs;
     } else {
-      let r = ex_map(&mut v, e, fib, 0, ino.flags, &mut nb, 0);
-      if !r.ok || r.phys == 0 || !ex_rd(&mut v, e, r.phys * e.bs, m) {
-        return EX_BAD;
+      let s = x4_block(&mut v, g, run.phys);
+      if s == XNONE {
+        return x4_no_item();
       }
-      bcopy(&mut nb, 0, v.xfer, 0, m);
+      let mut o = pos - blk;
+      while o < g.bs
+        invariant o <= g.bs && vfs_ok(v) && ext_ok(g) && g.err == 0 && blk <= pos && pos < size && size <= 4 * X_U32
+      {
+        let rec = x4_rec(v, g, s, o);
+        if rec == 0 {
+          return x4_no_item();
+        }
+        let ino = x32(v, s, o);
+        let nl = x8(v, s, o + 6);
+        let dot = nl == 1 && x8(v, s, o + 8) == 46;
+        let dots = nl == 2 && x8(v, s, o + 8) == 46 && x8(v, s, o + 9) == 46;
+        if blk + o >= want && blk + o < size && ino != 0 && nl != 0 && !dot && !dots {
+          v.ex.ld = key;
+          v.ex.lp = blk + o;
+          return Item { end: false, pos: (blk + o) / 4, s: s, at: o + 8, nl: nl, ino: ino, typ: x8(v, s, o + 7) };
+        }
+        o = o + rec;
+      }
+      pos = blk + g.bs;
     }
-    ex_load(&mut v, pb, clen);
-    bcopy(&mut v.xfer, clen, nb, 0, m);
-    if !vfs_mkdata(&mut v, &mut mem, clen, m, LINK_MODE) {
-      return EX_FULL;
-    }
-    ex_load(&mut v, pb, clen);
-    ex_stamp(&mut v, clen, 65536, ino);
-    return EX_OK;
   }
-  if kind == EX_T_CHR || kind == EX_T_BLK {
-    let mut dev = rd32(fib, 0);
-    if dev == 0 {
-      dev = rd32(fib, 4);
-    }
-    store_le32(&mut v.xfer, clen, cast[u32](dev));
-    if !vfs_mkdata(&mut v, &mut mem, clen, 4, kind + perm) {
-      return EX_FULL;
-    }
-    ex_load(&mut v, pb, clen);
-    ex_stamp(&mut v, clen, 65536, ino);
-    return EX_OK;
-  }
-  if kind == EX_T_FIFO || kind == EX_T_SOCK {
-    if !vfs_mknode(&mut v, &mut mem, clen, kind + perm) {
-      return EX_FULL;
-    }
-    ex_load(&mut v, pb, clen);
-    ex_stamp(&mut v, clen, 65536, ino);
-    return EX_OK;
-  }
-  return EX_UNSUP;
+  return x4_no_item();
 }
 
-/// Where the walk stands: how it went and how many directories are open.
-struct Step { err: u64, sp: u64 }
-
-/// The entry just read into the transfer buffer (its name nl bytes at byte
-/// 8, inode number num) of the directory whose path is pb[0..plen], the
-/// sp-th open one: makes its node, and for a directory opens it.
-fn ex_child(v: &mut Vfs, mem: &mut Mem, e: Ext, pb: &mut Bytes, plen: u64, nl: u64, num: u64, sp: u64, st: &mut Buf, ibs: &mut Bytes, nb: &mut Bytes, fib: &mut Bytes, hl: &mut Buf) -> Step
-  requires vfs_ok(v) && mem_ok(mem) && ext_ok(e) && e.err == 0 && blen(pb) == 4096 && plen <= FNAME_MAX && nl < 256 && nl + 8 <= XBUF
-    && sp >= 1 && sp <= EX_DEPTH && len(st) == EX_FR * EX_DEPTH && blen(ibs) == 64 * EX_DEPTH && blen(nb) == 4096 && blen(fib) == 64 && len(hl) == 2 * EX_HL
-  ensures vfs_ok(v) && mem_ok(mem) && blen(pb) == 4096 && len(st) == EX_FR * EX_DEPTH && blen(ibs) == 64 * EX_DEPTH
-    && blen(nb) == 4096 && blen(fib) == 64 && len(hl) == 2 * EX_HL && result.sp >= 1 && result.sp <= EX_DEPTH
+/// The entry of directory `dir` that names inode `ino` (`end`: none does).
+fn x4_name_of(v: &mut Vfs, g: Ext, dir: u64, ino: u64) -> Item
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && result.nl < 256 && result.at <= 4096
 {
-  if nl == 0 {
-    return Step { err: EX_BAD, sp: sp };
-  }
-  if plen + 1 + nl > FNAME_MAX {
-    return Step { err: EX_LONG, sp: sp };
-  }
-  // The child's path: this directory's, a slash, its name.
-  bset(&mut pb, plen, 47);
-  let mut j = 0;
-  while j < nl
-    invariant j <= nl && nl < 256 && plen + 1 + nl <= FNAME_MAX && blen(pb) == 4096 && nl + 8 <= XBUF && blen(v.xfer) == XBUF
+  let mut i = 0;
+  while i < X_U32
+    invariant i <= X_U32 && vfs_ok(v) && ext_ok(g)
   {
-    let c = bget(v.xfer, 8 + j);
-    if c == 0 || c == 47 {
-      return Step { err: EX_BAD, sp: sp };
+    let it = x4_list(&mut v, g, dir, i);
+    if it.end || it.ino == ino {
+      return it;
     }
-    bset(&mut pb, plen + 1 + j, c);
-    j = j + 1;
+    i = it.pos + 1;
   }
-  let clen = plen + 1 + nl;
-  let ino = ex_inode(&mut v, e, num, &mut fib, 0);
-  if !ino.ok || (ino.flags & EX_FL_BAD) != 0 || (ino.flags & EX_FL_EAINODE) != 0 {
-    return Step { err: EX_BAD, sp: sp };
-  }
-  if ino.mode / 4096 * 4096 != EX_T_DIR {
-    return Step { err: ex_make(&mut v, &mut mem, e, ino, num, pb, clen, fib, &mut nb, &mut hl), sp: sp };
-  }
-  if sp >= EX_DEPTH || ino.size > EX_DIR_MAX {
-    return Step { err: EX_LONG, sp: sp };
-  }
-  ex_load(&mut v, pb, clen);
-  if ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, clen) < NFILES || !vfs_mkdir(&mut v, clen) {
-    return Step { err: EX_FULL, sp: sp };
-  }
-  ex_stamp(&mut v, clen, ino.mode % 4096, ino);
-  let nf = sp * EX_FR;
-  st = set(st, nf, num);
-  st = set(st, nf + 1, 0);
-  st = set(st, nf + 2, clen);
-  st = set(st, nf + 3, ino.size);
-  st = set(st, nf + 4, ino.flags);
-  st = set(st, nf + 5, 0);
-  bcopy(&mut ibs, sp * 64, fib, 0, 60);
-  return Step { err: EX_OK, sp: sp + 1 };
+  return x4_no_item();
 }
 
-/// One step of the walk: reads the next entry of the innermost open
-/// directory (the sp-th) and handles it, or closes the directory at its end.
-fn ex_step(v: &mut Vfs, mem: &mut Mem, e: Ext, sp: u64, st: &mut Buf, pb: &mut Bytes, ibs: &mut Bytes, nb: &mut Bytes, fib: &mut Bytes, hl: &mut Buf) -> Step
-  requires vfs_ok(v) && mem_ok(mem) && ext_ok(e) && e.err == 0 && blen(pb) == 4096
-    && sp >= 1 && sp <= EX_DEPTH && len(st) == EX_FR * EX_DEPTH && blen(ibs) == 64 * EX_DEPTH && blen(nb) == 4096 && blen(fib) == 64 && len(hl) == 2 * EX_HL
-  ensures vfs_ok(v) && mem_ok(mem) && blen(pb) == 4096 && len(st) == EX_FR * EX_DEPTH && blen(ibs) == 64 * EX_DEPTH
-    && blen(nb) == 4096 && blen(fib) == 64 && len(hl) == 2 * EX_HL && result.sp <= EX_DEPTH
+/// The directory that directory `dir` is in: what its ".." says, which is
+/// the second entry of its first block. X_ROOT_INO if it is damaged.
+fn x4_parent(v: &mut Vfs, g: Ext, dir: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
 {
-  let fr = (sp - 1) * EX_FR;
-  let pos = get(st, fr + 1);
-  let plen = get(st, fr + 2);
-  let size = get(st, fr + 3);
-  let flags = get(st, fr + 4);
-  let bs = e.bs;
-  if pos >= size {
-    return Step { err: EX_OK, sp: sp - 1 };
+  let i = x4_inode(&mut v, g, dir);
+  if g.err != 0 || !i.ok || x4_type(i) != XT_DIR {
+    return X_ROOT_INO;
   }
-  if size > EX_DIR_MAX || plen > FNAME_MAX {
-    return Step { err: EX_BAD, sp: sp };
+  let r = x4_map(&mut v, g, dir, i.flags, 0);
+  if !r.ok || r.phys == 0 {
+    return X_ROOT_INO;
   }
-  // The block of the directory the position is in.
-  let mut phys = get(st, fr + 5);
-  if pos % bs == 0 || phys == 0 {
-    let r = ex_map(&mut v, e, ibs, (sp - 1) * 64, flags, &mut nb, pos / bs);
+  let s = x4_block(&mut v, g, r.phys);
+  let o = x4_rec(v, g, s, 0);
+  if o == 0 || o + 8 > g.bs || x8(v, s, o + 6) != 2 {
+    return X_ROOT_INO;
+  }
+  return x32(v, s, o);
+}
+
+// ---------------------------------------------------------------- reading a file
+
+/// The device number that inode `ino`, a device node, keeps, in Linux's
+/// 32-bit encoding.
+fn x4_dev(v: &mut Vfs, g: Ext, ino: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && result < X_U32
+{
+  let l = x4_iloc(&mut v, g, ino);
+  if !l.ok {
+    return 0;
+  }
+  let prev = x32(v, l.s, l.at + 40);      // the 16-bit form, major * 256 + minor, which the 32-bit one extends
+  if prev != 0 {
+    return prev;
+  }
+  return x32(v, l.s, l.at + 44);
+}
+
+/// Is inode `ino`, a symbolic link, a short one, whose target is in the
+/// inode? Then it has no blocks, but for one of extended attributes.
+fn x4_fast(v: &mut Vfs, g: Ext, ino: u64) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let l = x4_iloc(&mut v, g, ino);
+  if g.err != 0 || !l.ok {
+    return false;
+  }
+  let n = x32(v, l.s, l.at + 28);
+  return x32(v, l.s, l.at + 4) < 60 && (n == 0 || (x32(v, l.s, l.at + 104) != 0 && n <= g.bs / 512));
+}
+
+/// Copies up to n bytes of inode `ino` from offset off to the start of the
+/// transfer buffer: a file's, a symbolic link's target, or a device node's
+/// number (4 bytes). Returns the count, short at the end of the file, or
+/// XNONE if the device fails or the file is damaged.
+fn x4_read(v: &mut Vfs, g: Ext, ino: u64, off: u64, n: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g) && n <= 4096
+  ensures vfs_ok(v) && (result <= n || result == XNONE)
+{
+  let i = x4_inode(&mut v, g, ino);
+  if g.err != 0 || !i.ok {
+    return XNONE;
+  }
+  let t = x4_type(i);
+  if t == XT_CHR || t == XT_BLK {
+    if off != 0 || n < 4 {
+      return 0;
+    }
+    let dev = x4_dev(&mut v, g, ino);
+    store_le32(&mut v.xfer, 0, cast[u32](dev));
+    return 4;
+  }
+  if off >= i.size {
+    return 0;
+  }
+  let want = smaller(n, i.size - off);
+  if t == XT_LNK && x4_fast(&mut v, g, ino) {
+    // A short link's target is in the inode, where the block map would be.
+    let l = x4_iloc(&mut v, g, ino);
+    let mut k = 0;
+    while k < want
+      invariant k <= want && want <= 4096 && vfs_ok(v) && off < X_BLK_MAX && (l.ok ==> l.at <= 4096)
+    {
+      let c = x8(v, l.s, smaller(l.at, 4096) + 40 + off + k);
+      bset(&mut v.xfer, k, cast[u8](c));
+      k = k + 1;
+    }
+    return want;
+  }
+  if (t != XT_REG && t != XT_LNK) || i.flags & XF_BAD != 0 {
+    return XNONE;
+  }
+  let mut done = 0;
+  while done < want
+    invariant done <= want && want <= 4096 && want <= i.size - off && off < i.size && ino_ok(i) && vfs_ok(v) && ext_ok(g) && g.err == 0
+  {
+    let at = off + done;
+    let o = at % g.bs;
+    let k = smaller(want - done, g.bs - o);
+    let r = x4_map(&mut v, g, ino, i.flags, at / g.bs);
     if !r.ok {
-      return Step { err: EX_BAD, sp: sp };
+      return XNONE;
     }
-    phys = r.phys;
+    if r.phys == 0 {
+      x4_zero(&mut v, done, k);
+    } else {
+      let s = x4_block(&mut v, g, r.phys);
+      if s >= v.ex.cn {
+        return XNONE;
+      }
+      bcopy(&mut v.xfer, done, v.ex.cd, s * 4096 + o, k);
+    }
+    done = done + k;
   }
-  if phys == 0 {
-    // A hole in a directory: nothing in it.
-    st = set(st, fr + 1, pos - pos % bs + bs);
-    st = set(st, fr + 5, 0);
-    return Step { err: EX_OK, sp: sp };
-  }
-  if phys >= e.blocks {
-    return Step { err: EX_BAD, sp: sp };
-  }
-  st = set(st, fr + 5, phys);
-  let inb = pos % bs;
-  let mut want = bs - inb;
-  if want > 264 {
-    want = 264;
-  }
-  if want < 8 || !ex_rd(&mut v, e, phys * bs + inb, want) {
-    return Step { err: EX_BAD, sp: sp };
-  }
-  let num = rd32(v.xfer, 0);
-  let rec = rd16(v.xfer, 4);
-  let nl = rd16(v.xfer, 6) % 256;
-  if rec < 8 || rec % 4 != 0 || inb + rec > bs || nl + 8 > rec || nl + 8 > want {
-    return Step { err: EX_BAD, sp: sp };
-  }
-  st = set(st, fr + 1, pos + rec);
-  let dot = nl == 1 && bget(v.xfer, 8) == 46;
-  let dotdot = nl == 2 && bget(v.xfer, 8) == 46 && bget(v.xfer, 9) == 46;
-  if num == 0 || dot || dotdot {
-    return Step { err: EX_OK, sp: sp };
-  }
-  return ex_child(&mut v, &mut mem, e, &mut pb, plen, nl, num, sp, &mut st, &mut ibs, &mut nb, &mut fib, &mut hl);
+  return want;
 }
 
-/// Walks the tree below the mount directory (path pb[0..rl]) and makes a
-/// node for everything in it. st, ibs, nb, fib, hl are scratch.
-fn ex_walk(v: &mut Vfs, mem: &mut Mem, e: Ext, pb: &mut Bytes, rl: u64, st: &mut Buf, ibs: &mut Bytes, nb: &mut Bytes, fib: &mut Bytes, hl: &mut Buf) -> u64
-  requires vfs_ok(v) && mem_ok(mem) && ext_ok(e) && e.err == 0 && rl >= 1 && rl <= FNAME_MAX && blen(pb) == 4096
-    && len(st) == EX_FR * EX_DEPTH && blen(ibs) == 64 * EX_DEPTH && blen(nb) == 4096 && blen(fib) == 64 && len(hl) == 2 * EX_HL
-  ensures vfs_ok(v) && mem_ok(mem) && blen(pb) == 4096 && len(st) == EX_FR * EX_DEPTH && blen(ibs) == 64 * EX_DEPTH
-    && blen(nb) == 4096 && blen(fib) == 64 && len(hl) == 2 * EX_HL
+/// Zeroes k bytes of the transfer buffer from `at`.
+fn x4_zero(v: &mut Vfs, at: u64, k: u64)
+  requires vfs_ok(v) && at + k <= X_BUF
+  ensures vfs_ok(v)
 {
-  let root = ex_inode(&mut v, e, 2, &mut ibs, 0);
-  if !root.ok || root.mode / 4096 * 4096 != EX_T_DIR || (root.flags & EX_FL_BAD) != 0 || root.size > EX_DIR_MAX {
-    return EX_BAD;
-  }
-  st = set(st, 0, 2);
-  st = set(st, 1, 0);
-  st = set(st, 2, rl);
-  st = set(st, 3, root.size);
-  st = set(st, 4, root.flags);
-  st = set(st, 5, 0);
-  let mut sp = 1;
-  let mut iter = 0;
-  let mut err = EX_OK;
-  while err == EX_OK && sp > 0 && iter <= EX_ITER
-    invariant sp <= EX_DEPTH && iter <= EX_ITER + 1 && vfs_ok(v) && mem_ok(mem) && blen(pb) == 4096 && len(st) == EX_FR * EX_DEPTH
-      && blen(ibs) == 64 * EX_DEPTH && blen(nb) == 4096 && blen(fib) == 64 && len(hl) == 2 * EX_HL
+  let mut i = 0;
+  while i < k
+    invariant i <= k && at + k <= X_BUF && vfs_ok(v)
   {
-    iter = iter + 1;
-    let r = ex_step(&mut v, &mut mem, e, sp, &mut st, &mut pb, &mut ibs, &mut nb, &mut fib, &mut hl);
-    err = r.err;
-    sp = r.sp;
+    bset(&mut v.xfer, at + i, 0);
+    i = i + 1;
   }
-  if err == EX_OK && sp > 0 {
-    return EX_BAD;                                  // too many entries
-  }
-  return err;
 }
 
-/// Mounts the ext4 image in in-memory file f below the in-memory directory
-/// named by the first n bytes of the transfer buffer, which must be empty:
-/// everything in the image is copied there. Returns EX_OK, or why not; on
-/// an error what was made stays (the caller unmounts to remove it).
-fn ex_import(v: &mut Vfs, mem: &mut Mem, f: u64, n: u64) -> u64
-  requires vfs_ok(v) && mem_ok(mem) && n >= 1 && n <= FNAME_MAX
-  ensures vfs_ok(v) && mem_ok(mem)
+// ---------------------------------------------------------------- the inode table
+
+fn xr_get(v: &Vfs, e: u64, f: u64) -> u64
+  requires vfs_ok(v)
 {
-  let mut pb = balloc(4096);
-  bcopy(&mut pb, 0, v.xfer, 0, n);                   // the open below uses the transfer buffer
-  let e = ex_open(&mut v, f);
-  if e.err != EX_OK {
-    bfree(pb);
+  if e >= v.ex.sn || f >= XR_W {
+    return 0;
+  }
+  return get(v.ex.sl, e * XR_W + f);
+}
+
+fn xr_set(v: &mut Vfs, e: u64, f: u64, x: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.sn == old(v.ex.sn)
+{
+  if e < v.ex.sn && f < XR_W {
+    v.ex.sl = set(v.ex.sl, e * XR_W + f, x);
+  }
+}
+
+/// The chain that row key k is on (there are rows).
+fn xr_hash(v: &Vfs, k: u64) -> u64
+  requires vfs_ok(v) && v.ex.sn > 0
+  ensures result < v.ex.sn
+{
+  return (k ^ (k >> 32) * 7919) % v.ex.sn;
+}
+
+/// Puts row e, which holds key k, on its chain.
+fn xr_link(v: &mut Vfs, e: u64, k: u64)
+  requires vfs_ok(v) && e < v.ex.sn
+  ensures vfs_ok(v) && v.ex.sn == old(v.ex.sn)
+{
+  let h = xr_hash(v, k);
+  xr_set(&mut v, e, XR_NEXT, get(v.ex.sh, h));
+  v.ex.sh = set(v.ex.sh, h, e + 1);
+}
+
+/// Doubles the inode table (or makes it). False if it is as large as it
+/// gets or there is no memory.
+fn x4_grow(v: &mut Vfs) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && (result ==> v.ex.sn > 0)
+{
+  let n = v.ex.sn;
+  let mut to = XR_START;
+  if n > 0 {
+    to = 2 * n;
+  }
+  if to > XR_N {
+    return false;
+  }
+  let mut sl = try_alloc(to * XR_W);
+  let sh = try_alloc(to);
+  if len(sl) != to * XR_W || len(sh) != to {
+    free(sl);
+    free(sh);
+    return false;
+  }
+  let mut i = 0;
+  while i < n * XR_W
+    invariant i <= n * XR_W && len(v.ex.sl) == n * XR_W && len(sl) == to * XR_W && n <= to
+  {
+    sl = set(sl, i, get(v.ex.sl, i));
+    i = i + 1;
+  }
+  free(v.ex.sl);
+  free(v.ex.sh);
+  v.ex.sl = sl;
+  v.ex.sh = sh;
+  v.ex.sn = to;
+  let mut e = 0;
+  while e < n
+    invariant e <= n && n <= to && to == v.ex.sn && vfs_ok(v)
+  {
+    let k = xr_get(v, e, XR_KEY);
+    if k != 0 {
+      xr_link(&mut v, e, k);
+    }
+    e = e + 1;
+  }
+  return true;
+}
+
+/// The row of inode `ino` of mount m, or XNONE if it has none.
+fn x4_row(v: &Vfs, m: u64, ino: u64) -> u64
+  requires vfs_ok(v)
+  ensures result < v.ex.sn || result == XNONE
+{
+  if v.ex.sn == 0 || m >= XM_N || ino >= X_U32 {
+    return XNONE;
+  }
+  let k = x4_ikey(m, ino);
+  let mut e = get(v.ex.sh, xr_hash(v, k));
+  let mut i = 0;
+  while e != 0 && e <= v.ex.sn && i < XR_N
+    invariant vfs_ok(v) && i <= XR_N
+  {
+    if xr_get(v, e - 1, XR_KEY) == k {
+      return e - 1;
+    }
+    e = xr_get(v, e - 1, XR_NEXT);
+    i = i + 1;
+  }
+  return XNONE;
+}
+
+/// The row of inode `ino` of mount m, found in directory `dir`: it gets one
+/// if it has none. XNONE when every row is taken.
+fn x4_row_for(v: &mut Vfs, m: u64, ino: u64, dir: u64) -> u64
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && (result < v.ex.sn || result == XNONE)
+{
+  let have = x4_row(v, m, ino);
+  if have < v.ex.sn {
+    xr_set(&mut v, have, XR_DIR, dir);
+    return have;
+  }
+  if m >= XM_N || ino == 0 || ino >= X_U32 {
+    return XNONE;
+  }
+  let mut e = v.ex.sfree;
+  while e < v.ex.sn && xr_get(v, e, XR_KEY) != 0
+    invariant vfs_ok(v)
+  {
+    e = e + 1;
+  }
+  if e >= v.ex.sn {
+    e = v.ex.sn;
+    if !x4_grow(&mut v) || e >= v.ex.sn {
+      return XNONE;
+    }
+  }
+  v.ex.sfree = e + 1;
+  let k = x4_ikey(m, ino);
+  xr_set(&mut v, e, XR_KEY, k);
+  xr_set(&mut v, e, XR_DIR, dir);
+  xr_set(&mut v, e, XR_OPEN, 0);
+  xr_link(&mut v, e, k);
+  return e;
+}
+
+/// Frees row e.
+fn x4_row_drop(v: &mut Vfs, e: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.sn == old(v.ex.sn)
+{
+  let k = xr_get(v, e, XR_KEY);
+  if k == 0 || e >= v.ex.sn {
+    return;
+  }
+  let h = xr_hash(v, k);
+  let nx = xr_get(v, e, XR_NEXT);
+  let mut p = get(v.ex.sh, h);
+  if p == e + 1 {
+    v.ex.sh = set(v.ex.sh, h, nx);
+  } else {
+    let mut i = 0;
+    while p != 0 && i < XR_N
+      invariant vfs_ok(v) && i <= XR_N && v.ex.sn == old(v.ex.sn)
+    {
+      let q = xr_get(v, p - 1, XR_NEXT);
+      if q == e + 1 {
+        xr_set(&mut v, p - 1, XR_NEXT, nx);
+        p = 0;
+      } else {
+        p = q;
+      }
+      i = i + 1;
+    }
+  }
+  xr_set(&mut v, e, XR_KEY, 0);
+  xr_set(&mut v, e, XR_NEXT, 0);
+  if e < v.ex.sfree {
+    v.ex.sfree = e;
+  }
+}
+
+/// The mount of row e, or XM_N if it is free.
+fn x4_mount_of(v: &Vfs, e: u64) -> u64
+  requires vfs_ok(v)
+  ensures result <= XM_N
+{
+  let k = xr_get(v, e, XR_KEY) / X_U32;
+  if k == 0 || k > XM_N {
+    return XM_N;
+  }
+  return k - 1;
+}
+
+/// The inode of row e.
+fn x4_ino_of(v: &Vfs, e: u64) -> u64
+  requires vfs_ok(v)
+  ensures result < X_U32
+{
+  return xr_get(v, e, XR_KEY) % X_U32;
+}
+
+// ---------------------------------------------------------------- mounting
+
+/// A free mount row, or XM_N.
+fn x4_free_mount(v: &Vfs) -> u64
+  requires vfs_ok(v)
+  ensures result <= XM_N
+{
+  let mut m = 0;
+  while m < XM_N && xm_get(v, m, XM_KIND) != 0
+    invariant m <= XM_N && vfs_ok(v)
+  {
+    m = m + 1;
+  }
+  return m;
+}
+
+/// Opens the file system on the device kind, dev of `size` bytes as mount
+/// m, which is free. Returns EX_OK, or why not (m is then still free).
+fn x4_open(v: &mut Vfs, m: u64, kind: u64, dev: u64, size: u64) -> u64
+  requires vfs_ok(v) && m < XM_N
+  ensures vfs_ok(v)
+{
+  xm_set(&mut v, m, XM_KIND, kind);
+  xm_set(&mut v, m, XM_DEV, dev);
+  xm_set(&mut v, m, XM_SIZE, size);
+  xm_set(&mut v, m, XM_OPEN, 0);
+  let mut f = XM_G;
+  while f < XM_W
+    invariant f <= XM_W && vfs_ok(v)
+  {
+    xm_set(&mut v, m, f, 0);
+    f = f + 1;
+  }
+  let e = x4_super(&mut v, m);
+  if e.err != 0 {
+    xm_set(&mut v, m, XM_KIND, 0);
     return e.err;
   }
-  let mut st = alloc(EX_FR * EX_DEPTH);
-  let mut ibs = balloc(64 * EX_DEPTH);
-  let mut nb = balloc(4096);
-  let mut fib = balloc(64);
-  let mut hl = alloc(2 * EX_HL);
-  let err = ex_walk(&mut v, &mut mem, e, &mut pb, n, &mut st, &mut ibs, &mut nb, &mut fib, &mut hl);
-  bfree(pb);
-  free(st);
-  bfree(ibs);
-  bfree(nb);
-  bfree(fib);
-  free(hl);
-  return err;
+  x4_geo_put(&mut v, e);
+  let root = x4_inode(&mut v, e, X_ROOT_INO);
+  if !root.ok || x4_type(root) != XT_DIR || root.flags & XF_BAD != 0 {
+    x4_forget(&mut v, m);
+    xm_set(&mut v, m, XM_KIND, 0);
+    return EX_BAD;
+  }
+  if v.ex.on < XM_N {
+    v.ex.on = v.ex.on + 1;
+  }
+  return EX_OK;
+}
+
+/// Drops every cached block and name of mount m.
+fn x4_forget(v: &mut Vfs, m: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let n = v.ex.cn;
+  let mut s = 0;
+  while s < n
+    invariant s <= n && n == v.ex.cn && vfs_ok(v)
+  {
+    if xc_get(v, s, XC_KEY) / X_BLK_MAX == sat1(m) {
+      xc_drop(&mut v, s);
+    }
+    s = s + 1;
+  }
+  let mut c = 0;
+  while c < XN_LEN
+    invariant c <= XN_LEN && vfs_ok(v)
+  {
+    v.ex.dc = set(v.ex.dc, c, 0);
+    c = c + 1;
+  }
+  v.ex.ld = 0;
+  v.ex.wd = 0;
+}
+
+/// m + 1, for a mount number.
+fn sat1(m: u64) -> u64
+  ensures m < XM_N ==> result == m + 1
+{
+  if m >= XM_N {
+    return 0;
+  }
+  return m + 1;
+}
+
+/// Closes mount m: its rows of the inode table and its blocks go.
+fn x4_close(v: &mut Vfs, m: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let n = v.ex.sn;
+  let mut e = 0;
+  while e < n
+    invariant e <= n && n == v.ex.sn && vfs_ok(v)
+  {
+    if x4_mount_of(v, e) == m {
+      x4_row_drop(&mut v, e);
+    }
+    e = e + 1;
+  }
+  x4_forget(&mut v, m);
+  xm_set(&mut v, m, XM_KIND, 0);
+  xm_set(&mut v, m, XM_AT, 0);
+  if v.ex.on > 0 {
+    v.ex.on = v.ex.on - 1;
+  }
 }

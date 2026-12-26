@@ -713,7 +713,7 @@ fn ux_forget_loop(k: &mut Kernel)
   while l < UX_LIS
     invariant l <= UX_LIS && kok(k)
   {
-    if get(k.ux, UXH0 + l) > LO0 {
+    if get(k.ux, UXH0 + l) > LO0 && get(k.ux, UXH0 + l) <= EX0 {
       k.ux = set(k.ux, UXH0 + l, 0);
       ul_set(&mut k, l, 1, UX_PATH + 1);
     }

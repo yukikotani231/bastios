@@ -356,7 +356,7 @@ fn lx_symlink(k: &mut Kernel, pid: u64, tva: u64, dirfd: u64, path: u64) -> u64
   }
   if !vfs_symlink(&mut k.fs, &mut k.mem, n, tl) {
     bfree(nb);
-    return ENOENT;                          // no such directory, or no room
+    return fs_err(&mut k, ENOENT);                          // no such directory, or no room
   }
   q = 0;
   while q < n
@@ -456,7 +456,7 @@ fn lx_hardlink(k: &mut Kernel, pid: u64, odir: u64, opath: u64, ndir: u64, npath
     return EPERM;
   }
   if r == LINK_FULL {
-    return ENOSPC;
+    return fs_err(&mut k, ENOSPC);
   }
   return ENOENT;
 }

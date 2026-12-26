@@ -1997,6 +1997,56 @@ fn dir_resolved(k: &mut Kernel, pid: u64, h: u64) -> u64
   return perm_walk(&mut k, pid, r);
 }
 
+/// What a new mount of `kind` on the n-byte path in the transfer buffer
+/// shows, in src: for a cgroup or mqueue file system that is known only
+/// now; for others src keeps its sl bytes. The length, or NO_RESULT if
+/// there is no memory.
+fn ns_kind_source(k: &mut Kernel, pid: u64, kind: u64, n: u64, src: &mut Bytes, sl: u64) -> u64
+  requires kok(k) && pid < NPROC && n <= FNAME_MAX && blen(src) == PBUF && sl <= FNAME_MAX
+  ensures kok(k) && blen(src) == PBUF && (result == NO_RESULT || result <= FNAME_MAX)
+{
+  if kind == MK_CGROUP && !xfer_is(k.fs.xfer, 0, n, "sys/fs/cgroup") {
+    // The host's tree, which a process in a cgroup namespace sees from the
+    // root of that namespace (src/lxcgroup.bastio): a container's cgroupfs.
+    let cgp = "sys/fs/cgroup";
+    let mut i = 0;
+    while i < 13 && i < slen(cgp)
+      invariant i <= 13 && blen(src) == PBUF && kok(k)
+    {
+      bset(&mut src, i, sget(cgp, i));
+      i = i + 1;
+    }
+    return 13;
+  }
+  if kind == MK_MQUEUE {
+    // The queues of the caller's IPC namespace (src/lxmq.bastio).
+    let dn = mq_fs_mount(&mut k, pid);
+    if dn == NO_RESULT {
+      return NO_RESULT;
+    }
+    let mut i = 0;
+    while i < dn
+      invariant i <= dn && dn <= 18 && blen(src) == PBUF && kok(k)
+    {
+      bset(&mut src, i, bget(k.fs.xfer, i));
+      i = i + 1;
+    }
+    return dn;
+  }
+  if kind == MK_CGROUP {
+    // Nothing behind it: the directory itself, as the file layer has it.
+    let mut i = 0;
+    while i < n
+      invariant i <= n && n <= FNAME_MAX && blen(src) == PBUF && kok(k)
+    {
+      bset(&mut src, i, bget(k.fs.xfer, i));
+      i = i + 1;
+    }
+    return n;
+  }
+  return sl;
+}
+
 /// ns_mount with the target relative to directory descriptor tdfd, and a
 /// bind's source either at user address source or, if presrc is not
 /// NO_RESULT, already in the first presrc bytes of the transfer buffer (as
@@ -2117,43 +2167,10 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
     }
     return EISDIR;                          // a file onto a directory
   }
-  if kind == MK_CGROUP && !xfer_is(k.fs.xfer, 0, n, "sys/fs/cgroup") {
-    // The host's tree, which a process in a cgroup namespace sees from the
-    // root of that namespace (src/lxcgroup.bastio): a container's cgroupfs.
-    let cgp = "sys/fs/cgroup";
-    let mut i = 0;
-    while i < 13 && i < slen(cgp)
-      invariant i <= 13 && blen(src) == PBUF && kok(k)
-    {
-      bset(&mut src, i, sget(cgp, i));
-      i = i + 1;
-    }
-    sl = 13;
-  } else if kind == MK_MQUEUE {
-    // The queues of the caller's IPC namespace (src/lxmq.bastio).
-    let dn = mq_fs_mount(&mut k, pid);
-    if dn == NO_RESULT {
-      bfree(src);
-      return ENOMEM;
-    }
-    let mut i = 0;
-    while i < dn
-      invariant i <= dn && dn <= 18 && blen(src) == PBUF && kok(k)
-    {
-      bset(&mut src, i, bget(k.fs.xfer, i));
-      i = i + 1;
-    }
-    sl = dn;
-  } else if kind == MK_CGROUP {
-    // Nothing behind it: the directory itself, as the file layer has it.
-    let mut i = 0;
-    while i < n
-      invariant i <= n && n <= FNAME_MAX && blen(src) == PBUF && kok(k)
-    {
-      bset(&mut src, i, bget(k.fs.xfer, i));
-      i = i + 1;
-    }
-    sl = n;
+  sl = ns_kind_source(&mut k, pid, kind, n, &mut src, sl);
+  if sl == NO_RESULT {
+    bfree(src);
+    return ENOMEM;
   }
   assert kok(k) && blen(src) == PBUF && sl <= 4095;
   let mut mf = kind;
@@ -2295,6 +2312,71 @@ fn ns_tmpfs(k: &mut Kernel, pid: u64, n: u64, ro: bool) -> u64
   }
   mp_attach(&mut k, ns, x);
   return 0;
+}
+
+/// An ext4 mount on a directory of the disk (see ns_tmpfs): on a new
+/// directory in memory, which is mounted over the target as a bind.
+fn ns_ext(k: &mut Kernel, pid: u64, n: u64, src: u64, flags: u64) -> u64
+  requires kok(k) && pid < NPROC && n <= FNAME_MAX
+  ensures kok(k)
+{
+  k.sys = set(k.sys, SYS_MNTSZ, 0);
+  let r = ns_tmpfs(&mut k, pid, n, false);
+  if r != 0 {
+    return r;
+  }
+  let e = ns_at(k, ns_of(k, pid));
+  let i = ns_own_dir(&mut k, e);
+  let mut x = ENOENT;
+  if i < NFILES {
+    x = ext_mount(&mut k, src, i, flags);
+  }
+  if x != 0 {
+    ns_umount(&mut k, pid);
+    ns_reap(&mut k);
+  }
+  return x;
+}
+
+/// The in-memory directory node made for mount e (MT_OWN), or NFILES.
+fn ns_own_dir(k: &mut Kernel, e: u64) -> u64
+  requires kok(k)
+  ensures kok(k) && result <= NFILES
+{
+  if e >= MT_N || me_get(k, e, ME_FLAGS) / MT_OWN % 2 == 0 {
+    return NFILES;
+  }
+  let sl = me_slen(k, e);
+  let at = me_key(e) + MS_ROW;
+  let mut i = 0;
+  while i < sl
+    invariant i <= sl && sl <= MNT_MAX && at + MS_ROW <= MSTR_LEN && kok(k)
+  {
+    bset(&mut k.fs.xfer, i, bget(k.mstr, at + i));
+    i = i + 1;
+  }
+  let d = ram_find(&mut k.fs.ram, k.fs.rix, k.fs.rhi, k.fs.xfer, sl);
+  if d >= NFILES {
+    return NFILES;
+  }
+  return d;
+}
+
+/// The ext4 mount that the path of the last lookup is the mount point of
+/// in the caller's namespace (ns_ext made it), or XM_N.
+fn ns_ext_at(k: &mut Kernel, pid: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k) && result <= XM_N
+{
+  if k.fs.ex.on == 0 {
+    return XM_N;
+  }
+  let e = ns_at(k, ns_of(k, pid));
+  let i = ns_own_dir(&mut k, e);
+  if i >= NFILES {
+    return XM_N;
+  }
+  return ex_mount_on(k.fs, i);
 }
 
 /// MS_REMOUNT with MS_BIND: makes the latest mount at the target read-only
@@ -2861,9 +2943,9 @@ fn is_ns_call(n: u64) -> bool {
 /// o[a..], one "SOURCE /PATH TYPE rw 0 0" line each (with mi, " shared:N
 /// master:M unbindable" follow the "0 0": the optional fields of
 /// /proc/PID/mountinfo). Returns where the text ends.
-fn ns_mounts_text(k: &Kernel, p: u64, o: &mut Bytes, a: u64, mi: bool) -> u64
+fn ns_mounts_text(k: &mut Kernel, p: u64, o: &mut Bytes, a: u64, mi: bool) -> u64
   requires kok(k) && p < NPROC && a <= PROC_OUT && blen(o) == PROC_OUT
-  ensures result <= PROC_OUT && blen(o) == PROC_OUT
+  ensures kok(k) && result <= PROC_OUT && blen(o) == PROC_OUT
 {
   let ns = ns_of(k, p);
   let rl = root_len(k, p);
@@ -2892,6 +2974,7 @@ fn ns_mounts_text(k: &Kernel, p: u64, o: &mut Bytes, a: u64, mi: bool) -> u64
         let kind = me_get(k, e, ME_FLAGS) % MT_RO;
         let mut src = "none";
         let mut ty = "none";
+        let mut em_ro = false;
         if kind == MK_BIND && me_get(k, e, ME_FLAGS) / MT_OWN % 2 == 1 {
           src = "tmpfs";
           ty = "tmpfs";                     // a tmpfs of the namespace (ns_tmpfs)
@@ -2920,7 +3003,16 @@ fn ns_mounts_text(k: &Kernel, p: u64, o: &mut Bytes, a: u64, mi: bool) -> u64
           src = "nsfs";
           ty = "nsfs";
         }
-        w = put_s(&mut o, w, src);
+        let em = ns_ext_of(&mut k, e);
+        if em < XM_N {
+          ty = "ext4";
+          w = ext_src_text(k, em, &mut o, w);
+          if xm_get(k.fs, em, XM_RO) != 0 {
+            em_ro = true;
+          }
+        } else {
+          w = put_s(&mut o, w, src);
+        }
         w = put_s(&mut o, w, " /");
         let mut j = rl;
         if rl > 0 && kl > rl {
@@ -2935,7 +3027,7 @@ fn ns_mounts_text(k: &Kernel, p: u64, o: &mut Bytes, a: u64, mi: bool) -> u64
         w = put_c(&mut o, w, 32);
         w = put_s(&mut o, w, ty);
         let st = me_stflags(k, e);
-        if st % 2 == 1 {
+        if st % 2 == 1 || em_ro {
           w = put_s(&mut o, w, " ro");
         } else {
           w = put_s(&mut o, w, " rw");
@@ -2968,6 +3060,51 @@ fn ns_mounts_text(k: &Kernel, p: u64, o: &mut Bytes, a: u64, mi: bool) -> u64
     e = e + 1;
   }
   return w;
+}
+
+/// The ext4 mount on the directory made for mount e, or XM_N.
+fn ns_ext_of(k: &mut Kernel, e: u64) -> u64
+  requires kok(k)
+  ensures kok(k) && result <= XM_N
+{
+  if k.fs.ex.on == 0 {
+    return XM_N;
+  }
+  let i = ns_own_dir(&mut k, e);
+  if i >= NFILES {
+    return XM_N;
+  }
+  return ex_mount_on(k.fs, i);
+}
+
+/// What /proc/mounts calls the device of ext4 mount m: "/dev/loopN",
+/// "/dev/sdaN", or "ext4" for an image mounted from its file.
+fn ext_src_text(k: &Kernel, m: u64, o: &mut Bytes, a: u64) -> u64
+  requires kok(k) && a <= PROC_OUT && blen(o) == PROC_OUT
+  ensures result <= PROC_OUT && blen(o) == PROC_OUT
+{
+  let src = xm_get(k.fs, m, XM_SRC);
+  if src < HFILES {
+    return put_s(&mut o, a, "ext4");
+  }
+  let d = src - HFILES;
+  if is_loop(d) {
+    let w = put_s(&mut o, a, "/dev/loop");
+    return put_n(&mut o, w, d - DEV_LOOP);
+  }
+  let w = put_s(&mut o, a, "/dev/sda");
+  if is_sd(d) && d != DEV_SD {
+    return put_n(&mut o, w, d - DEV_SD);
+  }
+  return w;
+}
+
+/// Is the in-memory directory whose name is the first n bytes of x one
+/// that ns_tmpfs made? /proc/mounts shows its mount where it is, not there.
+fn tmpfs_made(x: &Bytes, n: u64) -> bool
+  requires n <= blen(x)
+{
+  return n == 27 && bytes_span_eq_str(x, 0, 11, "tmp/.tmpfs-");
 }
 
 /// The optional fields of mountinfo for mount e: " shared:N", " master:M",

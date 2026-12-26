@@ -516,7 +516,7 @@ fn lx_fallocate(k: &mut Kernel, pid: u64, fd: u64, mode: u64, off: u64, len: u64
     return 0;
   }
   if !vfs_truncate(&mut k.fs, &mut k.mem, d.x, off + len) {
-    return EFBIG;                           // read-only, or the file or disk is full
+    return fs_err(&mut k, EFBIG);                           // read-only, or the file or disk is full
   }
   return 0;
 }

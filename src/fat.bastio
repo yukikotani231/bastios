@@ -1,5 +1,4 @@
-// Reading FAT16 and FAT32 (the same design as src/ext4.bastio, see
-// docs/design/ext4-readonly.md). A FAT image in an in-memory file is read
+// Reading FAT16 and FAT32. A FAT image in an in-memory file is read
 // once, at mount: its directories and files become ordinary in-memory nodes
 // below the mount point (fat_import), and the mount is read-only. Nothing
 // is written back and the image is not kept open.
@@ -21,6 +20,11 @@
 // checks. What is not: that the tree shown is the one Windows or Linux
 // would show.
 import "ext4.bastio";
+
+const EX_LONG: u64 = 4;               // a path over FNAME_MAX bytes (EX_*: src/ext4.bastio has the others)
+const EX_BIG: u64 = 5;                // a file over FILE_MAX bytes
+const EX_DEPTH: u64 = 100;            // directories open at once (a path has at most FNAME_MAX / 2 parts)
+const EX_ITER: u64 = 16777216;        // directory entries one mount reads, at most
 
 const FT_FR: u64 = 4;                  // words of a directory frame: cluster (0: FAT16's root, 1: ended), position, path length, clusters passed
 const FT_END: u64 = 1;                 // a frame's cluster once the directory has ended
@@ -389,6 +393,50 @@ fn fat_stamp(v: &mut Vfs, n: u64, perm: u64, mtime: u64)
   }
 }
 
+/// Loads the path pb[0..n] into the transfer buffer.
+fn fat_load(v: &mut Vfs, pb: &Bytes, n: u64)
+  requires vfs_ok(v) && n <= blen(pb) && n <= XFER
+  ensures vfs_ok(v)
+{
+  bcopy(&mut v.xfer, 0, pb, 0, n);
+}
+
+/// Takes node i for a moment to run `file_write` of the first m bytes of
+/// the transfer buffer at offset `at`. False if it is not there or the
+/// write is short.
+fn fat_put(v: &mut Vfs, mem: &mut Mem, i: u64, at: u64, m: u64) -> bool
+  requires vfs_ok(v) && mem_ok(mem) && i < NFILES && m <= XFER
+  ensures vfs_ok(v) && mem_ok(mem)
+{
+  let mut ok = false;
+  match take_node(&mut v.ram, i) {
+    Node::Free => {},
+    Node::File(f) => {
+      let mut g = f;
+      ok = file_write(&mut g, &mut mem, at, v.xfer, m) == m;
+      put_node(&mut v.ram, i, Node::File(g));
+    },
+  }
+  return ok;
+}
+
+/// Sets the size of in-memory node i (growing reads as zeros).
+fn fat_size(v: &mut Vfs, mem: &mut Mem, i: u64, size: u64) -> bool
+  requires vfs_ok(v) && mem_ok(mem) && i < NFILES
+  ensures vfs_ok(v) && mem_ok(mem)
+{
+  let mut ok = false;
+  match take_node(&mut v.ram, i) {
+    Node::Free => {},
+    Node::File(f) => {
+      let mut g = f;
+      ok = file_resize(&mut g, &mut mem, size);
+      put_node(&mut v.ram, i, Node::File(g));
+    },
+  }
+  return ok;
+}
+
 /// Copies the file of `size` bytes that starts at cluster c0 into in-memory
 /// node i, which is empty.
 fn fat_fill(v: &mut Vfs, mem: &mut Mem, t: Fat, c0: u64, size: u64, i: u64) -> u64
@@ -398,7 +446,7 @@ fn fat_fill(v: &mut Vfs, mem: &mut Mem, t: Fat, c0: u64, size: u64, i: u64) -> u
   if size == 0 {
     return EX_OK;
   }
-  if size > FILE_MAX || !ex_size(&mut v, &mut mem, i, size) {
+  if size > FILE_MAX || !fat_size(&mut v, &mut mem, i, size) {
     return EX_BIG;
   }
   if c0 < 2 || c0 > t.clusters + 1 {
@@ -425,7 +473,7 @@ fn fat_fill(v: &mut Vfs, mem: &mut Mem, t: Fat, c0: u64, size: u64, i: u64) -> u
       if !fat_rd(&mut v, t, base + (at - pos), m) {
         err = EX_BAD;
       } else {
-        if !ex_put(&mut v, &mut mem, i, at, m) {
+        if !fat_put(&mut v, &mut mem, i, at, m) {
           err = EX_MEM;
         }
         at = at + m;
@@ -474,7 +522,7 @@ fn fat_child(v: &mut Vfs, mem: &mut Mem, t: Fat, pb: &mut Bytes, plen: u64, sp: 
   if clen <= plen + 1 || clen > FNAME_MAX {
     return FStep { err: EX_OK, sp: sp };            // no name
   }
-  ex_load(&mut v, pb, clen);
+  fat_load(&mut v, pb, clen);
   if ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, clen) < NFILES {
     return FStep { err: EX_OK, sp: sp };            // a name twice: the first is shown
   }
@@ -507,7 +555,7 @@ fn fat_child(v: &mut Vfs, mem: &mut Mem, t: Fat, pb: &mut Bytes, plen: u64, sp: 
   if attr & 1 != 0 {
     perm = 365;                                     // 0555
   }
-  ex_load(&mut v, pb, clen);
+  fat_load(&mut v, pb, clen);
   fat_stamp(&mut v, clen, perm, mtime);
   if c0 < 2 || c0 > t.clusters + 1 {
     return FStep { err: EX_OK, sp: sp };            // an empty directory with no clusters

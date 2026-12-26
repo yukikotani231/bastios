@@ -26,6 +26,7 @@ import "pages.bastio";
 import "ramfs.bastio";
 import "diskfs.bastio";
 import "pcache.bastio";
+import "ext4w.bastio";
 
 const NFD: u64 = 64;                  // rows a process's native calls and the kernel's own opens use
 const FD_POOL: u64 = 4096;            // rows first in the table, for the files Linux descriptors name: any process may take any (OFD_N)
@@ -56,6 +57,7 @@ const FD_MODE: u64 = 3;               // O_READ | O_WRITE | O_APPEND
 const FS_RAM: u64 = 1;
 const FS_DISK: u64 = 2;
 const FS_LO: u64 = 3;                 // the disk image mounted on a loop device
+const FS_EXT: u64 = 4;                // the ext4 file systems (src/extfs.bastio): the node is a row of their inode table
 const DISK_PREFIX: u64 = 5;           // "disk/"
 
 // Open flags (the system call ABI).
@@ -69,7 +71,7 @@ const NO_FD: u64 = 18446744073709551615;
 const VFS_MISS: u64 = 18446744073709551614;     // the disk has not caught up: sleep, then try again
 
 // File handles: in-memory nodes, then the disk's entries, then those of
-// the loop mount. Directory handles besides the nodes (vfs_dir_lookup,
+// the loop mount, then the ext4 mounts' inodes. Directory handles besides the nodes (vfs_dir_lookup,
 // vfs_readdir) come after them.
 /// File times are the wall clock rounded down to this many nanoseconds (a
 /// quarter of a second), the way Linux stamps files with its coarse clock:
@@ -81,17 +83,18 @@ const VFS_MISS: u64 = 18446744073709551614;     // the disk has not caught up: s
 const FS_TICK_NS: u64 = 100000000;
 
 const LO0: u64 = NFILES + DSLOTS;     // the loop mount's entry e is LO0 + e
-const HFILES: u64 = NFILES + 2 * DSLOTS;   // every file handle is below this
-const NOPEN: u64 = HFILES;           // the files nopen counts (slot NOPEN, past them, is where any other (fs, node) would go: never stored)
+const EX0: u64 = NFILES + 2 * DSLOTS; // row e of the ext4 mounts' inode table is EX0 + e
+const HFILES: u64 = EX0 + XR_N;       // every file handle is below this
+const NOPEN: u64 = EX0;              // the files nopen counts (slot NOPEN, past them, is where any other (fs, node) would go: never stored); an ext4 inode's count is in its row (ex_pin)
 const NOPEN_START: u64 = NFILES;      // what nopen starts with (NFILES: the in-memory nodes); it doubles as disk entries are opened
 
 spec fn nopen_ok(n: &Buf) -> bool {
   len(n) >= NFILES && len(n) <= NOPEN
 }
 
-const VDIR_ROOT: u64 = NFILES + 2 * DSLOTS;  // the top directory
-const VDIR_DISK: u64 = NFILES + 2 * DSLOTS + 1;  // "disk"
-const VDIR_LO: u64 = NFILES + 2 * DSLOTS + 2;    // the loop mount's top directory
+const VDIR_ROOT: u64 = HFILES;       // the top directory
+const VDIR_DISK: u64 = HFILES + 1;   // "disk"
+const VDIR_LO: u64 = HFILES + 2;     // the loop mount's top directory
 const NAMEBUF: u64 = 4096;            // holds any in-memory node's name
 const MNT_N: u64 = 64;                // tmpfs mounts at once
 const MNT_LEN: u64 = 386;             // MNT_N * 2: per mount, its directory node + 1 (0: free) and 1 if read-only; then QBASE: the size limits (below)
@@ -121,6 +124,7 @@ struct Vfs {
   lo_size: u64,         // that file's size at the mount
   lo_dev: u64,          // the loop device's number
   lo_ro: bool,          // mounted read-only
+  ex: ExtFs,            // the ext4 mounts (src/ext4.bastio, src/extfs.bastio)
   pc: PCache,           // file pages that MAP_SHARED mappings share (src/pcache.bastio)
   rix: Buf,             // the name index of ram (src/ramfs.bastio)
   rhi: u64,             // every in-memory file is in a node below this (ram_find looks no further); only grows
@@ -131,7 +135,7 @@ struct Vfs {
 
 spec fn vfs_ok(v: &Vfs) -> bool {
   nodes_ok(v.ram) && rix_ok(v.rix) && v.rhi <= NFILES && v.pool_hi <= FD_POOL && len(v.ftab) <= FTAB_LEN && len(v.holds) == HOLD_LEN && blen(v.xfer) == XBUF && blen(v.zeros) == ZEROS && disk_ok(v.disk) && blen(v.name) == NAMEBUF && len(v.mnt) == MNT_LEN && v.mnt_hi <= MNT_N && nopen_ok(v.nopen)
-    && disk_ok(v.lo) && blen(v.lname) == NAMEBUF && pc_ok(v.pc) && v.nat_hi <= FD_ROWS
+    && disk_ok(v.lo) && blen(v.lname) == NAMEBUF && pc_ok(v.pc) && v.nat_hi <= FD_ROWS && ex_ok(v.ex)
 }
 
 fn vfs_new(disk: DiskFs) -> Vfs
@@ -139,7 +143,7 @@ fn vfs_new(disk: DiskFs) -> Vfs
   ensures vfs_ok(result)
 {
   return Vfs { ram: ram_new(), ftab: alloc(FTAB_START), holds: alloc(HOLD_LEN), xfer: balloc(XBUF), zeros: balloc(ZEROS), disk: disk, name: balloc(NAMEBUF), mnt: alloc(MNT_LEN), mnt_hi: 0, now: 0,
-    lo: disk_mount(Blk::Loop(loopdev_new(vec_new[Slot](), 0)), DM_WHOLE, NC_STD), lname: balloc(NAMEBUF), lo_at: 0, lo_file: NFILES, lo_size: 0, lo_dev: 0, lo_ro: false, pc: pc_new(), nopen: alloc(NOPEN_START), rix: alloc(KBASE + KB), rhi: 0, pool_hi: 0, nat_hi: 0 };
+    lo: disk_mount(Blk::Loop(loopdev_new(vec_new[Slot](), 0)), DM_WHOLE, NC_STD), lname: balloc(NAMEBUF), lo_at: 0, lo_file: NFILES, lo_size: 0, lo_dev: 0, lo_ro: false, ex: ex_new(), pc: pc_new(), nopen: alloc(NOPEN_START), rix: alloc(KBASE + KB), rhi: 0, pool_hi: 0, nat_hi: 0 };
 }
 
 /// ram_create of the name in the transfer buffer, noting the node in `rhi`
@@ -217,6 +221,7 @@ fn vfs_free(v: Vfs, mem: &mut Mem) -> VfsDevs
   bfree(v.name);
   bfree(v.lname);
   free(v.mnt);
+  ex_free(v.ex);
   pc_free(v.pc, &mut mem);
   return VfsDevs { disk: disk_unmount(v.disk), lo: disk_unmount(v.lo) };
 }
@@ -439,6 +444,7 @@ fn vfs_open(v: &mut Vfs, mem: &mut Mem, base: u64, rows: u64, flags: u64, n: u64
   ensures vfs_ok(v) && mem_ok(mem)
   ensures result < rows || result == NO_FD
 {
+  v.ex.why = 0;
   let fd = open_row(&mut v, &mut mem, base, rows, flags, n);
   if fd < rows && flags / O_TRUNC % 2 == 1 && flags / O_WRITE % 2 == 1 {
     pc_resize(&mut v.pc, &mut mem, vfs_row_file(v, base + fd), 0);
@@ -486,6 +492,19 @@ fn open_row(v: &mut Vfs, mem: &mut Mem, base: u64, rows: u64, flags: u64, n: u64
     if !r {
       return NO_FD;
     }
+    return fd;
+  }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    let mk = path_ok(v, n);
+    let e = ex_open(&mut v, &mut mem, xa, n, flags, mk);
+    if e >= XR_N {
+      return NO_FD;
+    }
+    fset(&mut v.ftab, base + fd, FD_FS, FS_EXT);
+    fset(&mut v.ftab, base + fd, FD_NODE, e);
+    fset(&mut v.ftab, base + fd, FD_OFF, 0);
+    fset(&mut v.ftab, base + fd, FD_MODE, flags % (2 * O_APPEND));
     return fd;
   }
   let mut i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n);
@@ -622,6 +641,10 @@ fn vfs_close(v: &mut Vfs, mem: &mut Mem, row: u64) -> bool
     fset(&mut v.ftab, row, f, 0);
     f = f + 1;
   }
+  if fs == FS_EXT {
+    ex_unpin(&mut v, &mut mem, node);
+    return true;
+  }
   nopen_sub(&mut v.nopen, fs, node);
   node_settle(&mut v, &mut mem, fs, node, h);
   return true;
@@ -665,7 +688,8 @@ fn fs_handle(fs: u64, i: u64) -> u64
   return NFILES + i;
 }
 
-/// Holds file handle h (in memory or on the disk, not the loop mount)
+/// Holds file handle h (in memory, on the disk or on an ext4 mount, not the
+/// loop mount)
 /// open without a descriptor, as a running program holds the file it was
 /// started from (src/lazy.bastio): removing its name leaves it in place
 /// until vfs_unhold, so the handle never names another file meanwhile.
@@ -683,6 +707,9 @@ fn vfs_hold(v: &mut Vfs, h: u64) -> u64
   } else if h < NFILES + DSLOTS {
     fs = FS_DISK;
     node = h - NFILES;
+  } else if h >= EX0 && h < HFILES {
+    fs = FS_EXT;
+    node = h - EX0;
   } else {
     return HOLD_N;
   }
@@ -699,7 +726,11 @@ fn vfs_hold(v: &mut Vfs, h: u64) -> u64
     v.holds = set(v.holds, i * FD_STRIDE + FD_FS, fs);
     v.holds = set(v.holds, i * FD_STRIDE + FD_NODE, node);
     v.holds = set(v.holds, i * FD_STRIDE + FD_OFF, 1);   // its references
-    nopen_add(&mut v.nopen, fs, node);
+    if fs == FS_EXT {
+      ex_pin(&mut v, node);
+    } else {
+      nopen_add(&mut v.nopen, fs, node);
+    }
   }
   return i;
 }
@@ -733,6 +764,9 @@ fn vfs_hold_share(v: &mut Vfs, h: u64) -> u64
   } else if h < NFILES + DSLOTS {
     fs = FS_DISK;
     node = h - NFILES;
+  } else if h >= EX0 && h < HFILES {
+    fs = FS_EXT;
+    node = h - EX0;
   } else {
     return HOLD_N;
   }
@@ -766,6 +800,9 @@ fn vfs_held(v: &Vfs, i: u64) -> u64
   if fs == FS_DISK && node < DSLOTS {
     return NFILES + node;
   }
+  if fs == FS_EXT && node < XR_N {
+    return EX0 + node;
+  }
   return NO_FILE;
 }
 
@@ -789,6 +826,10 @@ fn vfs_unhold(v: &mut Vfs, mem: &mut Mem, i: u64)
   let node = get(v.holds, i * FD_STRIDE + FD_NODE);
   v.holds = set(v.holds, i * FD_STRIDE + FD_FS, 0);
   v.holds = set(v.holds, i * FD_STRIDE + FD_NODE, 0);
+  if fs == FS_EXT {
+    ex_unpin(&mut v, &mut mem, node);
+    return;
+  }
   nopen_sub(&mut v.nopen, fs, node);
   node_settle(&mut v, &mut mem, fs, node, h);
 }
@@ -830,17 +871,51 @@ fn vfs_read(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
     if c <= n {
       return c;
     }
+  } else if fget(v.ftab, row, FD_FS) == FS_EXT && node < XR_N && fget(v.ftab, row, FD_MODE) / O_READ % 2 == 1 {
+    on_disk = true;
+    let want = vfs_cached(&mut v, EX0 + node, off, n);
+    if want != 0 {
+      return want;
+    }
   }
   let r = read_row(&mut v, row, n);
   if r <= n {
     let f = vfs_row_file(v, row);
     pc_overlay(&mut v.pc, f, off, &mut v.xfer, r);
     if on_disk {
-      let eof = r < n || row_at_end(v, node, off, r);
+      let mut eof = r < n;
+      if !eof && f >= EX0 {
+        let size = vfs_size(&mut v, f);
+        eof = off >= size || n >= size - off;
+      } else if !eof {
+        eof = row_at_end(v, node, off, r);
+      }
       pc_fill(&mut v.pc, &mut mem, f, off, v.xfer, r, eof);
     }
   }
   return r;
+}
+
+/// Reads up to n bytes of the file with handle f, on an ext4 mount, from
+/// offset off into the transfer buffer if the page cache has them all.
+/// Returns the count, 0 if it does not.
+fn vfs_cached(v: &mut Vfs, f: u64, off: u64, n: u64) -> u64
+  requires vfs_ok(v) && n <= XFER
+  ensures vfs_ok(v) && result <= n
+{
+  if !pc_on(v.pc) {
+    return 0;
+  }
+  let size = vfs_size(&mut v, f);
+  if size == NO_FILE || off >= size {
+    return 0;
+  }
+  let want = smaller(size - off, n);
+  if !pc_have(&mut v.pc, f, off, want) {
+    return 0;
+  }
+  pc_overlay(&mut v.pc, f, off, &mut v.xfer, want);
+  return want;
 }
 
 /// Whether the n bytes from offset off on are the last of disk file `node`.
@@ -882,6 +957,9 @@ fn read_row(v: &mut Vfs, row: u64, n: u64) -> u64
     }
     return r;
   }
+  if fs == FS_EXT {
+    return ex_read(&mut v, i, fget(v.ftab, row, FD_OFF), n);
+  }
   if fs != FS_RAM || i >= NFILES {
     return NO_FD;
   }
@@ -900,6 +978,7 @@ fn vfs_write(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
   ensures vfs_ok(v) && mem_ok(mem)
   ensures result <= n || result == NO_FD || result == VFS_MISS
 {
+  v.ex.why = 0;
   let f = vfs_row_file(v, row);
   let mut was = NO_FILE;
   if pc_any(v.pc, f) {
@@ -912,7 +991,10 @@ fn vfs_write(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
       pc_zero_tail(&mut v.pc, f, was);
     }
     pc_wrote(&mut v.pc, f, end - w, v.xfer, w);
-    if fget(v.ftab, row, FD_FS) == FS_DISK {
+    if fget(v.ftab, row, FD_FS) == FS_EXT {
+      let size = vfs_size(&mut v, f);
+      pc_fill(&mut v.pc, &mut mem, f, end - w, v.xfer, w, size == end);
+    } else if fget(v.ftab, row, FD_FS) == FS_DISK {
       // The pages this write filled whole are what a reader of the file, or
       // a mapping of it, wants next: cache them (as a read does) instead of
       // reading them back from the disk. So is a last page only partly
@@ -963,6 +1045,15 @@ fn write_row(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
     vfs_advance(&mut v, row, off, w);
     return w;
   }
+  if fget(v.ftab, row, FD_FS) == FS_EXT {
+    let mut off = fget(v.ftab, row, FD_OFF);
+    if fget(v.ftab, row, FD_MODE) / O_APPEND % 2 == 1 {
+      off = ex_size(&mut v, i);
+    }
+    let w = ex_write(&mut v, i, off, n);
+    vfs_advance(&mut v, row, off, w);
+    return w;
+  }
   if fget(v.ftab, row, FD_FS) != FS_RAM || i >= NFILES || i == v.lo_file {
     return NO_FD;
   }
@@ -1005,6 +1096,7 @@ fn vfs_truncate(v: &mut Vfs, mem: &mut Mem, row: u64, size_to: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem) && row < FD_ROWS
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   let f = vfs_row_file(v, row);
   let mut was = NO_FILE;
   if pc_any(v.pc, f) {
@@ -1041,6 +1133,9 @@ fn truncate_row(v: &mut Vfs, mem: &mut Mem, row: u64, size_to: u64) -> bool
     let ok = disk_resize(&mut v.lo, i, size_to, v.now);
     lo_settle(&mut v);
     return ok;
+  }
+  if fget(v.ftab, row, FD_FS) == FS_EXT {
+    return ex_resize(&mut v, i, size_to);
   }
   if fget(v.ftab, row, FD_FS) != FS_RAM || i >= NFILES || i == v.lo_file {
     return false;
@@ -1098,6 +1193,7 @@ fn vfs_unlink(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem) && n <= XBUF
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   if on_disk(v, n) {
     return dk_unlink(&mut v.disk, v.nopen, v.xfer, DISK_PREFIX, n, FS_DISK);
   }
@@ -1106,6 +1202,10 @@ fn vfs_unlink(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
     let ok = dk_unlink(&mut v.lo, v.nopen, v.xfer, lp, n, FS_LO);
     lo_settle(&mut v);
     return ok;
+  }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    return ex_remove(&mut v, &mut mem, xa, n, false);
   }
   let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n);
   if i >= NFILES || ram_is_dir(&mut v.ram, i) {
@@ -1209,6 +1309,10 @@ fn vfs_find(v: &mut Vfs, n: u64) -> u64
     }
     return LO0 + d;
   }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    return ex_lookup(&mut v, xa, n);
+  }
   let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n);
   if i >= NFILES {
     return NO_FILE;
@@ -1237,8 +1341,8 @@ fn vfs_target(v: &mut Vfs, f: u64) -> u64
   requires vfs_ok(v)
   ensures vfs_ok(v)
   ensures f < NFILES + DSLOTS ==> result < NFILES + DSLOTS
-  ensures f >= LO0 && f < HFILES ==> result >= LO0 && result < HFILES
-  ensures f >= HFILES ==> result == f
+  ensures f >= LO0 && f < EX0 ==> result >= LO0 && result < EX0
+  ensures f >= EX0 ==> result == f
 {
   if f < NFILES {
     if !ram_has_links(v.rix) {
@@ -1255,7 +1359,7 @@ fn vfs_target(v: &mut Vfs, f: u64) -> u64
     if t < DSLOTS {
       return NFILES + t;
     }
-  } else if f < HFILES {
+  } else if f < EX0 {
     let t = disk_link_of(v.lo, f - LO0);
     if t < DSLOTS {
       return LO0 + t;
@@ -1279,8 +1383,11 @@ fn vfs_nlink(v: &mut Vfs, f: u64) -> u64
   if t < NFILES + DSLOTS {
     return 1 + disk_links(v.disk, t - NFILES);
   }
-  if t < HFILES {
+  if t < EX0 {
     return 1 + disk_links(v.lo, t - LO0);
+  }
+  if t < HFILES {
+    return ex_nlink(&mut v, t - EX0);
   }
   return 1;
 }
@@ -1301,12 +1408,15 @@ fn vfs_size(v: &mut Vfs, f0: u64) -> u64
     }
     return s;
   }
-  if f < HFILES {
+  if f < EX0 {
     let s = disk_size(v.lo, f - LO0);
     if s == NO_DISK_FILE {
       return NO_FILE;
     }
     return s;
+  }
+  if f < HFILES {
+    return ex_size(&mut v, f - EX0);
   }
   return NO_FILE;
 }
@@ -1326,6 +1436,11 @@ fn vfs_read_at(v: &mut Vfs, f0: u64, off: u64, n: u64) -> u64
       let c = pc_answer(&mut v, f - NFILES, f, off, n);
       if c <= n {
         return c;
+      }
+    } else if f >= EX0 && f < HFILES {
+      let want = vfs_cached(&mut v, f, off, n);
+      if want != 0 {
+        return want;
       }
     }
   }
@@ -1405,6 +1520,9 @@ fn read_at(v: &mut Vfs, f0: u64, off: u64, n: u64) -> u64
   if f >= HFILES {
     return NO_FD;
   }
+  if f >= EX0 {
+    return ex_read(&mut v, f - EX0, off, n);
+  }
   if f >= LO0 {
     let r = disk_read_wait(&mut v.lo, f - LO0, off, &mut v.xfer, n);
     if r == NO_DISK_FILE {
@@ -1463,6 +1581,9 @@ fn vfs_dirent(v: &mut Vfs, i: u64) -> u64
 {
   if i >= HFILES {
     return NO_FILE;
+  }
+  if i >= EX0 {
+    return ex_dirent(&mut v, i - EX0);
   }
   if i >= LO0 {
     return lo_dirent(&mut v, i - LO0);
@@ -1675,6 +1796,10 @@ fn parent_ok(v: &mut Vfs, n: u64) -> bool
     let d = disk_find(v.lo, v.xfer, lp, k - lp);
     return d < DSLOTS && dent_dir(v.lo, d);
   }
+  let xa = ex_at(&mut v, k);
+  if xa.m < XM_N {
+    return ex_dir_there(&mut v, xa, k);
+  }
   let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, k);
   return i < NFILES && ram_is_dir(&mut v.ram, i);
 }
@@ -1685,6 +1810,7 @@ fn vfs_mkdir(v: &mut Vfs, n: u64) -> bool
   requires vfs_ok(v) && n <= XBUF
   ensures vfs_ok(v)
 {
+  v.ex.why = 0;
   if !path_ok(v, n) || !parent_ok(&mut v, n) {
     return false;
   }
@@ -1703,6 +1829,10 @@ fn vfs_mkdir(v: &mut Vfs, n: u64) -> bool
     lo_settle(&mut v);
     return ok;
   }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    return ex_make_row(&mut v, xa, n, XT_DIR + 493, 0, 0, 0) < XR_N;
+  }
   if ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n) < NFILES {
     return false;
   }
@@ -1715,6 +1845,7 @@ fn vfs_rmdir(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem) && n <= XBUF
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   if on_disk(v, n) {
     let d = disk_find(v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX);
     if d >= DSLOTS || !dent_dir(v.disk, d) || disk_has_children(v.disk, d) {
@@ -1731,6 +1862,10 @@ fn vfs_rmdir(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
     let ok = disk_remove(&mut v.lo, d);
     lo_settle(&mut v);
     return ok;
+  }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    return ex_remove(&mut v, &mut mem, xa, n, true);   // (not the mount's own directory)
   }
   let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n);
   if i >= NFILES || !ram_is_dir(&mut v.ram, i) {
@@ -1755,8 +1890,11 @@ fn vfs_is_dir(v: &mut Vfs, f0: u64) -> bool
   if f < NFILES + DSLOTS {
     return dent_dir(v.disk, f - NFILES);
   }
-  if f < HFILES {
+  if f < EX0 {
     return dent_dir(v.lo, f - LO0);
+  }
+  if f < HFILES {
+    return ex_is_dir(&mut v, f - EX0);
   }
   return f == VDIR_ROOT || f == VDIR_DISK || f == VDIR_LO;
 }
@@ -1910,6 +2048,9 @@ fn vfs_readdir(v: &mut Vfs, d: u64, i: u64) -> u64
     }
     return dk_readdir(v.disk, &mut v.xfer, p, i);
   }
+  if d >= EX0 && d < HFILES {
+    return ex_readdir(&mut v, d - EX0, i);
+  }
   if d == VDIR_LO || d < HFILES {
     let mut p = DTOP;
     if d < HFILES {
@@ -1949,6 +2090,13 @@ fn vfs_skip(v: &mut Vfs, d: u64, i: u64) -> u64
   requires vfs_ok(v) && i < 0x100000000
   ensures vfs_ok(v) && result >= i && result <= i + DSLOTS
 {
+  if d >= EX0 && d < HFILES {
+    let it = ex_item(&mut v, d - EX0, i);
+    if it.end || it.pos - i > DSLOTS {
+      return i;
+    }
+    return it.pos;
+  }
   let mut dk = d;
   let mut lo = false;
   if d == VDIR_DISK || (d >= NFILES && d < NFILES + DSLOTS) {
@@ -1959,7 +2107,7 @@ fn vfs_skip(v: &mut Vfs, d: u64, i: u64) -> u64
       }
       dk = d - NFILES;
     }
-  } else if d == VDIR_LO || (d >= LO0 && d < HFILES) {
+  } else if d == VDIR_LO || (d >= LO0 && d < EX0) {
     lo = true;
     dk = DTOP;
     if d != VDIR_LO {
@@ -2005,9 +2153,14 @@ fn dk_readdir(d: &DiskFs, x: &mut Bytes, p: u64, i: u64) -> u64
 
 /// The handle of entry i of directory d, when vfs_readdir(v, d, i) found
 /// one (returned more than 0).
-fn vfs_child(d: u64, i: u64) -> u64
+fn vfs_child(v: &mut Vfs, d: u64, i: u64) -> u64
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
   ensures result < HFILES || result == NO_FILE || result == VDIR_DISK
 {
+  if d >= EX0 && d < HFILES {
+    return ex_child(&mut v, d - EX0, i);
+  }
   if d == VDIR_ROOT && i == NFILES {
     return VDIR_DISK;
   }
@@ -2020,7 +2173,7 @@ fn vfs_child(d: u64, i: u64) -> u64
   if i >= DSLOTS {
     return NO_FILE;
   }
-  if d == VDIR_LO || (d >= LO0 && d < HFILES) {
+  if d == VDIR_LO || (d >= LO0 && d < EX0) {
     return LO0 + i;
   }
   return NFILES + i;
@@ -2028,7 +2181,8 @@ fn vfs_child(d: u64, i: u64) -> u64
 
 /// Renames the file or directory named by the first n bytes of the
 /// transfer buffer to the next m bytes. Both names must be on the same
-/// file system, the new one free (or, if `over`, a file on the disk, which
+/// file system, the new one free (or, if `over`, a file on the disk, or
+/// anything of the same kind on an ext4 mount, which
 /// is replaced) and its directory existing, and a
 /// directory cannot move into itself. Descriptors stay open on the file.
 /// On the disk this is one sector write, so a power cut leaves either
@@ -2037,8 +2191,13 @@ fn vfs_rename(v: &mut Vfs, n: u64, m: u64, over: bool) -> bool
   requires vfs_ok(v) && n <= XBUF && m <= XBUF - n
   ensures vfs_ok(v)
 {
+  v.ex.why = 0;
   if n == 0 || m == 0 || n > FNAME_MAX || m > FNAME_MAX {
     return false;
+  }
+  let xt = ex_two(&mut v, n, m);
+  if xt.x.m < XM_N || xt.y.m < XM_N {
+    return xt.x.m == xt.y.m && ex_rename(&mut v, xt, n, m, over);
   }
   let src_disk = on_disk(v, n);
   let src_lo = lo_pfx(&mut v, n) != 0;
@@ -2165,6 +2324,9 @@ fn vfs_row_file(v: &Vfs, row: u64) -> u64
   if fs == FS_LO && node < DSLOTS {
     return LO0 + node;
   }
+  if fs == FS_EXT && node < XR_N {
+    return EX0 + node;
+  }
   return NO_FILE;
 }
 
@@ -2184,6 +2346,9 @@ fn vfs_meta(v: &mut Vfs, f0: u64) -> FMeta
       return FMeta { ok: false, mode: 0, mtime: 0, own: 0 };
     }
     return FMeta { ok: true, mode: disk_mode(v.disk, f - NFILES), mtime: disk_mtime(v.disk, f - NFILES), own: disk_owner(v.disk, f - NFILES) };
+  }
+  if f >= EX0 && f < HFILES {
+    return ex_stat(&mut v, f - EX0);
   }
   if f < HFILES {
     if !dent_used(v.lo, f - LO0) {
@@ -2208,13 +2373,16 @@ fn vfs_set_owner(v: &mut Vfs, f0: u64, uid: u64, gid: u64) -> bool
   if f < NFILES {
     return uid < 0x100000000 && gid < 0x100000000 && ram_set_owner(&mut v.ram, f, uid + gid * 0x100000000);
   }
+  if f >= EX0 && f < HFILES {
+    return ex_chattr(&mut v, f - EX0, XNONE, uid, gid, XNONE);
+  }
   if uid >= OWN_ID_MAX || gid >= OWN_ID_MAX {
     return false;
   }
   if f < NFILES + DSLOTS {
     return disk_set_owner(&mut v.disk, f - NFILES, uid, gid);
   }
-  if f < HFILES && !v.lo_ro {
+  if f < EX0 && !v.lo_ro {
     let ok = disk_set_owner(&mut v.lo, f - LO0, uid, gid);
     lo_settle(&mut v);
     return ok;
@@ -2230,6 +2398,17 @@ fn vfs_set_meta(v: &mut Vfs, f0: u64, mode: u64, mtime: u64) -> bool
   ensures vfs_ok(v)
 {
   let f = vfs_target(&mut v, f0);
+  if f >= EX0 && f < HFILES {
+    let mut perm = XNONE;
+    if mode < 4096 {
+      perm = mode;
+    }
+    let mut t = XNONE;
+    if mtime != NO_FILE {
+      t = mtime;
+    }
+    return ex_chattr(&mut v, f - EX0, perm, XNONE, XNONE, t);
+  }
   let mut m = 65536;
   if mode < 4096 {
     let cur = vfs_meta(&mut v, f);
@@ -2245,7 +2424,7 @@ fn vfs_set_meta(v: &mut Vfs, f0: u64, mode: u64, mtime: u64) -> bool
     }
     return disk_set_meta(&mut v.disk, f - NFILES, m, t);
   }
-  if f < HFILES && !v.lo_ro {
+  if f < EX0 && !v.lo_ro {
     let mut t = NO_DISK_FILE;
     if mtime != NO_FILE {
       t = mtime;
@@ -2323,6 +2502,7 @@ fn vfs_mknode(v: &mut Vfs, mem: &mut Mem, n: u64, mode: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem)
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   if mode >= 65536 || n > FNAME_MAX || !path_ok(v, n) || !parent_ok(&mut v, n) || vfs_lookup(&mut v, n) != NO_FILE || vfs_dir_lookup(&mut v, n) != NO_FILE {
     return false;
   }
@@ -2334,6 +2514,14 @@ fn vfs_mknode(v: &mut Vfs, mem: &mut Mem, n: u64, mode: u64) -> bool
     let ok = !v.lo_ro && dk_mknode(&mut v.lo, &mut v.pc, &mut mem, LO0, v.xfer, lp, n, mode, v.now);
     lo_settle(&mut v);
     return ok;
+  }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    let mut full = mode;
+    if mode < 4096 {
+      full = XT_REG + mode;
+    }
+    return ex_make(&mut v, &mut mem, xa, n, full, 0, 0, 0) != NO_FILE;
   }
   let i = vfs_ram_create(&mut v, n, false);
   if i >= NFILES {
@@ -2421,6 +2609,7 @@ fn vfs_mkdata_at(v: &mut Vfs, mem: &mut Mem, n: u64, m: u64, mode: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem)
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   if mode >= 65536 || n > FNAME_MAX || m == 0 || m > FNAME_MAX || !path_ok(v, n) || !parent_ok(&mut v, n) || vfs_lookup(&mut v, n) != NO_FILE {
     return false;
   }
@@ -2432,6 +2621,14 @@ fn vfs_mkdata_at(v: &mut Vfs, mem: &mut Mem, n: u64, m: u64, mode: u64) -> bool
     let ok = !v.lo_ro && dk_symlink(&mut v.lo, &mut v.pc, &mut mem, LO0, &mut v.xfer, lp, n, m, mode, v.now);
     lo_settle(&mut v);
     return ok;
+  }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    let mut dev = 0;
+    if m == 4 {
+      dev = cast[u64](load_le32(v.xfer, n));
+    }
+    return ex_make(&mut v, &mut mem, xa, n, mode, dev, n, m) != NO_FILE;
   }
   let i = vfs_ram_create(&mut v, n, false);
   if i >= NFILES {
@@ -2508,6 +2705,7 @@ fn vfs_link(v: &mut Vfs, n: u64, m: u64) -> u64
   requires vfs_ok(v) && n <= XBUF && m <= XBUF - n
   ensures vfs_ok(v)
 {
+  v.ex.why = 0;
   if n == 0 || m == 0 || n > FNAME_MAX || m > FNAME_MAX {
     return LINK_NONE;
   }
@@ -2519,6 +2717,23 @@ fn vfs_link(v: &mut Vfs, n: u64, m: u64) -> u64
   }
   if vfs_is_dir(&mut v, f) {
     return LINK_DIR;
+  }
+  let xt = ex_two(&mut v, n, m);
+  if xt.x.m < XM_N || xt.y.m < XM_N {
+    if xt.x.m != xt.y.m {
+      return LINK_XDEV;
+    }
+    if ex_link(&mut v, xt, n, m) {
+      return LINKED;
+    }
+    if v.ex.why != XE_NAME {
+      return LINK_FULL;                     // the caller asks v.ex.why
+    }
+    xfer_shift(&mut v.xfer, n, m);
+    if vfs_lookup(&mut v, m) != NO_FILE {
+      return LINK_EXISTS;
+    }
+    return LINK_NONE;
   }
   xfer_shift(&mut v.xfer, n, m);
   let new_disk = on_disk(v, m);
@@ -2539,7 +2754,7 @@ fn vfs_link(v: &mut Vfs, n: u64, m: u64) -> u64
     return LINKED;
   }
   if lp != 0 {
-    if v.lo_ro || f < LO0 || f >= HFILES {
+    if v.lo_ro || f < LO0 || f >= EX0 {
       return LINK_FULL;
     }
     let e = disk_link(&mut v.lo, v.xfer, lp, m - lp, f - LO0, v.now);
@@ -2581,11 +2796,16 @@ fn vfs_exchange(v: &mut Vfs, n: u64, m: u64) -> bool
   requires vfs_ok(v) && n <= XBUF && m <= XBUF - n
   ensures vfs_ok(v)
 {
+  v.ex.why = 0;
   if n == 0 || m == 0 || n > FNAME_MAX || m > FNAME_MAX {
     return false;
   }
   if on_disk(v, n) {
     return dk_exchange(&mut v.disk, v.xfer, DISK_PREFIX, n, m);
+  }
+  let xt = ex_two(&mut v, n, m);
+  if xt.x.m < XM_N || xt.y.m < XM_N {
+    return xt.x.m == xt.y.m && ex_swap(&mut v, xt, n, m);
   }
   let lp = lo_pfx(&mut v, n);
   if lp != 0 {
@@ -2683,11 +2903,13 @@ fn vfs_mount_node(v: &Vfs, s: u64) -> u64
 fn vfs_mount_ro(v: &Vfs, s: u64) -> bool
   requires vfs_ok(v) && s < MNT_N
 {
+  if vfs_mount_ext(v, s) {
+    return ex_ro_on(v, vfs_mount_node(v, s));
+  }
   return get(v.mnt, 2 * s + 1) % 4 != 0;
 }
 
-/// Is mount slot s an ext4 image (src/ext4.bastio)? Such a mount stays
-/// read-only.
+/// Is mount slot s an ext4 file system (src/extfs.bastio)?
 fn vfs_mount_ext(v: &Vfs, s: u64) -> bool
   requires vfs_ok(v) && s < MNT_N
 {
@@ -2710,7 +2932,7 @@ fn vfs_set_vfat(v: &mut Vfs, s: u64)
   v.mnt = set(v.mnt, 2 * s + 1, w - w % 4 + 3);
 }
 
-/// Marks mount slot s as a read-only ext4 image.
+/// Marks mount slot s as an ext4 file system.
 fn vfs_set_ext(v: &mut Vfs, s: u64)
   requires vfs_ok(v) && s < MNT_N
   ensures vfs_ok(v)
@@ -2758,7 +2980,16 @@ fn vfs_mount(v: &mut Vfs, i: u64, ro: bool) -> bool
   return true;
 }
 
-/// Makes mount slot s read-only or writable.
+/// Frees mount slot s.
+fn vfs_mount_clear(v: &mut Vfs, s: u64)
+  requires vfs_ok(v) && s < MNT_N
+  ensures vfs_ok(v)
+{
+  v.mnt = set(v.mnt, 2 * s, 0);
+  v.mnt = set(v.mnt, 2 * s + 1, 0);
+}
+
+/// Makes mount slot s, not an ext4 one, read-only or writable.
 fn vfs_set_ro(v: &mut Vfs, s: u64, ro: bool)
   requires vfs_ok(v) && s < MNT_N
   ensures vfs_ok(v)
@@ -2884,6 +3115,17 @@ fn vfs_file_mflags(v: &mut Vfs, f: u64) -> u64
   requires vfs_ok(v)
   ensures vfs_ok(v)
 {
+  if f >= EX0 && f < HFILES {
+    let s = ex_slot(v, f);
+    if s >= MNT_N {
+      return 0;
+    }
+    let mut fl = smaller(vfs_mount_flags(v, s), 65535);
+    if vfs_mount_ro(v, s) {
+      fl = fl + 1;
+    }
+    return fl;
+  }
   if f >= NFILES {
     return 0;
   }
@@ -2900,6 +3142,9 @@ fn vfs_file_in_mount(v: &mut Vfs, f: u64) -> bool
   requires vfs_ok(v)
   ensures vfs_ok(v)
 {
+  if f >= EX0 && f < HFILES {
+    return ex_slot(v, f) < MNT_N;
+  }
   if f >= NFILES {
     return false;                           // on the disk
   }
@@ -3286,7 +3531,11 @@ fn vfs_umount(v: &mut Vfs, mem: &mut Mem, s: u64) -> bool
   ensures vfs_ok(v) && mem_ok(mem)
 {
   let i = vfs_mount_node(v, s);
-  if i < NFILES {
+  if i < NFILES && vfs_mount_ext(v, s) {
+    if !ex_umount(&mut v, &mut mem, ex_mount_on(v, i)) {
+      return false;
+    }
+  } else if i < NFILES {
     vfs_quota_clear(&mut v, i);
     let l = ram_name(&mut v.ram, i, &mut v.name);
     if l != NO_FILE {
@@ -3310,8 +3559,7 @@ fn vfs_umount(v: &mut Vfs, mem: &mut Mem, s: u64) -> bool
       }
     }
   }
-  v.mnt = set(v.mnt, 2 * s, 0);
-  v.mnt = set(v.mnt, 2 * s + 1, 0);
+  vfs_mount_clear(&mut v, s);
   return true;
 }
 
@@ -3329,6 +3577,12 @@ fn vfs_drop_tree(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
   if d >= NFILES {
     return true;
   }
+  if ex_mount_on(v, d) < XM_N {
+    let xs = vfs_mount_slot(v, d);
+    if xs >= MNT_N || !vfs_umount(&mut v, &mut mem, xs) {
+      return false;
+    }
+  }
   let l = ram_name(&mut v.ram, d, &mut v.name);
   if l == NO_FILE {
     return false;
@@ -3337,12 +3591,12 @@ fn vfs_drop_tree(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
   while j < NFILES
     invariant j <= NFILES && vfs_ok(v) && mem_ok(mem) && l <= NAMEBUF
   {
-    if ram_under(&mut v.ram, j, v.name, l) && (node_open(v.nopen, FS_RAM, j) || j == v.lo_file || j + 1 == v.lo_at) {
+    if ram_under(&mut v.ram, j, v.name, l) && (node_open(v.nopen, FS_RAM, j) || j == v.lo_file || j + 1 == v.lo_at || ex_mount_on(v, j) < XM_N) {
       return false;
     }
     j = j + 1;
   }
-  // Mounts on directories under it go with it.
+  // Mounts on directories under it go with it (an ext4 one keeps it).
   let mut s = 0;
   while s < v.mnt_hi
     invariant s <= v.mnt_hi && v.mnt_hi <= MNT_N && vfs_ok(v) && mem_ok(mem) && l <= NAMEBUF

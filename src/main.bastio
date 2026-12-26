@@ -543,7 +543,7 @@ fn stretch_p(s: &mut Sys, cpu: &Cpu)
   // raises no interrupt, the network stack's timers, the disk's batch.
   if s.polled || snd_queued(s.k.snd) != 0 || snd_in_running(s.k.snd)
      || (nic_up(s.k.nic) && !nic_irq(s.k.nic)) || !nic_timers_idle(s.k.nic)
-     || !dq_idle(s.k.fs.disk.q) || s.k.fs.disk.pw != 0 || s.k.fs.disk.pdn != 0 {
+     || !dq_idle(s.k.fs.disk.q) || s.k.fs.disk.pw != 0 || s.k.fs.disk.pdn != 0 || ex_waiting(s.k.fs) {
     return;
   }
   s.k.ns = tsc_now(s.k.tsc, s.k.ns, cpu);
@@ -2026,6 +2026,7 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
     Store::None => {},
     Store::Table(t) => { free_l2(&mut sys.k.mem, t); },
   }
+  ex_halt(&mut sys.k.fs);
   let devs = vfs_free(sys.k.fs, &mut sys.k.mem);
   blk_free(&mut ports, &mut win, devs.lo, &mut sys.k.mem);
   blk_free(&mut ports, &mut win, devs.disk, &mut sys.k.mem);
