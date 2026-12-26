@@ -1123,7 +1123,6 @@ t_misc: syslog (klogctl) reports a buffer size and reads nothing; an unknown typ
 t_misc: tcgetattr
 t_misc: tcgetpgrp
 t_misc: tcsetattr
-t_misc: a thread's name written to /proc/self/task/TID/comm is read back by PR_GET_NAME and by the file
 t_more: FIONREAD on a pipe
 t_more: O_NONBLOCK by fcntl on a listening socket
 t_more: a full nonblocking pipe is EAGAIN

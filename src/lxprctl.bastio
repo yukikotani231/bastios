@@ -47,15 +47,6 @@ fn pr_set(k: &mut Kernel, p: u64, w: u64, v: u64)
   k.sys = set(k.sys, SYS_PR + PR_W * p + w, v);
 }
 
-/// Gives process p the name in the 16 bytes of nb (NUL-padded).
-fn pr_set_comm(k: &mut Kernel, p: u64, nb: &Bytes)
-  requires kok(k) && p < NPROC && blen(nb) == 16
-  ensures kok(k)
-{
-  pr_set(&mut k, p, PRW_NAME, pack8(nb, 0));
-  pr_set(&mut k, p, PRW_NAME + 1, pack8(nb, 8));
-}
-
 /// Process p's timer slack in ns.
 fn pr_slack(k: &Kernel, p: u64) -> u64
   requires kok(k) && p < NPROC
