@@ -552,8 +552,8 @@ fn lx_clone_proc(k: &mut Kernel, mmu: &Mmu, pid: u64, flags: u64, stack: u64, pt
   ensures kok(k)
 {
   let mut par = pid;
-  if flags & CLONE_FS != 0 && (pget(k.procs, pid, F_TGID) != 0 || flags & CLONE_NEWNS != 0) {
-    return EINVAL;                          // a thread group keeps its working directory in its own way (group_move)
+  if flags & CLONE_FS != 0 && (pget(k.procs, pid, F_TGID) != 0 || flags & (CLONE_NEWNS + CLONE_NEWUSER) != 0) {
+    return EINVAL;                          // a thread group keeps its working directory in its own way (group_move); the root of a new user namespace may not move the root of a process outside
   }
   if flags & CLONE_PARENT != 0 {
     par = pget(k.procs, tgid(k.procs, pid), F_PARENT);
@@ -688,7 +688,10 @@ fn lx_unshare(k: &mut Kernel, pid: u64, flags: u64) -> u64
   if flags & !(ns + CLONE_FS + CLONE_FILES) != 0 && pget(k.procs, pid, F_TGID) != 0 {
     return EINVAL;                          // threads that share them: not supported
   }
-  if flags & CLONE_FS != 0 || ns & CLONE_NEWNS != 0 {
+  if ns & CLONE_NEWUSER != 0 && pget(k.procs, pid, F_TGID) != 0 {
+    return EINVAL;                          // the threads of a process are in one user namespace
+  }
+  if flags & CLONE_FS != 0 || ns & (CLONE_NEWNS + CLONE_NEWUSER) != 0 {
     fs_unshare(&mut k, pid);                // a new mount namespace takes a working directory of its own too
   }
   if flags & CLONE_FILES != 0 && fd_next(k.procs, pid) != 0 && fd_top(k, pid) > nr_open(k) {

@@ -705,6 +705,7 @@ const CAP_DAC_OVERRIDE: u64 = 1;
 const CAP_SYS_ADMIN: u64 = 21;
 const CAP_SETGID: u64 = 6;
 const CAP_SETUID: u64 = 7;
+const CAP_SYS_PTRACE: u64 = 19;
 const CAP_SYS_BOOT: u64 = 22;
 const CAP_SETPCAP: u64 = 8;
 const PQ_N: u64 = 32;                  // POSIX message queues (SYS_PQ + PQ_N * 12 words = SYS_LEN)
@@ -728,6 +729,8 @@ const ACC_NOWRITE: u64 = 1;
 const ACC_NOREAD: u64 = 2;
 const ACC_CLONE: u64 = 16;            // with ACC_PATH: a detached copy of a directory's mount, from open_tree(OPEN_TREE_CLONE) (src/lxmountapi.bastio)
 const ACC_PATH: u64 = 8;              // a directory opened O_PATH: a handle for the name only
+const ACC_GONE: u64 = 32;            // a private /proc file of a program that has ended (proc_files_end, src/lxprocfs.bastio)
+const ACC_PRIV: u64 = 64;            // a /proc/PID/uid_map or gid_map opened by a process that may write any map (src/lxuser.bastio)
 const ACC_LINK: u64 = 4;              // opened O_PATH | O_NOFOLLOW on a /proc/PID/fd link: a handle on the link, not on its file
 const OWN_TYPE: u64 = 4294967296;     // 2^32
 const OF_FREE: u64 = 0;
@@ -1634,7 +1637,7 @@ fn spawn_as(k: &mut Kernel, prog: u64, parent: u64, name: Str) -> u64
   let total = start_env(&mut args, alen);
   let src = Src { file: false, prog: prog, f: 0, size: slen(prog_image(prog)) };
   let rn = layout_rnd(&mut k.rng, k.sys, k.procs, pid);
-  let sp = load_image(&mut k.mem, &mut k.txt, &mut k.fs, &mut k.procs, rn, k.tsc, k.epoch, pid, src, Src { file: false, prog: NPROGS, f: 0, size: 0 }, args, alen, total, false);
+  let sp = load_image(&mut k.mem, &mut k.txt, &mut k.fs, &mut k.procs, rn, k.tsc, k.epoch, pid, src, Src { file: false, prog: NPROGS, f: 0, size: 0 }, args, alen, total, false, AuxIds { uid: 0, euid: 0, gid: 0, egid: 0, secure: 0 });
   bfree(args);
   let ok = sp is Space::Mapped;
   put_space(&mut k.spaces, pid, sp);
@@ -1968,7 +1971,7 @@ fn interp_elf(v: &mut Vfs, e: Elf, isrc: Src, rn: Rnd) -> Elf
 /// process `pid` up to start it: program, registers, program break.
 /// Returns `Space::Empty`, changing nothing, if the image is malformed or
 /// memory runs out. The caller installs the space.
-fn load_image(m: &mut Mem, txt: &mut Store, v: &mut Vfs, procs: &mut Buf, rn: Rnd, t: Tsc, epoch: u64, pid: u64, src: Src, isrc0: Src, args: &Bytes, alen: u64, total: u64, lazy: bool) -> Space
+fn load_image(m: &mut Mem, txt: &mut Store, v: &mut Vfs, procs: &mut Buf, rn: Rnd, t: Tsc, epoch: u64, pid: u64, src: Src, isrc0: Src, args: &Bytes, alen: u64, total: u64, lazy: bool, ids: AuxIds) -> Space
   requires mem_ok(m) && store_ok(txt) && vfs_ok(v) && ptab_ok(procs) && pid < NPROC && alen <= total && total <= ARGS_MAX && total <= blen(args) && rnd_ok(rn)
   ensures mem_ok(m) && store_ok(txt) && vfs_ok(v) && ptab_ok(procs)
   ensures result is Space::Mapped ==> pt_level(result.Mapped) == 4
@@ -2028,7 +2031,7 @@ fn load_image(m: &mut Mem, txt: &mut Store, v: &mut Vfs, procs: &mut Buf, rn: Rn
       return Space::Empty;
     }
   }
-  let sp = build_space(&mut m, &mut txt, &mut v, src, img, elf, e, isrc, ie, lz, size, args, alen, total, rn, t, epoch);
+  let sp = build_space(&mut m, &mut txt, &mut v, src, img, elf, e, isrc, ie, lz, size, args, alen, total, rn, t, epoch, ids);
   if sp is Space::Empty {
     return sp;
   }
@@ -2121,14 +2124,14 @@ fn interp_src(v: &mut Vfs, src: Src, e: Elf) -> Src
 
 /// The address space for a checked image: ELF, or a BastiOS image needing
 /// `size` bytes of memory.
-fn build_space(m: &mut Mem, txt: &mut Store, v: &mut Vfs, src: Src, img: Str, elf: bool, e: Elf, isrc: Src, ie: Elf, lz: Lz, size: u64, args: &Bytes, alen: u64, total: u64, rn: Rnd, t: Tsc, epoch: u64) -> Space
+fn build_space(m: &mut Mem, txt: &mut Store, v: &mut Vfs, src: Src, img: Str, elf: bool, e: Elf, isrc: Src, ie: Elf, lz: Lz, size: u64, args: &Bytes, alen: u64, total: u64, rn: Rnd, t: Tsc, epoch: u64, ids: AuxIds) -> Space
   requires mem_ok(m) && store_ok(txt) && vfs_ok(v) && (elf ==> (e.ok && elf_fits(src.size, e) && elf_fits(isrc.size, ie))) && (!elf ==> size <= IMAGE_MAX)
   requires alen <= total && total <= ARGS_MAX && total <= blen(args) && rnd_ok(rn)
   ensures mem_ok(m) && store_ok(txt) && vfs_ok(v)
   ensures result is Space::Mapped ==> pt_level(result.Mapped) == 4
 {
   if elf {
-    return elf_space(&mut m, &mut txt, &mut v, src, e, isrc, ie, lz, args, alen, total, rn, t, epoch);
+    return elf_space(&mut m, &mut txt, &mut v, src, e, isrc, ie, lz, args, alen, total, rn, t, epoch, ids);
   }
   return new_space(&mut m, img, size);
 }

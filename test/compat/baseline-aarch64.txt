@@ -976,6 +976,38 @@ t_perm: setgroups and getgroups keep supplementary groups
 t_perm: the disk keeps owners
 t_perm: umask applies to new files and directories
 t_perm: without the group, the group's bits do not apply
+t_privesc: a set-user-ID program has its owner's rights
+t_privesc: the same program without the bit has not
+t_privesc: a set-user-ID bit is ignored in a user namespace that does not map the owner
+t_privesc: and in one with no map at all
+t_privesc: su in a user namespace does not become the host's root
+t_privesc: a traced set-user-ID program gains nothing
+t_privesc: unless its tracer is root
+t_privesc: a set-user-ID program that shares its root directory gains nothing
+t_privesc: a file opened on a nosuid mount gains nothing when run by descriptor
+t_privesc: AT_SECURE is set and the ids are right for a set-user-ID program
+t_privesc: AT_SECURE is clear and the ids are right for another
+t_privesc: a set-user-ID program loses the parent-death signal
+t_privesc: another program keeps it
+t_privesc: /proc files opened before a set-user-ID program started do not tell of it
+t_privesc: a set-user-ID program does not write a uid_map that its caller opened
+t_privesc: a user looks into its own process
+t_privesc: but not into root's
+t_privesc: nor into one that is not dumpable
+t_privesc: nor into one that was root's and changed its ids
+t_privesc: nor into a set-user-ID program
+t_privesc: root looks into one that is not dumpable
+t_privesc: root of a user namespace does not look into processes outside
+t_privesc: a process under Landlock does not trace one that is not
+t_privesc: a user traces a process in a user namespace it made
+t_privesc: unless that was not dumpable when it went there
+t_privesc: PR_SET_DUMPABLE is kept and inherited
+t_privesc: changing ids clears dumpable
+t_privesc: execve sets it again
+t_privesc: but not for a set-user-ID program
+t_privesc: a threaded process cannot unshare its user namespace
+t_privesc: a new user namespace cannot share the root directory
+t_privesc: unsharing the user namespace unshares the root directory
 t_proc: #! naming a missing interpreter is ENOENT
 t_proc: #! naming no interpreter is ENOEXEC
 t_proc: /proc/PID/cwd and root are links: the working directory, and /

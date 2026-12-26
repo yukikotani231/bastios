@@ -448,6 +448,10 @@ fn elf_sp(args: &Bytes, alen: u64, total: u64, shift: u64) -> u64
   return vec_at(str_at(total, shift), nul_count(args, 0, alen, ARGV_MAX), nul_count(args, alen, total, ENVC_MAX), shift);
 }
 
+/// The ids a new program finds in its auxiliary vector (AT_UID, AT_EUID,
+/// AT_GID, AT_EGID), as its user namespace shows them, and AT_SECURE.
+struct AuxIds { uid: u64, euid: u64, gid: u64, egid: u64, secure: u64 }
+
 /// Writes the initial stack the Linux ABI promises at the entry point,
 /// mapping its pages: argc, argv, envp and the auxiliary vector at elf_sp.
 /// The first `alen` bytes of `args` are the argument strings and the bytes
@@ -456,8 +460,10 @@ fn elf_sp(args: &Bytes, alen: u64, total: u64, shift: u64) -> u64
 /// ENVC_MAX are not passed). `rn` gives the AT_RANDOM bytes and how far
 /// down the stack starts. `base` is where the interpreter was placed,
 /// or 0. `top` is the table of the window's last segment, where the stack
-/// is. False if memory ran out.
-fn init_stack(m: &mut Mem, top3: &mut PageTable, e: Elf, base: u64, vdso: bool, args: &Bytes, alen: u64, total: u64, rn: Rnd) -> bool
+/// is. `ids` are the ids the program will run with, for the vector: the C
+/// library ignores LD_PRELOAD and the like when AT_SECURE is set. False if
+/// memory ran out.
+fn init_stack(m: &mut Mem, top3: &mut PageTable, e: Elf, base: u64, vdso: bool, args: &Bytes, alen: u64, total: u64, rn: Rnd, ids: AuxIds) -> bool
   requires mem_ok(m) && pt_level(top3) == 3 && alen <= total && total <= ARGS_MAX && total <= blen(args) && rnd_ok(rn)
   ensures mem_ok(m) && pt_level(top3) == 3
 {
@@ -509,12 +515,12 @@ fn init_stack(m: &mut Mem, top3: &mut PageTable, e: Elf, base: u64, vdso: bool, 
   aux(&mut vec, v + 8, 7, base);                   // AT_BASE: the interpreter, if any
   aux(&mut vec, v + 10, 8, 0);                     // AT_FLAGS
   aux(&mut vec, v + 12, 9, e.entry);               // AT_ENTRY
-  aux(&mut vec, v + 14, 11, 0);                    // AT_UID
-  aux(&mut vec, v + 16, 12, 0);                    // AT_EUID
-  aux(&mut vec, v + 18, 13, 0);                    // AT_GID
-  aux(&mut vec, v + 20, 14, 0);                    // AT_EGID
+  aux(&mut vec, v + 14, 11, ids.uid);              // AT_UID
+  aux(&mut vec, v + 16, 12, ids.euid);             // AT_EUID
+  aux(&mut vec, v + 18, 13, ids.gid);              // AT_GID
+  aux(&mut vec, v + 20, 14, ids.egid);             // AT_EGID
   aux(&mut vec, v + 22, 17, 100);                  // AT_CLKTCK: the timer runs at 100 Hz
-  aux(&mut vec, v + 24, 23, 0);                    // AT_SECURE
+  aux(&mut vec, v + 24, 23, ids.secure);           // AT_SECURE
   aux(&mut vec, v + 26, 25, USER_BASE + rand_at); // AT_RANDOM
   if vdso && vdso_is_elf() {
     aux(&mut vec, v + 28, AT_SYSINFO_EHDR, USER_BASE + VDSO_PAGE * 4096);
@@ -769,7 +775,7 @@ fn exec_pages(m: &mut Mem, l3: &mut PageTable, from: u64, to: u64)
 /// `isrc` too when `ie` is ok, and a stack holding argv, envp and the
 /// auxiliary vector. Returns `Space::Empty`, with every page given back,
 /// when memory runs out.
-fn elf_space(m: &mut Mem, txt: &mut Store, v: &mut Vfs, src: Src, e: Elf, isrc: Src, ie: Elf, lz: Lz, args: &Bytes, alen: u64, total: u64, rn: Rnd, clk: Tsc, epoch: u64) -> Space
+fn elf_space(m: &mut Mem, txt: &mut Store, v: &mut Vfs, src: Src, e: Elf, isrc: Src, ie: Elf, lz: Lz, args: &Bytes, alen: u64, total: u64, rn: Rnd, clk: Tsc, epoch: u64, ids: AuxIds) -> Space
   requires mem_ok(m) && store_ok(txt) && vfs_ok(v) && e.ok && elf_fits(src.size, e) && elf_fits(isrc.size, ie) && rnd_ok(rn)
   requires alen <= total && total <= ARGS_MAX && total <= blen(args)
   ensures mem_ok(m) && store_ok(txt) && vfs_ok(v)
@@ -858,7 +864,7 @@ fn elf_space(m: &mut Mem, txt: &mut Store, v: &mut Vfs, src: Src, e: Elf, isrc: 
       if ie.ok {
         base = ie.bias;
       }
-      if !init_stack(&mut m, &mut top3, e, base, vdso, args, alen, total, rn) {
+      if !init_stack(&mut m, &mut top3, e, base, vdso, args, alen, total, rn, ids) {
         free_l3(&mut m, l3);
         free_l3(&mut m, top3);
         return Space::Empty;

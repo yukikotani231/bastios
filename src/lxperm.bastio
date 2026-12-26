@@ -574,36 +574,100 @@ fn user_empty(k: &mut Kernel, pid: u64, va: u64) -> bool
   return copy_from_user(&mut k.spaces, &mut k.mem, k.anon, pid, va, &mut k.fs.xfer, 1) == 1 && bget(k.fs.xfer, 0) == 0;
 }
 
-/// The ids of process pid after it execs a program: from a file with the
-/// set-user-ID bit (f, a file handle, when `file`), the effective user id
-/// becomes the file's owner, and from a built-in program with f 1 (su and
-/// passwd) it becomes 0; with the set-group-ID bit and group execute,
-/// the effective group id its group, unless the file is in a loop-mounted
-/// image (nosuid). As on Linux, the saved ids then
-/// follow the effective ones, and so do the file-system ids.
-fn exec_ids(k: &mut Kernel, pid: u64, file: bool, f: u64)
+/// The effective ids a process has after an execve.
+struct ExecIds { euid: u64, egid: u64 }
+
+/// May an execve of process pid give it another user's ids, as far as the
+/// process itself goes? Not with no_new_privs, and not while an unprivileged
+/// process keeps a hold on it: a tracer, or another process that shares its
+/// working directory and root (CLONE_FS) and could change them under the new
+/// program. Linux's LSM_UNSAFE_* reasons, with its exceptions: a tracer with
+/// CAP_SYS_PTRACE over the process's user namespace, and a process that holds
+/// CAP_SETUID and so gains nothing.
+fn exec_may_gain(k: &Kernel, pid: u64) -> bool
   requires kok(k) && pid < NPROC
-  ensures kok(k)
+{
+  if sc_nnp(k, pid) {
+    return false;
+  }
+  if ns_cap(k, pid, CAP_SETUID) {
+    return true;
+  }
+  if fs_next(k.procs, pid) != 0 {
+    return false;
+  }
+  let t = tr_tracer(k, pid);
+  return t == 0 || (t <= NPROC && ns_cap_over(k, t - 1, nsk_of(k, NSK_USER, pid), CAP_SYS_PTRACE));
+}
+
+/// The effective ids process pid will have once it runs a program: from a
+/// file with the set-user-ID bit (f, a file handle, when `file`), the user id
+/// is the file's owner, and from a built-in program with f 1 (su and passwd)
+/// it is 0; with the set-group-ID bit and group execute, the group id is the
+/// file's group. The bits give nothing if the process may not gain ids
+/// (exec_may_gain), on a nosuid mount (mfl, the flags of the mount the file
+/// was found in; a loop-mounted image is nosuid too), or if the process's
+/// user namespace does not map both the owner and the group: whoever made
+/// that namespace chose what the program finds in /etc.
+fn exec_creds(k: &mut Kernel, pid: u64, file: bool, f: u64, mfl: u64) -> ExecIds
+  requires kok(k) && pid < NPROC
+  ensures kok(k) && result.euid < ID_SPAN && result.egid < ID_SPAN
 {
   let mut euid = id_get(k.procs, pid, F_UID, true);
   let mut egid = id_get(k.procs, pid, F_GID, true);
-  let nnp = sc_nnp(k, pid);                 // no_new_privs: the set-ID bits give nothing
-  if !file && f == 1 && !nnp {
+  if !file && f == 1 && ids_mapped(k, pid, 0) && exec_may_gain(k, pid) {
     euid = 0;                               // su or passwd (bin_suid, src/lxproc.bastio)
   }
   // A file in a loop-mounted image (handles LO0 on) is as if mounted
   // nosuid: whoever made the image chose its owners and modes.
-  if file && f < LO0 && !nnp && vfs_file_mflags(&mut k.fs, f) / 2 % 2 == 0 && lpath_stflags(k) / 2 % 2 == 0 {   // not on a nosuid mount
+  if file && f < LO0 && mfl / 2 % 2 == 0 && vfs_file_mflags(&mut k.fs, f) / 2 % 2 == 0 {
     let m = vfs_meta(&mut k.fs, f);
-    if m.ok && m.mode & S_ISUID != 0 {
-      euid = m.own % ID_SPAN;
-    }
-    if m.ok && m.mode & S_ISGID != 0 && m.mode & 8 != 0 {
-      egid = m.own / ID_SPAN % ID_SPAN;
+    if m.ok && m.mode & (S_ISUID | S_ISGID) != 0 && ids_mapped(k, pid, m.own) && exec_may_gain(k, pid) {
+      if m.mode & S_ISUID != 0 {
+        euid = m.own % ID_SPAN;
+      }
+      if m.mode & S_ISGID != 0 && m.mode & 8 != 0 {
+        egid = m.own / ID_SPAN % ID_SPAN;
+      }
     }
   }
-  id_put(&mut k.procs, pid, F_UID, id_get(k.procs, pid, F_UID, false), euid);
-  id_put(&mut k.procs, pid, F_SUID, euid, euid);
-  id_put(&mut k.procs, pid, F_GID, id_get(k.procs, pid, F_GID, false), egid);
-  id_put(&mut k.procs, pid, F_SGID, egid, egid);
+  return ExecIds { euid: euid, egid: egid };
+}
+
+/// What the auxiliary vector says of process pid's ids when it starts a
+/// program with the effective ids e. AT_SECURE: they are not its real ones.
+fn exec_aux(k: &Kernel, pid: u64, e: ExecIds) -> AuxIds
+  requires kok(k) && pid < NPROC
+{
+  let u = id_get(k.procs, pid, F_UID, false);
+  let g = id_get(k.procs, pid, F_GID, false);
+  let mut secure = 0;
+  if u != e.euid || g != e.egid {
+    secure = 1;
+  }
+  return AuxIds { uid: id_out(k, pid, 0, u), euid: id_out(k, pid, 0, e.euid), gid: id_out(k, pid, 1, g), egid: id_out(k, pid, 1, e.egid), secure: secure };
+}
+
+/// Process pid runs its new program, with the effective ids e (exec_creds).
+/// As on Linux, the saved ids follow the effective ones, and so do the
+/// file-system ids; a program whose effective ids are not its real ones, or
+/// whose file the process may not read (`hide`), is not dumpable
+/// (src/lxprctl.bastio), and the former gets no parent-death signal the
+/// caller asked for.
+fn exec_ids(k: &mut Kernel, pid: u64, e: ExecIds, hide: bool)
+  requires kok(k) && pid < NPROC && e.euid < ID_SPAN && e.egid < ID_SPAN
+  ensures kok(k)
+{
+  let u = id_get(k.procs, pid, F_UID, false);
+  let g = id_get(k.procs, pid, F_GID, false);
+  let secure = u != e.euid || g != e.egid;
+  id_put(&mut k.procs, pid, F_UID, u, e.euid);
+  id_put(&mut k.procs, pid, F_SUID, e.euid, e.euid);
+  id_put(&mut k.procs, pid, F_GID, g, e.egid);
+  id_put(&mut k.procs, pid, F_SGID, e.egid, e.egid);
+  pr_dump_set(&mut k, pid, !secure && !hide);
+  pr_moved_set(&mut k, pid, false);
+  if secure {
+    pr_no_death(&mut k, pid);
+  }
 }

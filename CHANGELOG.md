@@ -254,6 +254,9 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 
 ### Fixed
+- Security: an unprivileged user could become root through a set-user-ID program. `execve` honoured the bits, and the built-in `su` its rights, in a user namespace that does not map root, in a process traced by an unprivileged one, in one that shares its root directory with another (`CLONE_FS`), and for a file opened on a `nosuid` mount and run by its descriptor. The bits now count only where Linux counts them, and the program starts with `AT_SECURE` set, the real ids in its auxiliary vector and no parent-death signal.
+- Security: one rule, Linux's `ptrace_may_access`, decides who may look into a process with `ptrace`, `process_vm_readv`, `pidfd_getfd`, `kcmp`, `perf_event_open` and `/proc/PID`. It counts capabilities, user namespaces, Landlock and `PR_SET_DUMPABLE`, which is real now. A process that gave up root could be traced by the user it became. `/proc/PID/smaps`, `environ` and `fdinfo` are private too, and `/proc` files opened before an `execve` read as empty after it.
+- Security: a set-user-ID program whose output was a `uid_map` another user had opened wrote it with root's rights. `CLONE_NEWUSER` is refused with `CLONE_FS` and in a threaded process, and unsharing a user namespace unshares the root directory.
 - An RTC alarm (`RTC_WKALM_RD`, `RTC_ALM_READ`, `/sys/class/rtc/rtc0/wakealarm`) reads back the time it was set for. It was stored as a kernel wall-clock second and turned back into clock time on each read; the CMOS clock and the kernel's wall clock turn their seconds at different moments, so a read in part of a second gave a time 1 s off.
 - The real-time share (95%) counts its period in the processor's own ticks, not the bootstrap processor's: under an emulator on a busy host a processor's ticks lag, and its non-real-time threads then got no turn at all while a `SCHED_FIFO` thread spun.
 

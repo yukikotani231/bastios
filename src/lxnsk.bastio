@@ -1514,6 +1514,9 @@ fn ns_join_priv(k: &Kernel, pid: u64, f: u64, id: u64) -> bool
 fn ns_may_join(k: &Kernel, pid: u64, f: u64, id: u64) -> u64
   requires kok(k) && pid < NPROC && id < MNS_MAX
 {
+  if (f == NF_USER || f == NF_MNT) && fs_next(k.procs, pid) != 0 {
+    return EINVAL;                          // its root directory is another process's too (CLONE_FS)
+  }
   if id == nf_id(k, pid, f) && f != NF_TIME && f != NF_TIMEC {
     if (f == NF_MNT || f == NF_UTS || f == NF_IPC || f == NF_NET || f == NF_PID || f == NF_PIDC || f == NF_CGROUP) && !ns_join_priv(k, pid, f, id) {
       return EPERM;                         // even the namespace it is in needs the privilege
@@ -1681,6 +1684,7 @@ fn ns_join(k: &mut Kernel, pid: u64, f: u64, id: u64, p: u64)
     pset(&mut k.procs, pid, F_NETNS, id);
   } else if f == NF_USER {
     nsk_set(&mut k, NSK_USER, pid, id);
+    pr_moved_set(&mut k, pid, true);       // src/lxprctl.bastio
   }
 }
 

@@ -1046,6 +1046,15 @@ fn lpath_ro_clear(k: &mut Kernel)
   k.mns = set(k.mns, MNS_LRO, 0);
 }
 
+/// For a file reached without a lookup, whose mount is not known: as in a
+/// nosuid mount.
+fn lpath_nosuid(k: &mut Kernel)
+  requires kok(k)
+  ensures kok(k)
+{
+  k.mns = set(k.mns, MNS_LRO, 2);
+}
+
 /// Is the path in the first n bytes of the transfer buffer, which the
 /// last lookup left there, in a read-only mount: the file layer's, or one
 /// of the namespace's it went through?

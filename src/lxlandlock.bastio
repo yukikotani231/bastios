@@ -151,6 +151,25 @@ fn ll_active(k: &Kernel, pid: u64) -> bool
   return get(k.sys, SYS_LLP + pid) != 0;
 }
 
+/// Is process p under every restriction process pid is under: pid's
+/// innermost layer is one of p's layers? As on Linux, Landlock lets a
+/// process look only into such ones (pt_may, src/lxpidfd.bastio), or it could
+/// reach around its rules through another process.
+fn ll_within(k: &Kernel, pid: u64, p: u64) -> bool
+  requires kok(k) && pid < NPROC && p < NPROC
+{
+  let own = get(k.sys, SYS_LLP + pid);
+  let mut d = get(k.sys, SYS_LLP + p);
+  let mut n = 0;
+  while d != own && d != 0 && d <= LL_DM_N && n <= LL_LAYERS
+    invariant n <= LL_LAYERS + 1 && kok(k)
+  {
+    d = get(k.sys, SYS_LLD + (d - 1) * LL_DM_W + 1);
+    n = n + 1;
+  }
+  return own == 0 || d == own;
+}
+
 /// The access a new file of the given st_mode type needs: LL_MAKE_*.
 fn ll_make_for(mode: u64) -> u64 {
   let t = mode / 4096 % 16;

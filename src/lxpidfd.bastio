@@ -192,7 +192,7 @@ fn process_madvise(k: &mut Kernel, pid: u64, fd: u64, iov: u64, vlen: u64, advic
   if p >= NPROC || state(k.procs, p) == FREE || state(k.procs, p) == ZOMBIE {
     return ESRCH;
   }
-  if !cred_root(k.procs, pid) && !same_ids(k.procs, pid, p) {
+  if !pt_may(k, pid, p) {
     return EPERM;
   }
   if vlen > IOV_MAX {
@@ -261,7 +261,7 @@ fn numa_target(k: &Kernel, pid: u64, target: u64) -> u64
   if target >= NPROC || state(k.procs, target) == FREE || state(k.procs, target) == ZOMBIE {
     return ESRCH;
   }
-  if !cred_root(k.procs, pid) && !same_ids(k.procs, pid, target) {
+  if !pt_may(k, pid, target) {
     return EPERM;
   }
   return target;
@@ -355,7 +355,7 @@ fn pidfd_getfd(k: &mut Kernel, pid: u64, fd: u64, target: u64, flags: u64) -> u6
   if p >= NPROC || state(k.procs, p) == FREE || state(k.procs, p) == ZOMBIE {
     return ESRCH;
   }
-  if !cred_root(k.procs, pid) && !same_ids(k.procs, pid, p) {
+  if !pt_may(k, pid, p) {
     return EPERM;
   }
   // Shared descriptors are in the row of whichever member holds them
@@ -382,6 +382,45 @@ fn same_ids(procs: &Buf, a: u64, b: u64) -> bool
     && pget(procs, a, F_GID) == pget(procs, b, F_GID) && pget(procs, a, F_SGID) == pget(procs, b, F_SGID);
 }
 
+/// Whether process pid holds every capability process p may use, or
+/// CAP_SYS_PTRACE over p's user namespace: looking into p, or being its
+/// tracer, then gives it nothing new. Capabilities of two namespaces do not
+/// compare, so across them only the latter counts.
+fn pt_caps(k: &Kernel, pid: u64, p: u64) -> bool
+  requires kok(k) && pid < NPROC && p < NPROC
+{
+  let u = nsk_of(k, NSK_USER, p);
+  if ns_cap_over(k, pid, u, CAP_SYS_PTRACE) {
+    return true;
+  }
+  return nsk_of(k, NSK_USER, pid) == u && cap_perm_v(k, p) & !cap_eff_v(k, pid) == 0;
+}
+
+/// May process pid look into process p: trace it, read or write its memory,
+/// take its descriptors or follow its /proc links? A thread of its own group
+/// it may. Another process needs the same ids, to be dumpable
+/// (src/lxprctl.bastio), and no capability pid lacks (pt_caps), or pid has
+/// CAP_SYS_PTRACE over its user namespace (outright, if it is not dumpable and
+/// came there after its execve, as Linux judges by the namespace its memory
+/// belongs to); and Landlock lets a process look
+/// only into those with at least its own restrictions. Linux's
+/// ptrace_may_access.
+fn pt_may(k: &Kernel, pid: u64, p: u64) -> bool
+  requires kok(k) && pid < NPROC && p < NPROC
+{
+  if tgid(k.procs, p) == tgid(k.procs, pid) {
+    return true;
+  }
+  if !ll_within(k, pid, p) {
+    return false;
+  }
+  let dump = pr_dumpable(k, p);
+  if cap_has(k, pid, CAP_SYS_PTRACE) || ((dump || !pr_moved(k, p)) && ns_cap_over(k, pid, nsk_of(k, NSK_USER, p), CAP_SYS_PTRACE)) {
+    return true;
+  }
+  return same_ids(k.procs, pid, p) && dump && pt_caps(k, pid, p);
+}
+
 /// Slot c is about to hold a new process: pidfds on the one it held
 /// before now name a process that is gone.
 fn pidfd_reuse(k: &mut Kernel, c: u64)
@@ -402,6 +441,7 @@ fn pidfd_reuse(k: &mut Kernel, c: u64)
     }
     h = h + 1;
   }
+  proc_files_end(&mut k, c);                // and /proc files of it (src/lxprocfs.bastio)
 }
 
 /// The descriptor-table row of process p: its group's holder (see
@@ -428,7 +468,7 @@ fn lx_kcmp(k: &mut Kernel, pid: u64, p1: u64, p2: u64, kind: u64, i1: u64, i2: u
   if p1 == 0 || p1 >= NPROC || p2 == 0 || p2 >= NPROC || state(k.procs, p1) == FREE || state(k.procs, p2) == FREE {
     return ESRCH;
   }
-  if !cred_root(k.procs, pid) && (!same_ids(k.procs, pid, p1) || !same_ids(k.procs, pid, p2)) {
+  if !pt_may(k, pid, p1) || !pt_may(k, pid, p2) {
     return EPERM;
   }
   let t = kind % 0x100000000;
@@ -500,7 +540,7 @@ fn process_vm(k: &mut Kernel, pid: u64, write: bool, p: u64, local: u64, lcnt: u
   if p == 0 || p >= NPROC || state(k.procs, p) == FREE || state(k.procs, p) == ZOMBIE {
     return ESRCH;
   }
-  if !cred_root(k.procs, pid) && !same_ids(k.procs, pid, p) {
+  if !pt_may(k, pid, p) {
     return EPERM;
   }
   let tp = fd_row(&mut k, tgid(k.procs, p));   // where the group's space is

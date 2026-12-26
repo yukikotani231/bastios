@@ -4123,6 +4123,9 @@ fn proc_fill(k: &mut Kernel, pid: u64, fd: u64, f: u64, n: u64) -> u64
   if is_ns_file(f) || is_mem_file(f) {
     return EINVAL;                          // as reading an nsfs file is; memory is read by mem_io
   }
+  if proc_private(f) < NPROC && ofd_lacks(k, h, ACC_GONE) {
+    return 0;                               // the program it was about has ended (proc_files_end)
+  }
   let off = of_get(k.ofd, h, 3);
   let mut out = balloc(PROC_OUT);
   let mut g = f;
@@ -4308,12 +4311,15 @@ fn mem_io(k: &mut Kernel, pid: u64, fd: u64, f: u64, va: u64, n: u64, write: boo
   if state(k.procs, p) == ZOMBIE {
     return 0;
   }
-  if tgid(k.procs, p) != tgid(k.procs, pid) && !cred_root(k.procs, pid) && !same_ids(k.procs, pid, p) {
+  if !pt_may(k, pid, p) {
     return EPERM;                           // as for ptrace
   }
   let h = fd_ofd(k, pid, fd);
   if h >= OFD_N {
     return EBADF;
+  }
+  if ofd_lacks(k, h, ACC_GONE) {
+    return 0;                               // its program has ended (proc_files_end)
   }
   let off = of_get(k.ofd, h, 3);
   if off >= 0x800000000000 {
@@ -4730,7 +4736,7 @@ fn magic_target(k: &mut Kernel, pid: u64, n: u64) -> u64
   if pfd == NO_RESULT || pfd / LXNFD >= NPROC {
     return NO_RESULT;
   }
-  if tgid(k.procs, pfd / LXNFD) != tgid(k.procs, pid) && !proc_peek(k.procs, pid, pfd / LXNFD) {
+  if !pt_may(k, pid, pfd / LXNFD) {
     return NO_RESULT;
   }
   let t = pfd / LXNFD;
@@ -4774,34 +4780,66 @@ fn magic_target(k: &mut Kernel, pid: u64, n: u64) -> u64
   return ln;
 }
 
-/// Whether process pid may read process p's /proc links (exe and fd/N):
-/// p itself, root, or a process with the same real, effective and saved
-/// user and group ids, as Linux's PTRACE_MODE_READ_FSCREDS asks (without
-/// its dumpable flag).
-fn proc_peek(procs: &Buf, pid: u64, p: u64) -> bool
-  requires ptab_ok(procs) && pid < NPROC && p < NPROC
+/// The process that /proc file f gives away more of than anyone may know, or
+/// NPROC: the memory map (/proc/PID/maps, smaps, smaps_rollup) and the
+/// auxiliary vector (auxv) tell where its stack, libraries and code lie, mem
+/// is its memory, environ its environment, io counts what it reads and
+/// writes, and fdinfo tells of its descriptors.
+fn proc_private(f: u64) -> u64
+  ensures result <= NPROC
 {
-  return pid == p || cred_root(procs, pid) || same_ids(procs, pid, p);
+  if f < PROC_DEV + 16 {
+    return NPROC;
+  }
+  if f < PROC_DEV + PSYS {
+    let w = (f - PROC_DEV) % 16;
+    if w == PF_MAPS || w == PF_AUXV || w == PF_MEM || w == PF_IO {
+      return (f - PROC_DEV) / 16;
+    }
+    return NPROC;
+  }
+  if f >= PROC_DEV + PSYS + SY_PX && f < PROC_DEV + PSYS + SY_PX + NPROC * PXF_N {
+    let w = (f - PROC_DEV - PSYS - SY_PX) % PXF_N;
+    if w >= PXF_SMAPS_ROLLUP && w <= PXF_SMAPS {
+      return (f - PROC_DEV - PSYS - SY_PX) / PXF_N;
+    }
+    return NPROC;
+  }
+  if f >= PROC_DEV + PSYS + SY_FI && f < PROC_DEV + PSYS + SY_FI + NPROC * LXNFD {
+    return (f - PROC_DEV - PSYS - SY_FI) / LXNFD;
+  }
+  return NPROC;
 }
 
-/// Whether /proc file f is one of another process's whose content tells
-/// pid more than it may know: the memory map (/proc/PID/maps) and the
-/// auxiliary vector (/proc/PID/auxv) give away where its stack, libraries
-/// and code lie, /proc/PID/mem is its memory, and /proc/PID/io counts what
-/// it reads and writes. Linux hides them from anyone who could not ptrace
-/// the process (EACCES at open); so does this, by proc_peek.
-fn proc_secret(procs: &Buf, pid: u64, f: u64) -> bool
-  requires ptab_ok(procs) && pid < NPROC
+/// Whether /proc file f is private to a process (proc_private) that pid may
+/// not look into. Linux hides these files from anyone who could not ptrace
+/// the process (EACCES at open); so does this, by pt_may (src/lxpidfd.bastio).
+fn proc_secret(k: &Kernel, pid: u64, f: u64) -> bool
+  requires kok(k) && pid < NPROC
 {
-  if f < PROC_DEV + 16 || f >= PROC_DEV + PSYS {
-    return false;
+  let p = proc_private(f);
+  return p < NPROC && !pt_may(k, pid, p);
+}
+
+/// Process p has a new program, or its slot a new process: descriptions of
+/// its private /proc files opened before are about the memory that is gone,
+/// and read as empty from now on. The new program may be one the opener may
+/// not look into, or, run with such a descriptor as its standard error, be
+/// made to write into its own memory.
+fn proc_files_end(k: &mut Kernel, p: u64)
+  requires kok(k) && p < NPROC
+  ensures kok(k)
+{
+  let hi = smaller(k.ofd_hi, OFD_N);
+  let mut h = 0;
+  while h < hi
+    invariant h <= hi && hi <= OFD_N && kok(k)
+  {
+    if of_get(k.ofd, h, 0) == OF_DEV && proc_private(of_get(k.ofd, h, 2)) == p {
+      of_set(&mut k.ofd, h, OF_ACC, of_get(k.ofd, h, OF_ACC) | ACC_GONE);
+    }
+    h = h + 1;
   }
-  let p = (f - PROC_DEV) / 16;
-  let w = (f - PROC_DEV) % 16;
-  if p >= NPROC || (w != PF_MAPS && w != PF_AUXV && w != PF_MEM && w != PF_IO) {
-    return false;
-  }
-  return !proc_peek(procs, pid, p);
 }
 
 /// Whether the path at user address path ends in the component "self"
@@ -4829,7 +4867,7 @@ fn path_ends_self(k: &mut Kernel, pid: u64, path: u64) -> bool
 
 /// readlink / readlinkat(dirfd, path, buf, size): the target of
 /// /proc/PID/exe or /proc/PID/fd/N, without a NUL (-EACCES unless
-/// proc_peek); -EINVAL for anything else that exists, since nothing else
+/// pt_may); -EINVAL for anything else that exists, since nothing else
 /// is a symbolic link.
 fn lx_readlink(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, va: u64, size: u64) -> u64
   requires kok(k) && pid < NPROC
@@ -4915,7 +4953,7 @@ fn lx_readlink(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, va: u64, size: u
     if size == 0 || size > 0x7FFFFFFF {
       return EINVAL;
     }
-    if !proc_peek(k.procs, pid, pfd / LXNFD) {
+    if !pt_may(k, pid, pfd / LXNFD) {
       return EACCES;
     }
     let mut lo = balloc(PROC_OUT);
@@ -4943,7 +4981,7 @@ fn lx_readlink(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, va: u64, size: u
     pc = proc_cwd(k.procs, k.fs.xfer, n);
   }
   if pc != NO_RESULT {
-    if !proc_peek(k.procs, pid, pc / 2) {
+    if !pt_may(k, pid, pc / 2) {
       return EACCES;
     }
     let mut lo = balloc(PROC_OUT);
@@ -4977,7 +5015,7 @@ fn lx_readlink(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, va: u64, size: u
   if is_ns_file(f) {
     t = nsf_proc(f);
   }
-  if t >= NPROC || !proc_peek(k.procs, pid, t) {
+  if t >= NPROC || !pt_may(k, pid, t) {
     return EACCES;
   }
   if is_ns_file(f) && state(k.procs, t) == ZOMBIE {
@@ -5164,7 +5202,7 @@ fn core_pattern_write(k: &mut Kernel, pid: u64, va: u64, n: u64) -> u64
   return n;
 }
 
-fn proc_write(k: &mut Kernel, pid: u64, f: u64, va: u64, n: u64) -> u64
+fn proc_write(k: &mut Kernel, pid: u64, fd: u64, f: u64, va: u64, n: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
@@ -5172,7 +5210,7 @@ fn proc_write(k: &mut Kernel, pid: u64, f: u64, va: u64, n: u64) -> u64
     return cg_write(&mut k, pid, f, va, n);   // src/lxcgroup.bastio
   }
   if is_um_file(f) {
-    return um_write(&mut k, pid, f, va, n);   // src/lxuser.bastio
+    return um_write(&mut k, pid, fd, f, va, n);   // src/lxuser.bastio
   }
   if f == PROC_DEV + PSYS + SY_UTS || f == PROC_DEV + PSYS + SY_UTS + 1 {
     return uts_proc_write(&mut k, pid, f - (PROC_DEV + PSYS + SY_UTS), va, n);   // src/lxsys.bastio

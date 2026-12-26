@@ -713,6 +713,8 @@ fn sysd_child_dir(j: u64, i: u64) -> bool {
 // reports for a process nobody has tuned.
 
 const PXF_N: u64 = 14;
+const PXF_SMAPS_ROLLUP: u64 = 11;     // this one, environ (12) and smaps are private to who may look into the process (proc_private)
+const PXF_SMAPS: u64 = 13;
 
 fn px_name(w: u64) -> Str {
   if w == 0 {

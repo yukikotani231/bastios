@@ -563,6 +563,9 @@ fn pt_traceme(k: &mut Kernel, pid: u64) -> u64
   if tr_tracer(k, pid) != 0 || par == 0 || par >= NPROC {
     return EPERM;
   }
+  if !pt_caps(k, par, pid) || !ll_within(k, par, pid) {
+    return EPERM;                           // the parent would gain by it (src/lxpidfd.bastio)
+  }
   tr_put(&mut k, pid, tr_make(par + 1, 0, 0, 0, 0, 0));
   return 0;
 }
@@ -578,7 +581,7 @@ fn pt_attach(k: &mut Kernel, pid: u64, p: u64, seize: bool) -> u64
   if tgid(k.procs, p) == tgid(k.procs, pid) || tr_tracer(k, p) != 0 {
     return EPERM;                           // itself, a thread of its group, or traced already
   }
-  if !cred_root(k.procs, pid) && !same_ids(k.procs, pid, p) {
+  if !pt_may(k, pid, p) {
     return EPERM;
   }
   tr_put(&mut k, p, tr_make(pid + 1, 1, 0, 0, 0, 0));

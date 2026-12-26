@@ -7,12 +7,16 @@ when you change any of them.
 
 ## The model
 
-BastiOS has Linux's model of users, without capabilities: a process has
-real, effective, saved and file-system user and group ids, and up to
-`NGROUPS_KEPT` (16) supplementary groups (`src/lxcred.bastio`, row words
-`F_UID` .. `F_GROUPS` in `src/proc.bastio`). Effective user 0 ("root") is
-the only privilege; where Linux asks for a capability, BastiOS asks for
-root.
+BastiOS has Linux's model of users: a process has real, effective, saved
+and file-system user and group ids, and up to `NGROUPS_KEPT` (16)
+supplementary groups (`src/lxcred.bastio`, row words `F_UID` ..
+`F_GROUPS` in `src/proc.bastio`). Effective user 0 ("root") is the only
+privilege on the machine; where Linux asks for a capability, BastiOS asks
+for root that has not dropped that capability (`cap_has`,
+`src/lxcap.bastio`). The mapped root of a user namespace holds
+capabilities over what that namespace owns and nothing outside it
+(`ns_cap_over`). The ids kept in the process table are always the
+machine's; a user namespace changes only how they are shown and named.
 
 Everything starts as root. The kernel's first program, the native shell,
 runs with every id 0, and so does anything it starts. A process becomes
@@ -73,17 +77,19 @@ whoever its mode admits.
 |---|---|---|
 | Changing ids | `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setfsuid`, `setfsgid`: root sets anything, anyone else moves only between the ids it holds. `setgroups` is root's. | `src/lxcred.bastio` |
 | Files | open, `execve`, `truncate` and `access` check the mode bits; every directory on a path needs search permission; making, removing and renaming names need write and search permission on the directory; a sticky directory keeps others' names; `chmod` and `utime` with times are the owner's; `chown` is root's, or the owner's to one of its groups, and clears the set-ID bits; new files belong to their maker and take the umask; a set-group-ID directory passes its group on. Root passes every check, but runs only files with an execute bit. | `src/lxperm.bastio` |
-| Set-ID programs | `execve` of a file with the set-user-ID (set-group-ID) bit runs it with its owner's user (group) id, except in a loop-mounted image, which is `nosuid`: its maker chose its owners and modes. | `exec_ids`, `src/lxperm.bastio` |
+| Set-ID programs | `execve` of a file with the set-user-ID (set-group-ID) bit runs it with its owner's user (group) id. The bits are ignored in a loop-mounted image and on a `nosuid` mount (also for a file run by a descriptor opened there), under `no_new_privs`, when the caller's user namespace does not map the file's owner and group, while the caller shares its root and working directory with another process (`CLONE_FS`), and while a process that could not trace root's traces it. Such a program starts with `AT_SECURE` set, is not dumpable, and loses its parent-death signal. | `exec_creds`, `exec_may_gain`, `src/lxperm.bastio` |
 | Signals | `kill`, `tkill`, `tgkill` and `rt_sigqueueinfo` need root, or the sender's real or effective user id to match the target's real or saved one; `SIGCONT` reaches any process in the sender's session. | `may_signal`, `src/lxsig.bastio` |
 | Waiting | `wait4` and `waitid` reach only the caller's own children. | `src/lxproc.bastio` |
-| Other processes | `prlimit64` and `setpriority` change another user's process only as root; `setpgid` moves only a child in the caller's session that has not run `execve`; `readlink` of `/proc/PID/exe` and `/proc/PID/fd/N` needs root or the same real, effective and saved user and group ids (`EACCES`). | `lx_prlimit`, `src/lxrlimit.bastio`; `lx_setpriority`, `src/lxprio.bastio`; `lx_setpgid`, `src/lxmisc.bastio`; `proc_peek`, `src/lxprocfs.bastio` |
+| Other processes | `prlimit64` and `setpriority` change another user's process only as root; `setpgid` moves only a child in the caller's session that has not run `execve`; `readlink` of `/proc/PID/exe`, `cwd`, `root`, `ns/*` and `fd/N` needs the right to look into the process (next line; `EACCES`). | `lx_prlimit`, `src/lxrlimit.bastio`; `lx_setpriority`, `src/lxprio.bastio`; `lx_setpgid`, `src/lxmisc.bastio` |
+| Looking into a process | One rule, Linux's `ptrace_may_access`, for `ptrace`, `process_vm_readv` and `writev`, `pidfd_getfd`, `kcmp`, `perf_event_open` and the `/proc/PID` files that tell of memory, layout, environment and descriptors. The caller needs `CAP_SYS_PTRACE` over the target's user namespace; or its own ids must be all of the target's (real, effective, saved), the target must be dumpable and must hold no capability the caller lacks. A process stops being dumpable when it changes its effective or file-system ids, when it starts as a set-ID program, or by `prctl(PR_SET_DUMPABLE, 0)`; an ordinary `execve` makes it dumpable again. A process under Landlock reaches only processes under the same rules or more. | `pt_may`, `src/lxpidfd.bastio`; `ll_within`, `src/lxlandlock.bastio` |
+| User namespaces | Anyone may make one, as on Linux. Writing `uid_map` and `gid_map` more broadly than one's own id takes privilege of both the writer and the process that opened the file, so a set-user-ID program given the file as its output writes nothing. A process whose threads or whose root directory (`CLONE_FS`) are shared cannot enter a new one. | `um_write`, `src/lxuser.bastio`; `ns_may_join`, `src/lxnsk.bastio` |
 | SysV IPC | message queues, semaphores and shared memory check their mode bits, the group bits for a process whose file-system group or a supplementary group is the set's; `IPC_SET` and `IPC_RMID` are for the owner, the creator or root; `SHM_LOCK` is root's, or the owner's under a nonzero `RLIMIT_MEMLOCK`. | `ipc_may`, `ipc_owner`, `src/lxipc.bastio` |
 | The system | `reboot`, `mount`, `umount2`, `sethostname`, `setdomainname`, `settimeofday`, `clock_settime`, `adjtimex` and `clock_adjtime` (when they change something) are root's; device nodes cannot be made at all. | `src/linux.bastio`, `src/lxmount.bastio`, `src/lxsys.bastio`, `src/lxevent.bastio` |
 | Shared file mappings | `mmap` refuses a writable `MAP_SHARED` mapping of a file opened without write permission, and `mprotect` refuses to make one writable later (`EACCES`). Only a file opened for writing is mapped through the page cache's own pages; from a read-only descriptor, a shared mapping is a copy, so even a mapping `mprotect` cannot see (past the `MAP_N` recorded per process) changes no one else's view of the file. The cost: such a mapping does not see later writes to the file. | `lx_mmap`, `src/linux.bastio`; `map_no_write`, `src/lxmem.bastio` |
 | Unix sockets | `bind` to a path makes a socket file there, with the checks for making any file (write and search permission on the directory) and the umask; `connect` needs write permission on that file, so its mode, owner and group say who may connect. `connect` finds the socket by the file itself, so a renamed socket file or another hard link to it still leads there. | `ux_mkfile`, `ux_may_connect`, `src/lxunix.bastio` |
 | Devices | `/dev/loop0`..`7` and `/dev/loop-control` are `rw-rw----` for root and group disk (6), and open checks it: a loop device reads and writes whatever file it is bound to. `/dev/console` is `rw--w----` for root, and open checks it. `/dev/null`, `zero`, `random`, `urandom` and `tty` are open to everyone; there are no raw disk or memory devices. | `lx_open`, `src/lxfd.bastio`; `dev_meta`, `src/lxdev.bastio` |
 | Address space layout | Each `execve` draws 128 bits from the `/dev/urandom` generator. They become the 16 bytes `AT_RANDOM` points at (what libc takes its stack-protector canary and pointer guard from), and they move the layout, as Linux's `kernel.randomize_va_space` does. Level 1: the stack (up to 512 KiB down, in steps of 16 bytes), the top of the mmap area and the dynamic linker (up to 64 GiB down), and a position-independent program (up to 16 GiB up). Level 2, the default: the program break too (up to 32 MiB above the image). Level 0, or `personality(ADDR_NO_RANDOMIZE)` (kept across `execve`), turns it off. A fixed-address program (`ET_EXEC`) cannot move. | `layout_rnd`, `src/lxdev.bastio`; `load_image`, `src/proc.bastio`; `init_stack`, `src/elf.bastio` |
-| Other users' layout | `/proc/PID/maps`, `auxv`, `mem` and `io` of a process open (`EACCES`) only for a process that could ptrace it: root, or the same real, effective, saved and file-system ids. They would give the layout away. | `proc_secret`, `src/lxprocfs.bastio`; `lx_open_tail`, `src/lxfd.bastio` |
+| Other users' layout | `/proc/PID/maps`, `smaps`, `smaps_rollup`, `auxv`, `environ`, `fdinfo`, `mem` and `io` of a process open (`EACCES`) only for a process that may look into it. A descriptor opened before the process ran another program reads as empty afterwards, so it does not tell a set-user-ID program's layout. | `proc_secret`, `src/lxprocfs.bastio`; `lx_open_tail`, `src/lxfd.bastio` |
 | Ports | binding a UDP or TCP port below 1024 is root's (`EACCES`). | `may_bind`, `src/lxsock.bastio` |
 | Native calls | Any program can raise `int 0x80`, the native ABI (`src/syscall.bastio`), a Linux program included. Its file, network, power and reboot calls check no permissions, so a process that is not root may make only the calls that touch nothing of anyone else's: console I/O, starting and waiting for its own children (which keep its ids), yielding, its pid, `SYS_INFO`'s counters, the process list, and `SYS_KILL` of a process `may_signal` allows. Everything else gives `NO_RESULT`. | `native_allowed`, `src/syscall.bastio`; `spawn`, `src/proc.bastio` |
 
@@ -91,7 +97,8 @@ The proofs state some of these as properties of the functions that decide
 them: `native_allowed` proves that a process that is not root gets no
 call past `SYS_KILL`, and `may_bind` that a port below 1024 is bound only
 by root. The rest are checked by tests, not proved: `test/compat/progs/t_cred.c`,
-`t_perm.c`, `t_sysv.c` and `t_isol.c` drop to nobody and try each rule.
+`t_perm.c`, `t_sysv.c`, `t_isol.c` and `t_privesc.c` drop to nobody and
+try each rule.
 
 ## Not done
 
@@ -111,18 +118,15 @@ Known gaps, most serious first.
    Linux it is `ENXIO` without a controlling terminal); names of unix
    sockets in the abstract namespace (a leading 0 byte) have no
    permissions, as on Linux.
-4. Not implemented, so not a hole: `/proc/PID/environ`, `iopl` and
-   `ioperm`, and `swapon` all fail (`ENOSYS` or missing); `syslog` answers but the kernel keeps no log. (`chroot` and
+4. Not implemented, so not a hole: `iopl` and `ioperm`, and `swapon` all fail (`ENOSYS` or missing); `syslog` answers but the kernel keeps no log. (`chroot` and
    `pivot_root` exist: `chroot` needs root, `pivot_root` works on a mount
    namespace's own mounts.) `process_vm_readv`,
-   `process_vm_writev`, `pidfd_getfd`, `kcmp` and `ptrace` (`PTRACE_ATTACH`
-   and `PTRACE_SEIZE`; `PTRACE_TRACEME` lets a process's parent trace it,
-   as on Linux) reach another process only
-   with the same user and group ids (real, effective, saved and
-   file-system), or as root
-   (`src/lxpidfd.bastio`, `src/lxptrace.bastio`), as Linux's
-   `PTRACE_MODE_ATTACH_REALCREDS` asks; there is no Yama ptrace scope on
-   top of that, and no `CAP_SYS_PTRACE` or dumpable flag. A tracer cannot
+   `process_vm_writev`, `pidfd_getfd`, `kcmp` and `ptrace` reach another
+   process as "Looking into a process" above says; there is no Yama ptrace
+   scope on top of that, and the names in `/proc/PID/fd` can be listed by
+   anyone (what they lead to cannot). A process of the machine's root
+   keeps its rights over the machine when it enters a user namespace of
+   its own, where Linux takes them away. A tracer cannot
    give a tracee a kernel address, a segment or the trap flag: the entry to
    user mode (`boot/boot.S`) takes only the general registers, rip, rsp,
    the arithmetic flags, the trap flag (which a user program may set itself)

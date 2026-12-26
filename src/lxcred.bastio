@@ -314,7 +314,9 @@ fn cred_in(k: &Kernel, pid: u64, g: u64, a: u64) -> u64
 
 /// System call n of process pid, with its first three arguments. In a user
 /// namespace the ids go through its maps (src/lxuser.bastio), and its
-/// mapped root may change them to mapped ones.
+/// mapped root may change them to mapped ones. A process whose effective or
+/// file-system ids change stops being dumpable and loses its parent-death
+/// signal: it may still hold what the old ids gave it.
 fn lx_cred_call(k: &mut Kernel, pid: u64, n: u64, a0: u64, b0: u64, c0: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
@@ -331,6 +333,10 @@ fn lx_cred_call(k: &mut Kernel, pid: u64, n: u64, a0: u64, b0: u64, c0: u64) -> 
   } else if !root {
     root = ns_cap(k, pid, CAP_SETGID);
   }
+  let eu = id_get(k.procs, pid, F_UID, true);
+  let eg = id_get(k.procs, pid, F_GID, true);
+  let fu = id_get(k.procs, pid, F_SUID, true);
+  let fg = id_get(k.procs, pid, F_SGID, true);
   let a = cred_in(k, pid, g, a0);
   let b = cred_in(k, pid, g, b0);
   let c = cred_in(k, pid, g, c0);
@@ -376,6 +382,11 @@ fn lx_cred_call(k: &mut Kernel, pid: u64, n: u64, a0: u64, b0: u64, c0: u64) -> 
     r = get_res_id(&mut k, pid, 1, F_GID, F_SGID, a0, b0, c0);
   } else if n == LX_SETGROUPS {
     r = lx_setgroups(&mut k, pid, a0, b0);
+  }
+  if id_get(k.procs, pid, F_UID, true) != eu || id_get(k.procs, pid, F_GID, true) != eg
+     || id_get(k.procs, pid, F_SUID, true) != fu || id_get(k.procs, pid, F_SGID, true) != fg {
+    pr_dump_set(&mut k, pid, false);        // src/lxprctl.bastio
+    pr_no_death(&mut k, pid);
   }
   ret(&mut k.procs, pid, r);
   return KEEP;

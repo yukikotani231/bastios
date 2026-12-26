@@ -2198,7 +2198,7 @@ fn lx_write_fd(con: &mut Con, k: &mut Kernel, pid: u64, fd: u64, va: u64, n0: u6
     return mem_io(&mut k, pid, fd, d.x, va, n, true);   // /proc/PID/mem (src/lxprocfs.bastio)
   }
   if d.kind == K_DEV && d.x >= PROC_DEV {
-    return proc_write(&mut k, pid, d.x, va, n);   // a sysctl open for writing (src/lxprocfs.bastio)
+    return proc_write(&mut k, pid, fd, d.x, va, n);   // a sysctl open for writing (src/lxprocfs.bastio)
   }
   if d.kind == K_DEV && d.x == DEV_FULL {
     return ENOSPC;                          // /dev/full has no room, whatever is written
