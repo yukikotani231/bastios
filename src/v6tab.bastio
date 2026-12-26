@@ -30,10 +30,10 @@ fn is_v6tok(ip: u64) -> bool
   return V6_BASE <= ip && ip < V6_BASE + V6_TOKS;
 }
 
-/// A copy of b with room for `want` words; an empty buffer when memory runs
+/// A copy of b (its first words) with room for `want`; an empty buffer when memory runs
 /// out.
 fn buf_more(b: &Buf, want: u64) -> Buf
-  requires len(b) <= want
+  requires want <= 65536
   ensures len(result) == want || len(result) == 0
 {
   let mut nb = try_alloc(want);
@@ -42,8 +42,8 @@ fn buf_more(b: &Buf, want: u64) -> Buf
     return alloc(0);
   }
   let mut i = 0;
-  while i < len(b)
-    invariant i <= len(b) && len(nb) == want && len(b) <= want
+  while i < len(b) && i < want
+    invariant i <= len(b) && len(nb) == want
   {
     nb = set(nb, i, get(b, i));
     i = i + 1;
@@ -80,7 +80,7 @@ fn vset(n: &mut Net, i: u64, f: u64, v: u64)
 /// The row token tok names, or V6N if it stands for nothing (any more).
 fn tok_row(n: &Net, tok: u64) -> u64
   requires net_ok(n)
-  ensures result <= V6N
+  ensures result <= V6N && (result < V6N ==> (V6_BASE <= tok && tok < V6_BASE + V6_TOKS))
 {
   if !is_v6tok(tok) {
     return V6N;
@@ -669,7 +669,7 @@ fn v6_if_up(n: &mut Net, i: u64)
       v6_wake(&mut n, n.now);
     }
   } else if k == IFK_VETH || k == IFK_BRIDGE {
-    a6_add(&mut n, i, LL_HI, v6_iid(iw(n, i, IF_MAC)), 64, 0, FOREVER_TICKS, FOREVER_TICKS);
+    a6_add(&mut n, i, LL_HI, v6_iid(iw(n, i, IF_MAC) % MAC_LIMIT), 64, 0, FOREVER_TICKS, FOREVER_TICKS);
   }
 }
 

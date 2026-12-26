@@ -2880,12 +2880,11 @@ fn nic_tick(c: &mut Nic, now: u64)
 /// renewal at T1, or its end; what v6_tick does next), or a very long time:
 /// no card.
 fn nic_dhcp_due(c: &Nic, now: u64) -> u64
-  requires now <= 1152921504606846976
 {
   match c {
     Nic::None => { return 1099511627776; },
     Nic::Up(n) => {
-      let mut due = now + 1099511627776;
+      let mut due = FOREVER_TICKS;
       if n.dhcp_state == DHCP_BOUND {
         due = smaller(n.dhcp_t1, n.dhcp_end);
       }

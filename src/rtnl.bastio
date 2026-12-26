@@ -939,7 +939,7 @@ fn rt_getroute6(n: &mut Net, b: &Bytes, at: u64, end: u64, seq: u64, port: u64) 
   } else {
     nl_b(&mut n, 1);                  // RTN_UNICAST
   }
-  nl_32(&mut n, 0x200);               // RTM_F_CLONED
+  nl_32(&mut n, 0);
   nla_put32(&mut n, RTA_TABLE, table);
   nla_in6(&mut n, RTA_DST, hi, lo);
   if !mine && w.hop != tok {

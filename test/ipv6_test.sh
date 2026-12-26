@@ -28,7 +28,8 @@ HOST_MAC = bytes.fromhex("525500000202")
 ROUTER_LL = ipaddress.IPv6Address("fe80::2").packed
 ON_LINK = ipaddress.IPv6Address("2001:db8:1::2").packed
 OFF_LINK = ipaddress.IPv6Address("2001:db8:99::5").packed
-OURS = {ROUTER_LL, ON_LINK, OFF_LINK}
+NARROW = ipaddress.IPv6Address("2001:db8:98::9").packed      # behind a link that takes 1280 bytes
+OURS = {ROUTER_LL, ON_LINK, OFF_LINK, NARROW}
 GUEST_LL = ipaddress.IPv6Address("fe80::5054:ff:fe12:3456").packed
 GUEST_GL = ipaddress.IPv6Address("2001:db8:1::5054:ff:fe12:3456").packed
 ALL_NODES = ipaddress.IPv6Address("ff02::1").packed
@@ -71,6 +72,7 @@ class Wire:
         self.got = []                   # (kind, details) seen from the guest
         self.tcp = {}                   # guest port -> state of a connection to :80
         self.bad = []                   # frames from the guest with a wrong checksum
+        self.frags = {}                 # identification -> the parts of a datagram
         self.cli = []                   # TCP segments from the guest to the script's client port
 
     def send(self, f):
@@ -90,6 +92,17 @@ class Wire:
         if len(p) != plen:
             self.bad.append("short")
             return
+        if nh == 0:                     # hop-by-hop options (an MLD report's router alert)
+            nh, n = p[0], 8 + 8 * p[1]
+            p = p[n:]
+        if nh == 44:                    # a fragment: held until all are there
+            self.frag(src, dst, p)
+            return
+        if dst == NARROW and plen + 40 > 1280:
+            big = struct.pack("!BBHI", 2, 0, 0, 1280) + f[14:14 + 1232]
+            self.got.append(("too-big", plen))
+            self.send(ip6(58, ROUTER_LL, src, big, at=2))
+            return
         if not ok_sum(nh, src, dst, p):
             self.bad.append(f"checksum nh={nh}")
             return
@@ -100,11 +113,31 @@ class Wire:
         elif nh == 17 and dst in OURS:
             sport, dport = struct.unpack("!HH", p[:4])
             self.got.append(("udp", dst, f[0:6]))
+            if dport == 9:              # nobody there: port unreachable
+                self.send(ip6(58, dst, src, struct.pack("!BBHI", 1, 4, 0, 0) + f[14:14 + 1232], at=2))
             if dport == 7:
                 u = struct.pack("!HHHH", 7, sport, len(p), 0) + p[8:]
                 self.send(ip6(17, dst, src, u, at=6))
         elif nh == 6 and dst == ON_LINK:
             self.tcp_in(src, p)
+
+    def frag(self, src, dst, p):
+        nh, _, off, ident = struct.unpack("!BBHI", p[:8])
+        d = self.frags.setdefault(ident, {})
+        d[off & ~7] = p[8:]
+        if not off & 1:
+            d["end"] = (off & ~7) + len(p) - 8
+        whole = b"".join(d[k] for k in sorted(k for k in d if k != "end"))
+        if len(p) + 40 > 1280:
+            self.bad.append("a fragment longer than the path takes")
+        if d.get("end") == len(whole):
+            if not ok_sum(nh, src, dst, whole):
+                self.bad.append("checksum of a datagram in fragments")
+                return
+            sport, dport = struct.unpack("!HH", whole[:4])
+            self.got.append(("fragments", dst, len(whole)))
+            u = struct.pack("!HHHH", 7, sport, len(whole), 0) + whole[8:]
+            self.send(ip6(17, dst, src, u, at=6))
 
     def icmp(self, f, src, dst, p, hops):
         kind = p[0]
@@ -127,11 +160,13 @@ class Wire:
             self.got.append(("ping", dst, f[0:6]))
             self.send(ip6(58, dst, src, bytes([129, 0, 0, 0]) + p[4:], at=2))
 
-    def ra(self, prefix="2001:db8:1::"):
+    def ra(self, prefix="2001:db8:1::", over=None):
         ra = struct.pack("!BBHBBHII", 134, 0, 0, 64, 0, 1800, 0, 0)
         ra += bytes([1, 1]) + HOST_MAC
         ra += struct.pack("!BBHI", 25, 3, 0, 1800) + ipaddress.IPv6Address("2001:db8:1::53").packed   # RDNSS
         ra += struct.pack("!BBBBIII", 3, 4, 64, 0xC0, 86400, 14400, 0) + ipaddress.IPv6Address(prefix).packed
+        if over:                        # a prefix that is no longer
+            ra += struct.pack("!BBBBIII", 3, 4, 64, 0xC0, 0, 0, 0) + ipaddress.IPv6Address(over).packed
         self.send(ip6(58, ROUTER_LL, ALL_NODES, ra, hops=255, at=2))
 
     def tcp_in(self, src, p):
@@ -228,9 +263,12 @@ snm = ipaddress.IPv6Address("ff02::1:ff12:3456").packed
 wire.send(ip6(58, ROUTER_LL, snm, ns, hops=255, at=2))
 check(until(lambda: any(g[0] == "na" and g[1] == GUEST_GL and g[2] == GUEST_MAC and g[3] == 255 for g in wire.got), 5),
       "answers a neighbor solicitation for its global address with its MAC")
-# Duplicate address detection by another node (RFC 4861 7.2.4): a solicitation
+# Duplicate address detection by another node (RFC 4861 7.2.4), once the guest
+# is done with its own (a probe for the same address before that is another
+# node with the same claim, and the guest would give it up): a solicitation
 # from :: for its address is answered to all nodes, Solicited flag clear. One
 # with a code other than 0 is ignored (RFC 4861 7.1.1).
+until(lambda: False, 1.5)
 before = len(wire.got)
 dad = struct.pack("!BBHI", 135, 0, 0, 0) + GUEST_LL
 wire.send(ip6(58, bytes(16), snm, dad, hops=255, at=2))
@@ -307,6 +345,15 @@ wire.send(ip6(17, ON_LINK, GUEST_GL, u, at=6))
 check(until(lambda: any(g[0] == "unreach" and g[1] == GUEST_GL and g[2] == ON_LINK and g[3] == 4
                         and g[4][40:46] == u[:6] for g in wire.got), 5),
       "a datagram to a closed port is answered with destination unreachable (port) quoting it")
+# An IPv4 packet from 240.0.0.0/8, where the stack keeps IPv6 peers, is not one
+# from such a peer: nobody hears of it.
+tok = bytes([0xF0, 0, 0, 1])
+v4 = struct.pack("!BBHHHBBH", 0x45, 0, 33, 1, 0, 64, 17, 0) + tok + bytes([10, 0, 2, 15])
+v4 = v4[:10] + struct.pack("!H", csum(v4)) + v4[12:]
+before = len(wire.got)
+wire.send(GUEST_MAC + HOST_MAC + b"\x08\x00" + v4 + struct.pack("!HHHH", 4000, 9001, 13, 0) + b"forge" + bytes(13))
+until(lambda: False, 1)
+check(not any(g[0] == "udp-back" for g in wire.got[before:]), "an IPv4 packet from 240.0.0.0/8 is not taken for an IPv6 peer's")
 def tseg(fl, s, a, body=b""):
     t = struct.pack("!HHIIBBHHH", 4001, 9002, s, a, 5 << 4, fl, 65535, 0, 0) + body
     wire.send(ip6(6, ON_LINK, GUEST_GL, t, at=16))
@@ -320,13 +367,35 @@ if syn:
     check(reply == b"peer 2001:db8:1::2 port 4001 own 2001:db8:1:0:5054:ff:fe12:3456\n",
           f"getpeername and getsockname of the accepted connection are IPv6 ({reply!r})")
 
+# A redirect (RFC 4861 8) from the router: 2001:db8:97::4 is on the link after all.
+MOVED = ipaddress.IPv6Address("2001:db8:97::4").packed
+def ping_moved():
+    mark = len(out)
+    type_line("/disk/ipv6probe ping 2001:db8:97::4 &")
+    until(lambda: b"sent" in out[mark:], 20)
+    until(lambda: False, 0.5)
+before = len(wire.got)
+ping_moved()
+check(not any(g[0] == "ns" and g[1] == MOVED for g in wire.got[before:]), "an address behind the router is not asked for on the link")
+red = struct.pack("!BBHI", 137, 0, 0, 0) + MOVED + MOVED + bytes([2, 1]) + HOST_MAC
+wire.send(ip6(58, ON_LINK, GUEST_GL, red, hops=255, at=2))         # not from the router: ignored
+before = len(wire.got)
+ping_moved()
+check(not any(g[0] == "ns" and g[1] == MOVED for g in wire.got[before:]), "a redirect from another node than the router is ignored")
+red = struct.pack("!BBHI", 137, 0, 0, 0) + MOVED + MOVED
+wire.send(ip6(58, ROUTER_LL, GUEST_GL, red, hops=255, at=2))
+until(lambda: False, 0.3)
+before = len(wire.got)
+ping_moved()
+check(any(g[0] == "ns" and g[1] == MOVED for g in wire.got[before:]), "after the router's redirect it is")
+
 # A router advertisement with another prefix: a netlink listener in the IPv6
-# address and route groups hears the old address and route go and the new ones come.
+# address and route groups hears the old route go, the old address deprecated and the new ones come.
 mark = len(out)
 type_line("/disk/ipv6probe rtnl &")
 ready = until(lambda: b"ready" in out[mark:], 30)
 check(ready, "the rtnetlink listener is up")
-wire.ra("2001:db8:2::")
+wire.ra("2001:db8:2::", over="2001:db8:1::")
 done = until(lambda: b"done " in out[mark:], 30)
 text = out[mark:].decode(errors="replace").replace("\r", "")
 for line in text.split("\n"):

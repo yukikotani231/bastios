@@ -4,8 +4,6 @@
  * a static PIE and run from the test's disk. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
-
-
 #include <errno.h>
 #include <netinet/icmp6.h>
 #include <netinet/in.h>
@@ -240,7 +238,9 @@ static int serve(void) {
 /* Router advertisement changes, heard on rtnetlink: joins the IPv6 address
  * and route groups (and, on a second socket, only the IPv4 address group),
  * says "ready", and waits for the test script's second advertisement, which
- * moves the prefix from 2001:db8:1::/64 to 2001:db8:2::/64. */
+ * brings 2001:db8:2::/64 and says that 2001:db8:1::/64 is over: it is off
+ * the link at once, and the address made from it is kept but deprecated (RFC
+ * 4862 5.5.3: one message does not take an address away). */
 static int nl_group_socket(unsigned groups) {
     int s = socket(AF_NETLINK_, SOCK_RAW, NETLINK_ROUTE_);
     struct { uint16_t family, pad; uint32_t pid, groups; } sa = {AF_NETLINK_, 0, 0, groups};
@@ -257,9 +257,9 @@ static int rtnl_events(void) {
     inet_pton(AF_INET6, "2001:db8:2::", new_pfx);
     report(s >= 0 && other >= 0, "netlink sockets bind to the IPv6 and IPv4 groups", "bind");
     printf("ready\n");
-    int del_addr = 0, new_addr = 0, del_route = 0, new_route = 0, stray = 0;
+    int dep_addr = 0, new_addr = 0, del_route = 0, new_route = 0, stray = 0;
     char why[64] = "other message";
-    for (int round = 0; round < 40 && !(del_addr && new_addr && del_route && new_route); round++) {
+    for (int round = 0; round < 40 && !(dep_addr && new_addr && del_route && new_route); round++) {
         struct pollfd p = {.fd = s, .events = POLLIN};
         if (poll(&p, 1, 500) != 1) continue;
         unsigned char b[8192];
@@ -280,7 +280,7 @@ static int rtnl_events(void) {
                 if (al < 4 || a + al > o + ml) break;
                 if (al == 20 && at == 1) {                         /* IFA_ADDRESS, RTA_DST */
                     const void *v = b + a + 4;
-                    if (ty == 21 && !memcmp(v, old_gl, 16)) del_addr = 1;
+                    if (ty == 20 && !memcmp(v, old_gl, 16) && b[o + 18] & 0x20) dep_addr = 1;   /* IFA_F_DEPRECATED */
                     if (ty == 20 && !memcmp(v, new_gl, 16)) new_addr = 1;
                     if (ty == 25 && !memcmp(v, old_pfx, 16)) del_route = 1;
                     if (ty == 24 && !memcmp(v, new_pfx, 16)) new_route = 1;
@@ -290,9 +290,9 @@ static int rtnl_events(void) {
             o += (ml + 3) & ~3u;
         }
     }
-    report(del_addr, "a new prefix withdraws the old IPv6 address (RTM_DELADDR)", "not heard");
+    report(dep_addr, "an address whose prefix is over is announced as deprecated", "not heard");
     report(new_addr, "a new prefix announces the new IPv6 address (RTM_NEWADDR)", "not heard");
-    report(del_route, "a new prefix withdraws the old on-link route (RTM_DELROUTE)", "not heard");
+    report(del_route, "a prefix that is over takes its on-link route away (RTM_DELROUTE)", "not heard");
     report(new_route, "a new prefix announces the new on-link route (RTM_NEWROUTE)", "not heard");
     report(stray == 0, "nothing but address and route messages in those groups", why);
     char b[512];
@@ -302,9 +302,116 @@ static int rtnl_events(void) {
     return fails != 0;
 }
 
+/* Addresses as sockets see them: scope ids, binding to one of several
+ * addresses, where a connected socket sends from, and errors. */
+static void sockets(void) {
+    struct sockaddr_in6 a, me;
+    socklen_t l;
+    char b[2048], txt[64];
+    int s = socket(AF_INET6, SOCK_DGRAM, 0), t, one = 1;
+    struct pollfd p = {.events = POLLIN};
+
+    /* A link-local peer is named with its interface, and reads back so. */
+    a = addr("fe80::2", 7);
+    a.sin6_scope_id = 2;
+    sendto(s, "x", 1, 0, (void *)&a, sizeof a);
+    p.fd = s;
+    memset(&me, 0, sizeof me);
+    l = sizeof me;
+    report(poll(&p, 1, 3000) == 1 && recvfrom(s, b, sizeof b, 0, (void *)&me, &l) == 1 && me.sin6_scope_id == 2,
+           "a datagram from a link-local address has its scope id", "sin6_scope_id");
+    a.sin6_scope_id = 77;
+    report(sendto(s, "x", 1, 0, (void *)&a, sizeof a) < 0, "a scope id that names no interface is refused", "sent");
+
+    /* A connected socket has the source address its route picks. */
+    a = addr("2001:db8:99::5", 7);
+    l = sizeof me;
+    report(connect(s, (void *)&a, sizeof a) == 0 && getsockname(s, (void *)&me, &l) == 0 &&
+               strcmp(inet_ntop(AF_INET6, &me.sin6_addr, txt, sizeof txt), "2001:db8:1:0:5054:ff:fe12:3456") == 0 && me.sin6_port,
+           "a connected UDP socket's name is our global address", txt);
+    a = addr("fe80::2", 7);
+    l = sizeof me;
+    report(connect(s, (void *)&a, sizeof a) == 0 && getsockname(s, (void *)&me, &l) == 0 &&
+               strcmp(inet_ntop(AF_INET6, &me.sin6_addr, txt, sizeof txt), "fe80::5054:ff:fe12:3456") == 0 && me.sin6_scope_id == 2,
+           "connected to a link-local peer it is the link-local one", txt);
+    close(s);
+
+    /* The port unreachable a peer answers with is the socket's error. */
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    a = addr("2001:db8:1::2", 9);
+    int refused = connect(s, (void *)&a, sizeof a) == 0 && send(s, "x", 1, 0) == 1;
+    p.fd = s;
+    poll(&p, 1, 3000);
+    report(refused && recv(s, b, 1, MSG_DONTWAIT) < 0 && errno == ECONNREFUSED, "an ICMPv6 port unreachable is ECONNREFUSED", "recv");
+    close(s);
+
+    /* Nobody has this address: the connection fails when no neighbour answers. */
+    s = socket(AF_INET6, SOCK_STREAM, 0);
+    a = addr("2001:db8:1::dead", 80);
+    time_t t0 = time(0);
+    report(connect(s, (void *)&a, sizeof a) < 0 && errno == EHOSTUNREACH && time(0) - t0 < 10,
+           "connecting to an address nobody on the link has is EHOSTUNREACH", "connect");
+    close(s);
+
+    /* A socket bound to ::1 is there only. */
+    s = socket(AF_INET6, SOCK_STREAM, 0);
+    a = addr("::1", 9010);
+    report(bind(s, (void *)&a, sizeof a) == 0 && listen(s, 2) == 0, "a listener binds to ::1", "bind");
+    t = socket(AF_INET6, SOCK_STREAM, 0);
+    a = addr("2001:db8:1::5054:ff:fe12:3456", 9010);
+    report(connect(t, (void *)&a, sizeof a) < 0 && errno == ECONNREFUSED, "it is not reached at another of our addresses", "connect");
+    close(t);
+    t = socket(AF_INET6, SOCK_STREAM, 0);
+    a = addr("::1", 9010);
+    report(connect(t, (void *)&a, sizeof a) == 0, "it is reached at ::1", "connect");
+    report(file_has("/proc/net/tcp6", " 00000000000000000000000001000000:2332 00000000000000000000000000000000:0000 0A "),
+           "/proc/net/tcp6 lists it", "no line");
+    report(!file_has("/proc/net/tcp", ":2332 "), "/proc/net/tcp does not", "listed");
+    close(t);
+    close(s);
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    a = addr("2001:db8:1::77", 0);
+    report(bind(s, (void *)&a, sizeof a) < 0 && errno == EADDRNOTAVAIL, "binding to an address that is not ours is EADDRNOTAVAIL", "bind");
+
+    /* Families do not mix where they must not. */
+    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons(7)};
+    v4.sin_addr.s_addr = htonl(0xF0000001);
+    t = socket(AF_INET, SOCK_DGRAM, 0);
+    report(sendto(t, "x", 1, 0, (void *)&v4, sizeof v4) < 0, "240.0.0.0/8 is no way around to an IPv6 address", "sent");
+    a = addr("::1", 7);
+    report(sendto(t, "x", 1, 0, (void *)&a, sizeof a) < 0 && errno == EAFNOSUPPORT, "an AF_INET socket refuses an IPv6 address", "sent");
+    close(t);
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+    a = addr("::ffff:127.0.0.1", 7);
+    report(sendto(s, "x", 1, 0, (void *)&a, sizeof a) < 0 && errno == ENETUNREACH, "an IPv6-only socket refuses an IPv4 one", "sent");
+    close(s);
+
+    /* The path takes less than the link: the script answers a large datagram
+     * to 2001:db8:98::9 with Packet Too Big (1280) and echoes it once it
+     * comes in fragments. */
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    a = addr("2001:db8:98::9", 7);
+    memset(b, 'm', sizeof b);
+    int back = 0;
+    p.fd = s;
+    for (int i = 0; i < 10 && !back; i++) {
+        sendto(s, b, 1400, 0, (void *)&a, sizeof a);
+        if (poll(&p, 1, 500) == 1) back = recv(s, b, sizeof b, 0);
+    }
+    report(back == 1400, "a datagram too big for the path goes in fragments", "no echo");
+    close(s);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && strcmp(argv[1], "rtnl") == 0) return rtnl_events();
+    if (argc > 2 && strcmp(argv[1], "ping") == 0) {             /* one datagram to an address */
+        struct sockaddr_in6 to = addr(argv[2], 7);
+        int s = socket(AF_INET6, SOCK_DGRAM, 0);
+        sendto(s, "x", 1, 0, (void *)&to, sizeof to);
+        printf("sent\n");
+        return 0;
+    }
     if (argc > 1) return serve();
     char from[64] = "";
 
@@ -330,7 +437,7 @@ int main(int argc, char **argv) {
         inet_pton(AF_INET6, "fe80::2", rt);
         report(file_has("/proc/net/if_inet6", "00000000000000000000000000000001 01 80 10 80       lo\n"),
                "/proc/net/if_inet6 lists ::1 on lo", "lo line");
-        report(file_has("/proc/net/if_inet6", "20010db800010000505400fffe123456 02 40 00 80     eth0\n") &&
+        report(file_has("/proc/net/if_inet6", "20010db800010000505400fffe123456 02 40 00 00     eth0\n") &&
                file_has("/proc/net/if_inet6", "fe80000000000000505400fffe123456 02 40 20 80     eth0\n"),
                "/proc/net/if_inet6 lists the global and link-local addresses of eth0", "eth0 lines");
         report(file_has("/proc/net/ipv6_route", "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000002 "),
@@ -359,6 +466,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; whole && i < n; i++) whole = got[i] == "0123456789abcdef"[i % 16];
     report(whole, "TCP reply (3000 bytes, several segments) and close", "short or wrong");
     if (c >= 0) close(c);
+    sockets();
     printf("done %d\n", fails);
     return fails != 0;
 }

@@ -551,7 +551,8 @@ fn v6_out(n: &mut Net, hop: u64, flen: u64) -> bool
     }
     return neigh_ask(&mut n, i);
   }
-  if n.now < vw(n, i, V_CONF) || n.now - vw(n, i, V_CONF) >= ND_STALE {
+  let heard = vw(n, i, V_CONF);
+  if n.now < heard || n.now - heard >= ND_STALE {
     neigh_ask(&mut n, i);             // still there? The frame goes out meanwhile
   }
   return v6_put(&mut n, mac, total);
@@ -799,13 +800,13 @@ fn v6_ext(nh: u64) -> bool {
 /// target's) of the neighbour discovery message of plen bytes at 54, whose
 /// options start at o; `other` if it has none.
 fn nd_mac(n: &Net, o: u64, plen: u64, kind: u64, other: u64) -> u64
-  requires net_ok(n) && 54 + plen <= FRAME_MAX && other < MAC_LIMIT
+  requires net_ok(n) && 54 + plen <= FRAME_MAX && o <= 94 && other < MAC_LIMIT
   ensures result < MAC_LIMIT
 {
   let end = 54 + plen;
   let mut p = o;
   while p + 8 <= end
-    invariant end <= FRAME_MAX
+    invariant end <= FRAME_MAX && p <= FRAME_MAX
   {
     let l = 8 * cast[u64](bget(n.pkt, p + 1));
     if l == 0 || p + l > end {
