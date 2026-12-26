@@ -107,9 +107,10 @@ the real programs, and `script` (util-linux, only for `compat-host`).
   memcached, nginx, Apache httpd, HAProxy, dnsmasq and OpenSSH (glibc), unpacked from `.deb`s pinned by SHA-256, entered
   with `chroot` and reached over the loopback interface.
 - `db.txt`: a database, from a disk of its own (`dbdisk.py`). Ubuntu 24.04's
-  MariaDB 10.11 (glibc), unpacked from `.deb`s pinned by SHA-256, entered with
+  MariaDB 10.11 and PostgreSQL 16 (glibc), unpacked from `.deb`s pinned by SHA-256, entered with
   `chroot`: the system tables are bootstrapped, then SQL over a Unix socket
-  and TCP, concurrent clients and a restart that keeps the data.
+  and TCP, concurrent clients and a restart that keeps the data (PostgreSQL
+  runs as an unprivileged user, as it insists).
 - `debian.txt`: Debian 13, from a fifth disk (`debiandisk.py`). The first
   case unpacks Debian's root file system (the `debian:stable-slim` image,
   `DEBIAN_IMAGE`, without `/usr/share`, dpkg's file lists, gconv and Perl's

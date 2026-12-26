@@ -3234,3 +3234,10 @@ db: db: a join, a group by and an update
 db: db: a client over TCP on loopback
 db: db: several clients at once
 db: db: the data survives a restart
+db: db: mariadb stops
+db: db: postgres initialises a cluster
+db: db: postgres starts and answers a query
+db: db: postgres creates tables, joins and aggregates
+db: db: postgres is reached over TCP with a transaction rolled back
+db: db: several postgres clients at once
+db: db: postgres keeps its data across a restart and dumps it
