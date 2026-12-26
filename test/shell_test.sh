@@ -546,6 +546,12 @@ steps = [
     # boot below).
     ("mkfifo pp; ls -l pp; echo hi > pp & cat pp; wait; mv pp pq; rm pq; ls pq; mkfifo disk/pf; stat -c %F disk/pf", [b"prw", b"\r\nhi\r\n", b"pq: No such file", b"fifo"], b"\n# "),
     ("echo dh > disk/hk1; ln disk/hk1 disk/hk2; ln disk/hk1 disk/hk3; ln disk/hk1 h3; mkdir hd; ln hd hd2; rmdir hd; stat -c %h disk/hk2", [b"Cross-device link", b"not permitted", b"\r\n3\r\n"], b"\n# "),
+    # A file removed and one made in its place, in a directory as new.
+    ("mkdir disk/nd; echo a > disk/nd/a; rm disk/nd/a; echo b > disk/nd/b; echo c > disk/nd/c; sleep 1; cat disk/nd/b disk/nd/c; ls disk/nd | wc -l; rm -r disk/nd", b"\r\nb\r\nc\r\n2\r\n", b"\n# "),
+    # How git puts an object in place: a file under a temporary name, a
+    # link to its own, and the first name removed. The disk sees only the
+    # result, unless a commit comes between (the sleep). Checked again at the virtio boot.
+    ("mkdir disk/ob; i=0; while [ $i -lt 24 ]; do echo obj$i > disk/ob/t$i; ln disk/ob/t$i disk/ob/o$i; [ $i = 11 ] && sleep 1; rm disk/ob/t$i; i=$((i+1)); done; cat disk/ob/o7 disk/ob/o9; stat -c %h disk/ob/o9 disk/ob/o23; ls disk/ob | wc -l", b"\r\nobj7\r\nobj9\r\n1\r\n1\r\n24\r\n", b"\n# "),
     # A file removed while its last writes are still in a batch that was
     # never queued (the disk never sees them), and one removed after a
     # second batch over blocks the disk has: both give every block back.
@@ -1274,6 +1280,7 @@ session("virtio", True, [
     ("ash", b"built-in shell (ash)", b"\n# "),
     # The two names left of the file that had three are counted after the remount.
     ("stat -c %h disk/hk2 disk/hk3; rm disk/hk3", b"\r\n2\r\n2\r\n", b"\n# "),
+    ("i=0; while [ $i -lt 24 ]; do [ \"$(cat disk/ob/o$i)\" = obj$i ] || echo bad$i; i=$((i+1)); done; ls disk/ob | wc -l; rm -r disk/ob", b"\r\n24\r\n", b"\n# "),
     ("id kept; cat /root/kept; stat -c %a /etc/shadow; deluser kept; rm -rf /home/kept /root/kept /etc/*-", [b"uid=1000(kept)", b"\r\nhi\r\n600\r\n"], b"\n# "),
     # seccomp (src/lxseccomp.bastio): programs that read outside seccomp_data
     # or jump out of themselves are refused at load; filters answer with an

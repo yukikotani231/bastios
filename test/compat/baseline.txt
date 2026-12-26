@@ -718,6 +718,8 @@ t_file: open with O_DIRECT is accepted and F_GETFL reports it
 t_file: O_DIRECT can be cleared and set again with F_SETFL
 t_file: O_DIRECT does not disturb O_ASYNC or O_NONBLOCK
 t_file: an aligned O_DIRECT write and read come back
+t_fsmodel: files in /tmp match a model of them
+t_fsmodel: files on the disk match a model of them
 t_genl: GETFAMILY by id finds nlctrl
 t_genl: GETFAMILY by name finds nlctrl
 t_genl: GETFAMILY without an attribute is EINVAL
