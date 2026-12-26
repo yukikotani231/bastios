@@ -143,8 +143,8 @@ tested:
 ## Not done
 
 - Reading ahead and gathering writes: a large file moves a block at a time.
-- `fallocate`, extended attributes, access times, a hash tree for large new
-  directories.
+- `fallocate` setting blocks aside, extended attributes, access times, a hash
+  tree for large new directories.
 - Rows of the inode table are not taken back before the unmount, so one
   mount can look up at most 262,144 different files.
 - An image inside an ext4 mount cannot be mounted.
