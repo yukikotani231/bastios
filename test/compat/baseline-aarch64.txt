@@ -2910,3 +2910,4 @@ t_threadsig: signal 33 reaches a thread that is running
 t_threadsig: signal 33 reaches a thread waiting on a futex
 t_threadsig: signal 33 reaches the thread that sends it
 t_time: clock_getres and clock_gettime take a negative clock id as 32 bits
+t_thread: a nice-5 thread gets about a third of the time of a nice-0 one on the same processor
