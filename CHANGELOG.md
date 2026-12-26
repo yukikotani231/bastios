@@ -15,6 +15,7 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- The system call fuzzer sends structured messages (`sysfuzz o SEED RUNS`, `make fuzz`, and a short run in `make test`): netlink with nf_tables, IPsec and WireGuard, AF_ALG, the mount calls, io_uring, keys, filters and Landlock, from ordinary users and root in namespaces of their own.
 - `pread64` on a `/proc` file reads its text from the offset and keeps the descriptor's position (it was `EBADF`; `maps` and `smaps`, read from a cursor, still are). The .NET runtime reads `/proc/PID/stat` this way, and `dotnet` stopped in `Process.StartTime`.
 - bterm: clipboard history. The four selections before the current one are kept in `/tmp/bwm.clip.1` to `.4`, and Alt-Shift-1 to Alt-Shift-4 paste them.
 - bwm: Keep on top in the window menu keeps a window above the others, however they are raised.
@@ -254,6 +255,7 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 
 ### Fixed
+- Security: descriptors in flight over a unix socket that nobody can receive any more are closed: those of sockets sent over each other (or one over itself) and then closed, of a listener closed with connections it had not accepted, and of a message whose buffers were bad. They stayed allocated until power off, so any user could use up the machine's 128 socket channels and 4096 open files.
 - Security: an unprivileged user could become root through a set-user-ID program. `execve` honoured the bits, and the built-in `su` its rights, in a user namespace that does not map root, in a process traced by an unprivileged one, in one that shares its root directory with another (`CLONE_FS`), and for a file opened on a `nosuid` mount and run by its descriptor. The bits now count only where Linux counts them, and the program starts with `AT_SECURE` set, the real ids in its auxiliary vector and no parent-death signal.
 - Security: one rule, Linux's `ptrace_may_access`, decides who may look into a process with `ptrace`, `process_vm_readv`, `pidfd_getfd`, `kcmp`, `perf_event_open` and `/proc/PID`. It counts capabilities, user namespaces, Landlock and `PR_SET_DUMPABLE`, which is real now. A process that gave up root could be traced by the user it became. `/proc/PID/smaps`, `environ` and `fdinfo` are private too, and `/proc` files opened before an `execve` read as empty after it.
 - Security: a set-user-ID program whose output was a `uid_map` another user had opened wrote it with root's rights. `CLONE_NEWUSER` is refused with `CLONE_FS` and in a threaded process, and unsharing a user namespace unshares the root directory.

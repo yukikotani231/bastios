@@ -656,6 +656,10 @@ fn unref_value(k: &mut Kernel, v: u64)
 {
   let mut next = v;
   let mut i = 0;
+  let mut loops = false;                    // this may leave unix sockets that only hold each other
+  if k.ux_loop && v % FD_CLOEXEC >= FD_OFD && v % FD_CLOEXEC - FD_OFD < OFD_N {
+    loops = of_get(k.ofd, v % FD_CLOEXEC - FD_OFD, 0) == OF_UNIX;
+  }
   while next != 0 && i < OFD_N
     invariant i <= OFD_N && kok(k)
   {
@@ -663,6 +667,12 @@ fn unref_value(k: &mut Kernel, v: u64)
     i = i + 1;
     if next == 0 {
       next = ux_reap(&mut k);               // in flight to a channel just closed
+    }
+    if next == 0 && loops {
+      loops = false;
+      if ux_cycles(&mut k) {
+        next = ux_reap(&mut k);
+      }
     }
   }
 }

@@ -1321,6 +1321,7 @@ struct Kernel {
   pid_hi: u64,          // one past the highest process id ever handed out by new_pid_from: every row from there on is FREE (scans for a ready process stop there)
   fd_hi: u64,           // one past the highest descriptor number ever open: every non-zero word of lxfd is below it (rows are scanned only that far)
   ux_xtra: bool,        // some channel may hold extra descriptions in flight (set by sendmsg, cleared by ux_reap once none does): unref_value skips its scan while false
+  ux_loop: bool,        // a unix socket may be in flight over a unix socket (set by sendmsg, cleared by ux_cycles once none is): unref_value looks for cycles only while true
   ofd_hi: u64,          // one past the highest open file description ever made: no later one is in use (scans stop there)
   socks: bool,          // a process may be in SOCKWAIT (nap sets it, sock_wake clears it): false lets sock_wake return at once
 }

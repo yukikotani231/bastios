@@ -1238,6 +1238,17 @@ t_reflink: FIDEDUPERANGE with an unaligned offset is EINVAL for that destination
 t_reflink: FIDEDUPERANGE with no destinations does nothing
 t_reflink: an ordinary ioctl number is still ENOTTY on a file
 t_reflink: the copy changes independently of the source
+t_scmgc: two descriptors, a bad control buffer: closed
+t_scmgc: a datagram into bad buffers is EFAULT
+t_scmgc:   and its descriptor is closed
+t_scmgc: sent to a connection not accepted: open
+t_scmgc:   closed with the listener
+t_scmgc: a socket sent over itself: closed
+t_scmgc: two sockets sent over each other: closed
+t_scmgc: a listener sent to a connection it has not accepted: closed
+t_scmgc: a chain that can still be received: open
+t_scmgc:   and received
+t_scmgc: 600 such sockets, one after another
 t_server: FIOASYNC is accepted
 t_server: FIOCLEX and FIONCLEX set and clear close-on-exec
 t_server: FIONBIO on an AF_UNIX socketpair

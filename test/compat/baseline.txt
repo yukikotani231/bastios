@@ -2036,6 +2036,17 @@ t_rtnlev: the socket in both groups heard the rest
 t_rtnlev: a socket in no group heard nothing at all
 t_rtnlev: another namespace makes a pair
 t_rtnlev: it is not reported here
+t_scmgc: two descriptors, a bad control buffer: closed
+t_scmgc: a datagram into bad buffers is EFAULT
+t_scmgc:   and its descriptor is closed
+t_scmgc: sent to a connection not accepted: open
+t_scmgc:   closed with the listener
+t_scmgc: a socket sent over itself: closed
+t_scmgc: two sockets sent over each other: closed
+t_scmgc: a listener sent to a connection it has not accepted: closed
+t_scmgc: a chain that can still be received: open
+t_scmgc:   and received
+t_scmgc: 600 such sockets, one after another
 t_sig2: 24 processes at once
 t_sig2: sigqueue carries a 64-bit sigval whole
 t_sig2: SA_ONSTACK runs on the alternate stack
