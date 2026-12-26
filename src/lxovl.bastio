@@ -1216,8 +1216,8 @@ fn ovl_next(k: &mut Kernel, lyr: u64, nl: u64) -> Ent
 /// Entry pos of the merged directory p[0..rl] of overlay mount e, name in
 /// the transfer buffer: a position is the layer times LSTR plus an index in
 /// that layer's directory. An entry that a layer above has too, or that
-/// is a whiteout, is a skipped one (len 0); the end of a layer's directory
-/// leaves in MNS_JUMP where the next one starts. The layer's directory and
+/// is a whiteout, is a skipped one (len 0); MNS_JUMP says where to go on after
+/// the end of a layer's directory or a run of empty places. The layer's directory and
 /// the index are left in MNS_ODIR and MNS_OIDX.
 fn ovl_dir_entry(k: &mut Kernel, pid: u64, e: u64, p: &mut Bytes, rl: u64, pos: u64) -> Ent
   requires kok(k) && pid < NPROC && e < MT_N && rl < FNAME_MAX && blen(p) == PATH_OUT
@@ -1241,6 +1241,15 @@ fn ovl_dir_entry(k: &mut Kernel, pid: u64, e: u64, p: &mut Bytes, rl: u64, pos: 
   let ent = dir_entry(&mut k, pid, d, idx);
   if ent.end {
     return ovl_next(&mut k, lyr, nl);
+  }
+  if ent.len == 0 && idx < 0xFFFFFFFF {
+    // The slots of a disk's directories are shared by all of them: on to
+    // this one's next.
+    let to = idx + 1 + dir_gap(&mut k, d, idx);
+    if to < LSTR {
+      k.mns = set(k.mns, MNS_JUMP, 2 + lyr * LSTR + to);
+    }
+    return skip;
   }
   if ent.len == 0 || ent.len > FNAME_MAX {
     return skip;
