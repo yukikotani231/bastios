@@ -2155,6 +2155,7 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
     }
     sl = n;
   }
+  assert kok(k) && blen(src) == PBUF && sl <= 4095;
   let mut mf = kind;
   if nsfm {
     mf = MK_NSF;
