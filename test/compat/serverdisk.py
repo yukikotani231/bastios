@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes the server disk for the compat suite (test/compat/server.txt):
-Redis, memcached, nginx, HAProxy, dnsmasq and OpenSSH of Ubuntu 24.04, with the glibc and the
+Redis, memcached, nginx, Apache httpd, HAProxy, dnsmasq and OpenSSH of Ubuntu 24.04, with the glibc and the
 libraries they link against, as a tar file (/disk/root.tar) next to a
 static BusyBox at /disk/busybox. The checks unpack the root under /disk/s,
 chroot into it and run the servers and their clients.
@@ -143,6 +143,32 @@ PACKAGES = (
      "cf1e9437ac7ddf6539dbe87b68858cbdef84d78c6aac243ab3b6e564a52ed930"),
     ("pool/main/a/audit/libaudit-common_3.1.2-2.1build1_all.deb",
      "f2dd99597b416cff8cefeb350c1e4eb7e15fc6f7a57cd37f4a4c11f4a8049a92"),
+    ("pool/main/a/apache2/apache2-utils_2.4.58-1ubuntu8_amd64.deb",
+     "151cba1d64fa425d023412c3a77a7dd95a1d0226878ba504d0162f9dc3a5e620"),
+    ("pool/main/a/apr-util/libaprutil1t64_1.6.3-1.1ubuntu7_amd64.deb",
+     "d4510328b81de66ddc742b7d9f80bc4232f2e18f0e2441478bf24b7c6a7bb6fe"),
+    ("pool/main/g/gdbm/libgdbm6t64_1.23-5.1build1_amd64.deb",
+     "18d6d74a5c038b458d95ba0c0909e0f086cd50bb9a0fee32697902724fc5645e"),
+    ("pool/main/e/expat/libexpat1_2.6.1-2build1_amd64.deb",
+     "730b29497212289cda8a3139e693a3538af0cb57846c24f807d1bb293a591c5e"),
+    ("pool/main/d/db5.3/libdb5.3t64_5.3.28+dfsg2-7_amd64.deb",
+     "a78a25c8fad8fdd0b7bc6b297da5d5685579be1e57732aa47870830e4a13161e"),
+    ("pool/main/a/apr/libapr1t64_1.7.2-3.1build2_amd64.deb",
+     "1d22ef36b1d1579bd1c3493b7792802de3c7a0639b9010b7756ccced19e8dd1e"),
+    ("pool/main/u/util-linux/libuuid1_2.39.3-9ubuntu6_amd64.deb",
+     "4ba2c3a10469d1ab8e01a9af8e39093ed43addada658c04737287c5f91a1645b"),
+    ("pool/main/a/apache2/apache2-data_2.4.58-1ubuntu8_all.deb",
+     "cc01ad2f7ffa4f88451daad77545e1662d2c1627afc453578bc5f4f5b14a29de"),
+    ("pool/main/a/apache2/apache2-bin_2.4.58-1ubuntu8_amd64.deb",
+     "d5fd0b8dc83d577904fcb5c7abe5e81f8a4ee3dc654d6f0cbb3df9307b18585c"),
+    ("pool/main/n/nghttp2/libnghttp2-14_1.59.0-1build4_amd64.deb",
+     "4273c0501841461ab24a5a09017e084c558e5fadc6dc68aee91b6c8fbcb4092f"),
+    ("pool/main/b/brotli/libbrotli1_1.1.0-2build2_amd64.deb",
+     "74492419b8fda803774b8c9acef6afc5d2f9ff31782635aae212906adae7b277"),
+    ("pool/main/a/apr-util/libaprutil1-dbd-sqlite3_1.6.3-1.1ubuntu7_amd64.deb",
+     "4394e1f98f7acb61ea51d1e87fd138f81763f622d0faea74f47ae6d9d7e25d2d"),
+    ("pool/main/s/sqlite3/libsqlite3-0_3.45.1-1ubuntu2_amd64.deb",
+     "6ea94c8a822551187cef0085073910eeae0a7525cfec4415171942c7019c68af"),
 )
 
 
@@ -204,7 +230,7 @@ def main():
     root = work + "/root.tar"
     with tarfile.open(root, "w", format=tarfile.PAX_FORMAT) as t:
         t.add(work + "/root", arcname=".")
-    env = dict(os.environ, MKDISK_FREE_MB="100")   # room for the unpacked root
+    env = dict(os.environ, MKDISK_FREE_MB="150")   # room for the unpacked root
     os.execve(sys.executable, [sys.executable, os.path.join(HERE, "mkdisk.py"), out,
                                f"busybox={work}/bb/usr/bin/busybox", f"root.tar={root}"], env)
 
