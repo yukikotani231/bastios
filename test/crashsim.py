@@ -190,7 +190,7 @@ def apply(img, writes, undo=None):
 # read as after a mount. The boots below run the real ones on a sample.
 REC, SNAP, MAX_RECS = 16, 2000, 65536
 OW, OW_A, OW_AT, OW_N = 6000, 4096, 1000, 4000
-TR_SMALL, TR_BIG, PAY, GMAX, GRUN = 3000, 9000, 100, 600, 16
+TR_SMALL, TR_BIG, PAY, GMAX = 3000, 9000, 100, 600
 
 
 def files(img):
@@ -276,12 +276,16 @@ def crashme_check(img):
     a, b = pay("la", b"L"), pay("lb", b"L")
     if -1 in (a, b) or (n > 12 and a is None and b is None):
         return "la/lb"
-    first = None                        # the first missing or empty file
+    gap = empty = False
     for k in range(GMAX):
         d = f.get("g/%03d" % k)
-        if not d:
-            first = k if first is None else first
-        elif d != b"%03d" % k or (first is not None and k - first >= GRUN):
+        if d is None:
+            gap = True
+        elif gap or empty:
+            return "g"
+        elif d == b"":
+            empty = True
+        elif d != b"%03d" % k:
             return "g"
     return None
 

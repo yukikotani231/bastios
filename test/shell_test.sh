@@ -549,8 +549,8 @@ steps = [
     # A file removed and one made in its place, in a directory as new.
     ("mkdir disk/nd; echo a > disk/nd/a; rm disk/nd/a; echo b > disk/nd/b; echo c > disk/nd/c; sleep 1; cat disk/nd/b disk/nd/c; ls disk/nd | wc -l; rm -r disk/nd", b"\r\nb\r\nc\r\n2\r\n", b"\n# "),
     # How git puts an object in place: a file under a temporary name, a
-    # link to its own, and the first name removed. The disk sees only the
-    # result, unless a commit comes between (the sleep). Checked again at the virtio boot.
+    # link to its own, and the first name removed. Checked again at the
+    # virtio boot.
     ("mkdir disk/ob; i=0; while [ $i -lt 24 ]; do echo obj$i > disk/ob/t$i; ln disk/ob/t$i disk/ob/o$i; [ $i = 11 ] && sleep 1; rm disk/ob/t$i; i=$((i+1)); done; cat disk/ob/o7 disk/ob/o9; stat -c %h disk/ob/o9 disk/ob/o23; ls disk/ob | wc -l", b"\r\nobj7\r\nobj9\r\n1\r\n1\r\n24\r\n", b"\n# "),
     # A file removed while its last writes are still in a batch that was
     # never queued (the disk never sees them), and one removed after a

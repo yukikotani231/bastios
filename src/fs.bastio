@@ -815,12 +815,21 @@ fn vfs_read(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
   let mut on_disk = false;
   if fget(v.ftab, row, FD_FS) == FS_DISK && node < DSLOTS && fget(v.ftab, row, FD_MODE) / O_READ % 2 == 1 {
     on_disk = true;
-    // Pages cached by earlier reads (pc_fill) or mappings answer without
-    // the disk.
-    let f = vfs_row_file(v, row);
-    let c = pc_answer(&mut v, node, f, off, n);
-    if c <= n {
-      return c;
+    if pc_on(v.pc) {
+      // Pages cached by earlier reads (pc_fill) or mappings answer without
+      // the disk.
+      let size = disk_size(v.disk, node);
+      if size != NO_DISK_FILE && off < size {
+        let mut want = size - off;
+        if want > n {
+          want = n;
+        }
+        let f = vfs_row_file(v, row);
+        if pc_have(&mut v.pc, f, off, want) {
+          pc_overlay(&mut v.pc, f, off, &mut v.xfer, want);
+          return want;
+        }
+      }
     }
   }
   let r = read_row(&mut v, row, n);
@@ -828,22 +837,10 @@ fn vfs_read(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
     let f = vfs_row_file(v, row);
     pc_overlay(&mut v.pc, f, off, &mut v.xfer, r);
     if on_disk {
-      let eof = r < n || row_at_end(v, node, off, r);
-      pc_fill(&mut v.pc, &mut mem, f, off, v.xfer, r, eof);
+      pc_fill(&mut v.pc, &mut mem, f, off, v.xfer, r, r < n);
     }
   }
   return r;
-}
-
-/// Whether the n bytes from offset off on are the last of disk file `node`.
-fn row_at_end(v: &Vfs, node: u64, off: u64, n: u64) -> bool
-  requires vfs_ok(v)
-{
-  if node >= DSLOTS {
-    return false;
-  }
-  let size = disk_size(v.disk, node);
-  return size != NO_DISK_FILE && (off >= size || n >= size - off);
 }
 
 /// vfs_read without the page cache's bytes over the file's.
@@ -907,11 +904,8 @@ fn vfs_write(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
     if fget(v.ftab, row, FD_FS) == FS_DISK {
       // The pages this write filled whole are what a reader of the file, or
       // a mapping of it, wants next: cache them (as a read does) instead of
-      // reading them back from the disk. So is a last page only partly
-      // filled: the rest of it reads as zeros, and a write that goes on
-      // from there updates it (pc_wrote).
-      let eof = row_at_end(v, fget(v.ftab, row, FD_NODE), end - w, w);
-      pc_fill(&mut v.pc, &mut mem, f, end - w, v.xfer, w, eof);
+      // reading them back from the disk.
+      pc_fill(&mut v.pc, &mut mem, f, end - w, v.xfer, w, false);
     }
   }
   return w;
@@ -1268,9 +1262,16 @@ fn vfs_read_at(v: &mut Vfs, f0: u64, off: u64, n: u64) -> u64
     // Pages cached by earlier reads and writes answer without the disk.
     let f = vfs_target(&mut v, f0);
     if f >= NFILES && f - NFILES < DSLOTS {
-      let c = pc_answer(&mut v, f - NFILES, f, off, n);
-      if c <= n {
-        return c;
+      let size = disk_size(v.disk, f - NFILES);
+      if size != NO_DISK_FILE && off < size {
+        let mut want = size - off;
+        if want > n {
+          want = n;
+        }
+        if pc_have(&mut v.pc, f, off, want) {
+          pc_overlay(&mut v.pc, f, off, &mut v.xfer, want);
+          return want;
+        }
       }
     }
   }
@@ -1282,48 +1283,17 @@ fn vfs_read_at(v: &mut Vfs, f0: u64, off: u64, n: u64) -> u64
   return r;
 }
 
-/// The disk file's bytes from offset off on, up to n of them, from the
-/// page cache into the start of the transfer buffer: how many, or NO_FD if
-/// the cache does not hold them all (or off is past the end).
-fn pc_answer(v: &mut Vfs, node: u64, f: u64, off: u64, n: u64) -> u64
-  requires vfs_ok(v) && node < DSLOTS && n <= XFER
-  ensures vfs_ok(v)
-  ensures result <= n || result == NO_FD
-{
-  if !pc_on(v.pc) {
-    return NO_FD;
-  }
-  let size = disk_size(v.disk, node);
-  if size == NO_DISK_FILE || off >= size {
-    return NO_FD;
-  }
-  let mut want = size - off;
-  if want > n {
-    want = n;
-  }
-  if !pc_have(&mut v.pc, f, off, want) {
-    return NO_FD;
-  }
-  pc_overlay(&mut v.pc, f, off, &mut v.xfer, want);
-  return want;
-}
-
 /// vfs_read_at for a caller that can sleep: VFS_MISS, with the reads of
 /// what is missing queued, where vfs_read_at would wait for the disk file
-/// system's queue. What it reads stays in the page cache, as with
-/// vfs_read. The other file systems answer as vfs_read_at does.
-fn vfs_read_try(v: &mut Vfs, mem: &mut Mem, f0: u64, off: u64, n: u64) -> u64
-  requires vfs_ok(v) && mem_ok(mem) && n <= XFER
-  ensures vfs_ok(v) && mem_ok(mem)
+/// system's queue. The other file systems answer as vfs_read_at does.
+fn vfs_read_try(v: &mut Vfs, f0: u64, off: u64, n: u64) -> u64
+  requires vfs_ok(v) && n <= XFER
+  ensures vfs_ok(v)
   ensures result <= n || result == NO_FD || result == VFS_MISS
 {
   let f = vfs_target(&mut v, f0);
-  if f < NFILES || f >= LO0 || f - NFILES >= DSLOTS {
+  if f < NFILES || f >= LO0 {
     return vfs_read_at(&mut v, f0, off, n);
-  }
-  let c = pc_answer(&mut v, f - NFILES, f, off, n);
-  if c <= n {
-    return c;
   }
   let r = disk_read(&mut v.disk, f - NFILES, off, &mut v.xfer, n);
   if r == DISK_MISS {
@@ -1334,8 +1304,6 @@ fn vfs_read_try(v: &mut Vfs, mem: &mut Mem, f0: u64, off: u64, n: u64) -> u64
   }
   if pc_on(v.pc) {
     pc_overlay(&mut v.pc, f, off, &mut v.xfer, r);
-    let eof = r < n || row_at_end(v, f - NFILES, off, r);
-    pc_fill(&mut v.pc, &mut mem, f, off, v.xfer, r, eof);
   }
   return r;
 }

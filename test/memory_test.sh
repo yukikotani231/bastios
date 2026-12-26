@@ -153,8 +153,7 @@ want = (free_kb + 2 * cached) // 1024      # more than free, less than free + ca
 t = run(f"/disk/mhog touch {want}; echo rc=$?")
 check("cached pages are given back before anything is killed",
       f"touched {want} MiB" in t and "rc=0" in t and "Out of memory" not in t and vm("oom_kill") == 0, t)
-left = vm("nr_file_pages")
-check("the cache is smaller afterwards", left < cached, f"{cached} pages before, {left} after")
+check("the cache is empty afterwards", vm("nr_file_pages") == 0)
 
 # drop_caches empties the cache by hand.
 run("/disk/mhog cache 12 /disk/f")

@@ -192,7 +192,7 @@ fn lazy_read(k: &mut Kernel, pid: u64, q: u64, wait: bool) -> u64
   if slot >= PC_N {
     let mut r = VFS_MISS;
     if !wait {
-      r = vfs_read_try(&mut k.fs, &mut k.mem, h, off, 4096);
+      r = vfs_read_try(&mut k.fs, h, off, 4096);
       if r == VFS_MISS && !dq_idle(k.fs.disk.q) {
         return LZ_WAIT;
       }
@@ -207,11 +207,7 @@ fn lazy_read(k: &mut Kernel, pid: u64, q: u64, wait: bool) -> u64
     if off % 4096 == 0 {
       // Into the page cache: every process running the program maps the
       // same page, read from the disk once.
-      // (vfs_read_try has put it there already).
-      slot = pc_get(&mut k.fs.pc, h, off / 4096);
-      if slot >= PC_N {
-        slot = pc_add(&mut k.fs.pc, &mut k.mem, h, off / 4096, k.fs.xfer, 4096, true);
-      }
+      slot = pc_add(&mut k.fs.pc, &mut k.mem, h, off / 4096, k.fs.xfer, 4096, true);
     }
   }
   if slot < PC_N {

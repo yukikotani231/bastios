@@ -193,7 +193,7 @@ fn splice_to_pipe(k: &mut Kernel, pid: u64, row: u64, inp: u64, p: u64, len: u64
       // The read sleeps for the disk (vfs_read_try) rather than waiting a
       // bounded while and taking a block it could not get for the end of
       // the file.
-      let got = vfs_read_try(&mut k.fs, &mut k.mem, f, sat_add(ioff, done), smaller(step, room));
+      let got = vfs_read_try(&mut k.fs, f, sat_add(ioff, done), smaller(step, room));
       if got == VFS_MISS {
         if done == 0 {
           return DISK_RETRY;                // nothing moved yet: the call restarts once the disk has caught up

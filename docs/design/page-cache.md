@@ -14,11 +14,8 @@ in it wakes across processes (`lx_futex` keys it by the physical page).
     holds, so a store into a mapping is seen before it is written back;
   - `vfs_truncate` and `O_TRUNC` drop the pages past the end and zero the
     tail of the last one;
-  - removing a file drops all of its pages, and so does making a new file
-    in its place or mounting it as a loop image. Closing it does not.
-- `read`, `write`, `sendfile` and `splice` fill the cache with the pages they
-  touch, the last, partial page of a file included, and `read` and `sendfile`
-  answer from it without going to the disk.
+  - the last close of a file drops all of its pages, and so does mounting
+    it as a loop image.
 - `lx_mmap` (`src/linux.bastio`) maps the cached pages for a `MAP_SHARED`
   file mapping (`lx_map_file_shared` in `src/lxmem.bastio`), reading a page
   in on first use.
@@ -41,25 +38,20 @@ being on every path that changes a file, and on the compat checks in
 ## Choices and gaps
 
 - A handle (a RAM node, or a disk or loop slot) is named again once its file
-  is removed. Its pages are dropped then, and again before a new file is made
-  under the handle.
+  is freed, which only happens after its last close. Pages are dropped at the
+  last close, and a mapping keeps its file open (the write-back record holds
+  a reference), so a cached page never outlives its file's handle.
 - The cache does not replace the file's own bytes: a mapping is still
   written back at `msync`, `munmap` and exit, as before.
-- It holds at most half of the page pool and at most 1 GiB, and its table
-  grows as it fills, so a small machine pays only for what it uses. Past an
-  eighth of the pool it grows only while a quarter of memory is free
-  (`pc_cap`). When less than an eighth is free, the next system call gives
-  pages back until three sixteenths are, down to an eighth of the pool
-  (`pc_excess`, `pc_balance`). A fault that finds no page takes 1024 pages from
-  the cache, and then all it can, before any process is killed.
-- A clock hand picks what goes: a page looked up since the hand last passed
-  stays. A `MAP_SHARED` page goes last, and if a process still maps it, that
-  process keeps it, but a later `mmap` of that part of the file gets a fresh
-  copy (the next write-back reconciles the file).
+- It holds at most 512 pages (2 MiB). When full, the oldest slot is reused
+  even if a process still maps its page. That process keeps the page, but a
+  later `mmap` of that part of the file gets a fresh copy (the next
+  write-back reconciles the file).
+- Reads and writes go through the file system as before. The cache does not
+  serve them, so it does not make them faster. With nothing mapped they cost
+  one check of a flag word (`pc_on`).
 
 ## Measured cost
-
-These figures are from when the cache served mappings only.
 
 `make diskbench` (2 MiB written and read back in 4 KiB calls, three runs,
 median ticks), on main before the change and with it, same host:

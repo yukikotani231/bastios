@@ -62,7 +62,7 @@ The Bastio compiler turns each Bastio file into freestanding C, after proving it
 
 ## Memory
 
-**Physical pages.** `src/pages.bastio` keeps a `Mem`: the `Pool` capability together with a bitmap of free pages (one 8-byte entry per page of the pool, however much RAM there is; at least `LOW_PAGES`, since drivers take fixed pages below that), a hint `low` where the search for a free page starts, and the number of free pages in each group of 512, so the search steps over groups that have none. The counts and the hint are advisory: only the bitmap says a page is free. The spec `mem_ok` says the bitmap agrees with the pool (`get(bm, i) == 1` exactly when `pool_has(pool, i)`), and every function that touches `Mem` must preserve it. Since `pool_take` demands `pool_has`, and `take_page` demands the bitmap bit, a page is never handed out twice. That is proved, not tested. `count_free` at power off is how the test checks that nothing leaked.
+**Physical pages.** `src/pages.bastio` keeps a `Mem`: the `Pool` capability together with a bitmap of free pages (one 8-byte entry per page of the pool, however much RAM there is; at least `LOW_PAGES`, since drivers take fixed pages below that), and a hint `low` below which no page is free. The spec `mem_ok` says the bitmap agrees with the pool (`get(bm, i) == 1` exactly when `pool_has(pool, i)`), and every function that touches `Mem` must preserve it. Since `pool_take` demands `pool_has`, and `take_page` demands the bitmap bit, a page is never handed out twice. That is proved, not tested. `count_free` at power off is how the test checks that nothing leaked.
 
 **Virtual memory.** Every top-level (level-4) table has two parts:
 

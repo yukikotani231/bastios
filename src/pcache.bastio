@@ -18,10 +18,7 @@
 // page dropped from the cache stays alive while it is mapped; it only
 // stops being the one later mappings get.
 //
-// The cache grows to half of the page pool (pc_slots), at most 1 GiB, but
-// past an eighth of it only while plenty of memory is free (pc_cap), and
-// it shrinks back to that eighth when free memory runs low (pc_excess,
-// src/lxmem.bastio), before anything fails for want of a page. When it is
+// The cache uses at most an eighth of the page pool (pc_cap). When it is
 // full a new page takes the slot of one not used since the clock hand last
 // passed it (a lookup that finds a page marks it used, pc_get), so pages
 // that keep being mapped stay while pages used once go first.
@@ -61,51 +58,41 @@
 
 import "pages.bastio";
 
-const PC_N: u64 = 262144;             // the most pages the cache can hold (1 GiB: what one level-2 table reaches)
-const PC_MIN: u64 = 512;              // slots before pc_tables sizes the cache, and at least
-const PC_HAND: u64 = 0;               // keys[0 .. PC_K] is a header: the clock hand,
-const PC_ONW: u64 = 1;                // 1 once the table is made,
-const PC_USED: u64 = 2;               // slots in use,
-const PC_FREE: u64 = 3;               // no slot below this one is free (a hint: pc_victim starts its search here)
-const PC_K: u64 = 4;                  // then 3 words a slot
+const PC_T: u64 = 16;                 // level-1 tables
+const PC_N: u64 = 8192;               // PC_T * 512 pages the cache can hold
+const PCK_LEN: u64 = 24580;           // 3 words a slot, the clock hand, 1 once the table is made, slots in use, free-slot hint
+const PC_HAND: u64 = 24576;           // 3 * PC_N
+const PC_ONW: u64 = 24577;
+const PC_USED: u64 = 24578;
+const PC_FREE: u64 = 24579;           // no slot below this one is free (a hint: pc_victim starts its search here)
 const PC_NONE: u64 = 18446744073709551615;
+const PC_B: u64 = 8192;               // index buckets
+const PC_LK: u64 = 16384;             // PC_B bucket heads, then PC_N chain links
 const PC_HN: u64 = 131072;            // handles below this have a mark in `has` (the RAM files, then the first disk entries)
-const PC_HX: u64 = 8192;              // the handles above share this many marks
 
 enum PcTab { Off, On(PageTable) }
 
 /// Element 0 of `tab` is the level-2 table, made on first use. Slot i
-/// holds the page for key (keys[a] - 1, keys[a + 1]), where a is
-/// PC_K + 3i; keys[a] == 0 means the slot is free, and keys[a + 2] is 2 if the page is a
+/// holds the page for key (keys[3i] - 1, keys[3i + 1]); keys[3i] == 0
+/// means the slot is free, and keys[3i + 2] is 2 if the page is a
 /// MAP_SHARED one (pc_add without `text`), else 1 if a lookup found it
 /// since the clock hand last passed. keys[PC_USED] counts the slots in
 /// use, so a full cache goes straight to the clock. `link` indexes the
 /// slots by pc_key(h, pg): link[b] is 1 + the first slot of bucket b (0:
-/// none) and link[nb + i] is 1 + the slot after slot i in its bucket, so
-/// a lookup walks one short chain rather than every slot. There are n
-/// slots and nb buckets, a power of two. pc_tables sets both once, at
-/// boot, from the machine's memory (40 bytes of kernel heap a slot):
-/// the cache takes nothing from the kernel's heap after that (a
+/// none) and link[PC_B + i] is 1 + the slot after slot i in its bucket, so
+/// a lookup walks one short chain rather than every slot. It is fixed in
+/// size: the cache takes nothing from the kernel's heap after boot (a
 /// growing hash map did, and ran the heap out under Python). A hit is
-/// checked against `keys`, which stay the truth. has[pc_hx(h)] is 0 if file h
+/// checked against `keys`, which stay the truth. `has[h]` is 0 if file h
 /// has no pages here, so dropping a file that has none (every new file,
-/// src/fs.bastio) skips the scan of every slot; else it is at least pc_mark of
+/// src/fs.bastio) skips the scan of every slot; below 255 it is pc_mark of
 /// the highest page the file has had here, so dropping a small file looks
 /// the pages up one by one rather than scanning every slot.
-struct PCache { tab: Vec[PcTab], keys: Buf, link: Buf, has: Bytes, n: u64, nb: u64 }
-
-spec fn pc_sized(c: &PCache) -> bool {
-  c.n >= PC_MIN && c.n <= PC_N && c.nb >= 1 && c.nb <= PC_N
-    && len(c.keys) == PC_K + 3 * c.n && len(c.link) == c.nb + c.n && blen(c.has) == PC_HN + PC_HX
-}
+struct PCache { tab: Vec[PcTab], keys: Buf, link: Buf, has: Bytes }
 
 spec fn pc_ok(c: &PCache) -> bool {
-  pc_sized(c) && vlen(c.tab) == 1 && (vget(c.tab, 0) is PcTab::On ==> pt_level(vget(c.tab, 0).On) == 2)
-}
-
-/// A cache whose table is out (pc_take).
-spec fn pc_out(c: &PCache) -> bool {
-  pc_sized(c) && vlen(c.tab) == 1 && vget(c.tab, 0) is PcTab::Off
+  len(c.keys) == PCK_LEN && vlen(c.tab) == 1 && (vget(c.tab, 0) is PcTab::On ==> pt_level(vget(c.tab, 0).On) == 2)
+    && len(c.link) == PC_LK && blen(c.has) == PC_HN
 }
 
 /// (h, pg) packed into one map key: h below 2^20 (handles are far fewer)
@@ -118,132 +105,75 @@ fn pc_key(h: u64, pg: u64) -> u64 {
   return h * 17592186044416 + pg;
 }
 
-/// Where file h's mark is in `has`.
-fn pc_hx(h: u64) -> u64
-  ensures result < PC_HN + PC_HX
-{
-  if h < PC_HN {
-    return h;
-  }
-  return PC_HN + h % PC_HX;
-}
-
-/// What a file's mark in `has` is at least once it has page pg here: pg + 2 for a
-/// small one, else 192 + e where the page is below 2^e; 255 says any page
-/// may be there. pc_bound reads it back.
+/// What `has[h]` holds once file h has page pg here: pg + 2, so that 1 is
+/// never stored and a file with pages only below page 253 can be dropped by
+/// looking at the pages below `has[h] - 1`; 255 says any page may be there.
 fn pc_mark(pg: u64) -> u64
   ensures result >= 2 && result <= 255
 {
-  if pg < 190 {
+  if pg < 253 {
     return pg + 2;
   }
-  let mut e = 8;
-  let mut top = 256;
-  while top <= pg && e < 40
-    invariant e >= 8 && e <= 40 && top <= 0x20000000000
-  {
-    if top > 0x10000000000 {
-      return 255;
-    }
-    top = top * 2;
-    e = e + 1;
-  }
-  if top <= pg {
-    return 255;
-  }
-  return 192 + e;
+  return 255;
 }
 
-/// Every page a file marked `mark` has had here is below this one.
-fn pc_bound(mark: u64) -> u64 {
-  if mark == 0 {
-    return 0;
-  }
-  if mark < 192 {
-    return mark - 1;
-  }
-  if mark > 232 {
-    return PC_NONE;
-  }
-  let mut e = 192;
-  let mut top = 1;
-  while e < mark
-    invariant e >= 192 && e <= 232 && mark <= 232 && top <= 0x20000000000
-  {
-    if top > 0x10000000000 {
-      return PC_NONE;
-    }
-    top = top * 2;
-    e = e + 1;
-  }
-  return top;
-}
-
-/// The index bucket of key k, among nb. Neighbouring files' first pages
-/// land far apart.
-fn pc_bucket(k: u64, nb: u64) -> u64
-  requires nb >= 1
-  ensures result < nb
+/// The index bucket of key k.
+fn pc_bucket(k: u64) -> u64
+  ensures result < PC_B
 {
-  let pg = k % 17592186044416;
-  let b = (pg ^ (pg / 262144) ^ (k / 17592186044416 * 40503)) & (nb - 1);
-  if b >= nb {
-    return 0;
-  }
-  return b;
+  return (k ^ (k / 8192) ^ (k / 17592186044416)) % PC_B;
 }
 
-/// Puts slot i, holding key k, at the front of k's bucket (nb buckets, n
-/// slots).
-fn pc_link(link: &mut Buf, nb: u64, n: u64, k: u64, i: u64)
-  requires len(link) == nb + n && nb >= 1 && nb <= PC_N && n <= PC_N && i < n
-  ensures len(link) == nb + n
+/// Puts slot i, holding key k, at the front of k's bucket.
+fn pc_link(link: &mut Buf, k: u64, i: u64)
+  requires len(link) == PC_LK && i < PC_N
+  ensures len(link) == PC_LK
 {
-  let b = pc_bucket(k, nb);
-  link = set(link, nb + i, get(link, b));
+  let b = pc_bucket(k);
+  link = set(link, PC_B + i, get(link, b));
   link = set(link, b, i + 1);
 }
 
 /// Takes slot i, holding key k, out of k's bucket.
-fn pc_unlink(link: &mut Buf, nb: u64, n: u64, k: u64, i: u64)
-  requires len(link) == nb + n && nb >= 1 && nb <= PC_N && n <= PC_N && i < n
-  ensures len(link) == nb + n
+fn pc_unlink(link: &mut Buf, k: u64, i: u64)
+  requires len(link) == PC_LK && i < PC_N
+  ensures len(link) == PC_LK
 {
-  let b = pc_bucket(k, nb);
+  let b = pc_bucket(k);
   if get(link, b) == i + 1 {
-    link = set(link, b, get(link, nb + i));
+    link = set(link, b, get(link, PC_B + i));
   } else {
     let mut j = get(link, b);
     let mut steps = 0;
-    while j != 0 && j <= n && steps < n
-      invariant len(link) == nb + n
+    while j != 0 && j <= PC_N && steps < PC_N
+      invariant len(link) == PC_LK
     {
-      if get(link, nb + j - 1) == i + 1 {
-        link = set(link, nb + j - 1, get(link, nb + i));
+      if get(link, PC_B + j - 1) == i + 1 {
+        link = set(link, PC_B + j - 1, get(link, PC_B + i));
         j = 0;
       } else {
-        j = get(link, nb + j - 1);
+        j = get(link, PC_B + j - 1);
       }
       steps = steps + 1;
     }
   }
-  link = set(link, nb + i, 0);
+  link = set(link, PC_B + i, 0);
 }
 
 /// Frees slot i's key, and takes it out of the index.
-fn pc_unkey(keys: &mut Buf, link: &mut Buf, nb: u64, n: u64, i: u64)
-  requires len(keys) == PC_K + 3 * n && len(link) == nb + n && nb >= 1 && nb <= PC_N && n <= PC_N && i < n
-  ensures len(keys) == PC_K + 3 * n && len(link) == nb + n
+fn pc_unkey(keys: &mut Buf, link: &mut Buf, i: u64)
+  requires len(keys) == PCK_LEN && len(link) == PC_LK && i < PC_N
+  ensures len(keys) == PCK_LEN && len(link) == PC_LK
+  ensures get(keys, PC_HAND) == get(old(keys), PC_HAND) && get(keys, PC_ONW) == get(old(keys), PC_ONW)
 {
-  let at = PC_K + 3 * i;
-  let h1 = get(keys, at);
+  let h1 = get(keys, 3 * i);
   if h1 != 0 {
-    let k = pc_key(h1 - 1, get(keys, at + 1));
+    let k = pc_key(h1 - 1, get(keys, 3 * i + 1));
     if k != PC_NONE {
-      pc_unlink(&mut link, nb, n, k, i);
+      pc_unlink(&mut link, k, i);
     }
-    keys = set(keys, at, 0);
-    keys = set(keys, at + 2, 0);
+    keys = set(keys, 3 * i, 0);
+    keys = set(keys, 3 * i + 2, 0);
     if get(keys, PC_USED) > 0 {
       keys = set(keys, PC_USED, get(keys, PC_USED) - 1);
     }
@@ -258,22 +188,22 @@ fn pc_new() -> PCache
 {
   let mut v = vec_new[PcTab]();
   vec_push(&mut v, PcTab::Off);
-  return PCache { tab: v, keys: alloc(PC_K + 3 * PC_MIN), link: alloc(2 * PC_MIN), has: balloc(PC_HN + PC_HX), n: PC_MIN, nb: PC_MIN };
+  return PCache { tab: v, keys: alloc(PCK_LEN), link: alloc(PC_LK), has: balloc(PC_HN) };
 }
 
 /// Takes the table out (pc_put puts it back).
 fn pc_take(c: &mut PCache) -> PcTab
   requires pc_ok(c)
-  ensures pc_out(c) && c.n == old(c.n) && c.nb == old(c.nb)
+  ensures len(c.keys) == PCK_LEN && vlen(c.tab) == 1 && vget(c.tab, 0) is PcTab::Off && len(c.link) == PC_LK && blen(c.has) == PC_HN
   ensures result is PcTab::On ==> pt_level(result.On) == 2
 {
   return vec_swap(&mut c.tab, 0, PcTab::Off);
 }
 
 fn pc_put(c: &mut PCache, x: PcTab)
-  requires pc_out(c)
+  requires len(c.keys) == PCK_LEN && vlen(c.tab) == 1 && vget(c.tab, 0) is PcTab::Off && len(c.link) == PC_LK && blen(c.has) == PC_HN
   requires x is PcTab::On ==> pt_level(x.On) == 2
-  ensures pc_ok(c) && c.n == old(c.n) && c.nb == old(c.nb)
+  ensures pc_ok(c)
 {
   match vec_swap(&mut c.tab, 0, x) {
     PcTab::Off => {},
@@ -296,94 +226,54 @@ fn pc_count(c: &PCache) -> u64
   return get(c.keys, PC_USED);
 }
 
-/// How many slots the cache gets on this machine: half of the pool.
-fn pc_slots(m: &Mem) -> u64
-  ensures result >= PC_MIN && result <= PC_N
+/// How many slots the cache may use: an eighth of the pool.
+fn pc_cap(m: &Mem) -> u64
+  ensures result <= PC_N
 {
-  let n = pool_size(m.pool) / 2;
-  if n < PC_MIN {
-    return PC_MIN;
-  }
+  let n = pool_size(m.pool) / 8;
   if n > PC_N {
     return PC_N;
   }
   return n;
 }
 
-/// How many slots the cache may use now: what it uses, and past an eighth
-/// of the pool a new one only while a quarter of the pool is free. 0 on a
-/// machine too small for a cache.
-fn pc_cap(c: &PCache, m: &Mem) -> u64
-  requires pc_ok(c)
-  ensures result <= c.n
-{
-  let eighth = pool_size(m.pool) / 8;
-  let used = get(c.keys, PC_USED);
-  let mut cap = c.n;
-  if m.nfree < 2 * eighth {
-    cap = larger(eighth, used);
-  }
-  if cap > c.n {
-    return c.n;
-  }
-  return cap;
-}
-
-/// How many pages the cache should give back now: when less than an eighth
-/// of the pool is free, enough to make that three sixteenths, as long as
-/// the cache keeps an eighth of the pool.
-fn pc_excess(c: &PCache, m: &Mem) -> u64
-  requires pc_ok(c)
-{
-  let eighth = pool_size(m.pool) / 8;
-  let used = get(c.keys, PC_USED);
-  if m.nfree >= eighth || used <= eighth {
-    return 0;
-  }
-  let want = eighth + eighth / 2 - m.nfree;
-  if want > used - eighth {
-    return used - eighth;
-  }
-  return want;
-}
-
 /// The slot holding page pg of file h, or PC_NONE.
 fn pc_find(c: &PCache, h: u64, pg: u64) -> u64
   requires pc_ok(c)
-  ensures result < c.n || result == PC_NONE
+  ensures result < PC_N || result == PC_NONE
 {
-  return pc_find_in(c.keys, c.link, c.nb, c.n, h, pg);
+  return pc_find_in(c.keys, c.link, h, pg);
 }
 
 /// pc_find on the two index tables alone, for a caller that holds the
 /// cache's page table out of it.
-fn pc_find_in(keys: &Buf, link: &Buf, nb: u64, n: u64, h: u64, pg: u64) -> u64
-  requires len(keys) == PC_K + 3 * n && len(link) == nb + n && nb >= 1 && nb <= PC_N && n <= PC_N
-  ensures result < n || result == PC_NONE
+fn pc_find_in(keys: &Buf, link: &Buf, h: u64, pg: u64) -> u64
+  requires len(keys) == PCK_LEN && len(link) == PC_LK
+  ensures result < PC_N || result == PC_NONE
 {
   if h >= PC_NONE - 1 {
     return PC_NONE;
   }
   let k = pc_key(h, pg);
   if k != PC_NONE {
-    let mut j = get(link, pc_bucket(k, nb));
+    let mut j = get(link, pc_bucket(k));
     let mut steps = 0;
-    while j != 0 && j <= n && steps < n
-      invariant len(keys) == PC_K + 3 * n && len(link) == nb + n
+    while j != 0 && j <= PC_N && steps < PC_N
+      invariant len(keys) == PCK_LEN && len(link) == PC_LK
     {
-      if get(keys, PC_K + 3 * (j - 1)) == h + 1 && get(keys, PC_K + 3 * (j - 1) + 1) == pg {
+      if get(keys, 3 * (j - 1)) == h + 1 && get(keys, 3 * (j - 1) + 1) == pg {
         return j - 1;
       }
-      j = get(link, nb + j - 1);
+      j = get(link, PC_B + j - 1);
       steps = steps + 1;
     }
     return PC_NONE;
   }
   let mut i = 0;
-  while i < n
-    invariant i <= n && len(keys) == PC_K + 3 * n
+  while i < PC_N
+    invariant i <= PC_N && len(keys) == PCK_LEN && len(link) == PC_LK
   {
-    if get(keys, PC_K + 3 * i) == h + 1 && get(keys, PC_K + 3 * i + 1) == pg {
+    if get(keys, 3 * i) == h + 1 && get(keys, 3 * i + 1) == pg {
       return i;
     }
     i = i + 1;
@@ -395,12 +285,12 @@ fn pc_find_in(keys: &Buf, link: &Buf, nb: u64, n: u64, h: u64, pg: u64) -> u64
 /// keeps it.
 fn pc_get(c: &mut PCache, h: u64, pg: u64) -> u64
   requires pc_ok(c)
-  ensures pc_ok(c) && c.n == old(c.n)
-  ensures result < c.n || result == PC_NONE
+  ensures pc_ok(c)
+  ensures result < PC_N || result == PC_NONE
 {
   let s = pc_find(c, h, pg);
-  if s < c.n && get(c.keys, PC_K + 3 * s + 2) == 0 {
-    c.keys = set(c.keys, PC_K + 3 * s + 2, 1);
+  if s < PC_N && get(c.keys, 3 * s + 2) == 0 {
+    c.keys = set(c.keys, 3 * s + 2, 1);
   }
   return s;
 }
@@ -448,8 +338,8 @@ fn add_l1(t: &mut PageTable, m: &mut Mem, i: u64, src: &Bytes, n: u64, text: boo
 /// it passes and leaving the MAP_SHARED ones), else, if every slot holds a
 /// MAP_SHARED page, the one at the hand.
 fn pc_victim(c: &mut PCache, cap: u64) -> u64
-  requires pc_ok(c) && 0 < cap && cap <= c.n
-  ensures pc_ok(c) && c.n == old(c.n) && result < cap
+  requires pc_ok(c) && 0 < cap && cap <= PC_N
+  ensures pc_ok(c) && result < cap
 {
   let mut i = 0;
   if get(c.keys, PC_USED) < cap {
@@ -460,15 +350,15 @@ fn pc_victim(c: &mut PCache, cap: u64) -> u64
     if i >= cap {
       i = 0;
     }
-    while i < cap && get(c.keys, PC_K + 3 * i) != 0
-      invariant i <= cap && pc_ok(c) && cap <= c.n && c.n == old(c.n)
+    while i < cap && get(c.keys, 3 * i) != 0
+      invariant i <= cap && pc_ok(c)
     {
       i = i + 1;
     }
     if i >= cap {
       i = 0;
-      while i < cap && get(c.keys, PC_K + 3 * i) != 0
-        invariant i <= cap && pc_ok(c) && cap <= c.n && c.n == old(c.n)
+      while i < cap && get(c.keys, 3 * i) != 0
+        invariant i <= cap && pc_ok(c)
       {
         i = i + 1;
       }
@@ -480,11 +370,11 @@ fn pc_victim(c: &mut PCache, cap: u64) -> u64
   }
   i = get(c.keys, PC_HAND) % cap;
   let mut n = 0;
-  while n < 2 * cap && get(c.keys, PC_K + 3 * i + 2) != 0
-    invariant n <= 2 * cap && i < cap && pc_ok(c) && cap <= c.n && c.n == old(c.n)
+  while n < 2 * cap && get(c.keys, 3 * i + 2) != 0
+    invariant n <= 2 * cap && i < cap && pc_ok(c)
   {
-    if get(c.keys, PC_K + 3 * i + 2) == 1 {
-      c.keys = set(c.keys, PC_K + 3 * i + 2, 0);
+    if get(c.keys, 3 * i + 2) == 1 {
+      c.keys = set(c.keys, 3 * i + 2, 0);
     }
     i = (i + 1) % cap;
     n = n + 1;
@@ -493,49 +383,19 @@ fn pc_victim(c: &mut PCache, cap: u64) -> u64
   return i;
 }
 
-/// Gives the cache its slots, by the machine's memory, and their index.
-/// Nothing if pages are cached already, or it has them.
-fn pc_grow(c: &mut PCache, n: u64)
-  requires pc_ok(c) && n >= PC_MIN && n <= PC_N
-  ensures pc_ok(c)
-{
-  if n <= c.n || get(c.keys, PC_USED) != 0 {
-    return;
-  }
-  let mut nb = PC_MIN;
-  while nb * 2 <= n
-    invariant nb >= PC_MIN && nb <= n && n <= PC_N && pc_ok(c)
-  {
-    nb = nb * 2;
-  }
-  let mut keys = try_alloc(PC_K + 3 * n);
-  let mut link = try_alloc(nb + n);
-  if len(keys) != PC_K + 3 * n || len(link) != nb + n {
-    free(keys);
-    free(link);
-    return;                                   // the kernel heap is short: a small cache
-  }
-  keys = set(keys, PC_ONW, get(c.keys, PC_ONW));
-  let k0 = c.keys;
-  c.keys = keys;
-  free(k0);
-  let l0 = c.link;
-  c.link = link;
-  free(l0);
-  c.n = n;
-  c.nb = nb;
-}
-
-/// Sizes the cache and makes its tables: the level-2 one and every
-/// level-1 one its slots need. The kernel calls it once at boot, so the
-/// cache's own pages are taken before the first `mem` and never change
-/// after (a run that fills the cache reads the same free pages before and
-/// after).
+/// Makes the cache's tables: the level-2 one and every level-1 one the
+/// cap needs. The kernel calls it once at boot, so the cache's own pages
+/// are taken before the first `mem` and never change after (a run that
+/// fills the cache reads the same free pages before and after). pc_add
+/// calls it too, for a table memory was short of then.
 fn pc_tables(c: &mut PCache, m: &mut Mem)
   requires pc_ok(c) && mem_ok(m)
   ensures pc_ok(c) && mem_ok(m)
 {
-  pc_grow(&mut c, pc_slots(m));
+  let cap = pc_cap(m);
+  if cap == 0 {
+    return;
+  }
   match pc_take(&mut c) {
     PcTab::Off => {
       let a = find_free(&mut m);
@@ -550,28 +410,20 @@ fn pc_tables(c: &mut PCache, m: &mut Mem)
     PcTab::Off => {},
     PcTab::On(mut t) => {
       let mut j = 0;
-      while j <= (c.n - 1) / 512
-        invariant pt_level(t) == 2 && mem_ok(m) && j <= 512 && pc_out(c)
+      while j <= (cap - 1) / 512
+        invariant pt_level(t) == 2 && mem_ok(m) && j <= PC_T && len(c.keys) == PCK_LEN
+        invariant vlen(c.tab) == 1 && vget(c.tab, 0) is PcTab::Off && len(c.link) == PC_LK && blen(c.has) == PC_HN
       {
-        pc_table(&mut t, &mut m, j);
+        if !pt_has(t, j) {
+          let a = find_free(&mut m);
+          if a < NPAGES {
+            pt_put(&mut t, j, pt_new(take_page(&mut m, a), 1));
+          }
+        }
         j = j + 1;
       }
       pc_put(&mut c, PcTab::On(t));
     },
-  }
-}
-
-/// Makes level-1 table j of the cache's level-2 table t if it is not
-/// there and there is a page for it.
-fn pc_table(t: &mut PageTable, m: &mut Mem, j: u64)
-  requires pt_level(t) == 2 && mem_ok(m) && j < 512
-  ensures pt_level(t) == 2 && mem_ok(m) && pt_leases(t) == old(pt_leases(t))
-{
-  if !pt_has(t, j) {
-    let a = find_free(&mut m);
-    if a < NPAGES {
-      pt_put(&mut t, j, pt_new(take_page(&mut m, a), 1));
-    }
   }
 }
 
@@ -581,20 +433,20 @@ fn pc_table(t: &mut PageTable, m: &mut Mem, j: u64)
 /// checked pc_find first.
 fn pc_add(c: &mut PCache, m: &mut Mem, h: u64, pg: u64, src: &Bytes, n: u64, text: bool) -> u64
   requires pc_ok(c) && mem_ok(m) && n <= 4096 && n <= blen(src)
-  ensures pc_ok(c) && mem_ok(m) && c.n == old(c.n)
-  ensures result < c.n || result == PC_NONE
+  ensures pc_ok(c) && mem_ok(m)
+  ensures result < PC_N || result == PC_NONE
 {
-  let cap = pc_cap(c, m);
+  let cap = pc_cap(m);
   if h >= PC_NONE - 1 || cap == 0 {
     return PC_NONE;
   }
   let i = pc_victim(&mut c, cap);
-  pc_unkey(&mut c.keys, &mut c.link, c.nb, c.n, i);
+  pc_unkey(&mut c.keys, &mut c.link, i);
+  pc_tables(&mut c, &mut m);
   let mut ok = false;
   match pc_take(&mut c) {
     PcTab::Off => {},
     PcTab::On(mut t) => {
-      pc_table(&mut t, &mut m, i / 512);      // if memory was short of a page for it at boot
       if pt_has(t, i / 512) && pt_lease_count(&mut t) == 0 {
         ok = pt_borrow(&mut t, i / 512, add_l1, &mut m, i % 512, src, n, text);
       }
@@ -604,23 +456,22 @@ fn pc_add(c: &mut PCache, m: &mut Mem, h: u64, pg: u64, src: &Bytes, n: u64, tex
   if !ok {
     return PC_NONE;
   }
-  c.keys = set(c.keys, PC_K + 3 * i, h + 1);
-  c.keys = set(c.keys, PC_K + 3 * i + 1, pg);
+  c.keys = set(c.keys, 3 * i, h + 1);
+  c.keys = set(c.keys, 3 * i + 1, pg);
   if text {
-    c.keys = set(c.keys, PC_K + 3 * i + 2, 1);
+    c.keys = set(c.keys, 3 * i + 2, 1);
   } else {
-    c.keys = set(c.keys, PC_K + 3 * i + 2, 2);
+    c.keys = set(c.keys, 3 * i + 2, 2);
   }
-  if get(c.keys, PC_USED) < c.n {
+  if get(c.keys, PC_USED) < PC_N {
     c.keys = set(c.keys, PC_USED, get(c.keys, PC_USED) + 1);
   }
-  let mark = pc_mark(pg);
-  if cast[u64](bget(c.has, pc_hx(h))) < mark {
-    bset(&mut c.has, pc_hx(h), cast[u8](mark));
+  if h < PC_HN && cast[u64](bget(c.has, h)) < pc_mark(pg) {
+    bset(&mut c.has, h, cast[u8](pc_mark(pg)));
   }
   let k = pc_key(h, pg);
   if k != PC_NONE {
-    pc_link(&mut c.link, c.nb, c.n, k, i);
+    pc_link(&mut c.link, k, i);
   }
   return i;
 }
@@ -695,7 +546,7 @@ fn pc_wrote(c: &mut PCache, h: u64, off: u64, buf: &Bytes, n: u64)
     let ps = pg * 4096;
     let a = pc_lo(off, ps);
     let b = pc_hi(end, ps);
-    if s < c.n && a < b && a - ps + (b - a) <= 4096 && a - off + (b - a) <= n {
+    if s < PC_N && a < b && a - ps + (b - a) <= 4096 && a - off + (b - a) <= n {
       match pc_take(&mut c) {
         PcTab::Off => {},
         PcTab::On(mut t) => {
@@ -730,7 +581,7 @@ fn pc_overlay(c: &mut PCache, h: u64, off: u64, buf: &mut Bytes, n: u64)
     let ps = pg * 4096;
     let a = pc_lo(off, ps);
     let b = pc_hi(end, ps);
-    if s < c.n && a < b && a - ps + (b - a) <= 4096 && a - off + (b - a) <= n {
+    if s < PC_N && a < b && a - ps + (b - a) <= 4096 && a - off + (b - a) <= n {
       match pc_take(&mut c) {
         PcTab::Off => {},
         PcTab::On(mut t) => {
@@ -759,7 +610,7 @@ fn pc_have(c: &mut PCache, h: u64, off: u64, n: u64) -> bool
   while pg <= (end - 1) / 4096
     invariant pc_ok(c)
   {
-    if pc_get(&mut c, h, pg) >= c.n {
+    if pc_get(&mut c, h, pg) >= PC_N {
       return false;
     }
     pg = pg + 1;
@@ -777,7 +628,7 @@ fn pc_fill(c: &mut PCache, m: &mut Mem, h: u64, off: u64, buf: &Bytes, n: u64, e
   requires pc_ok(c) && mem_ok(m) && n <= blen(buf)
   ensures pc_ok(c) && mem_ok(m)
 {
-  if n == 0 || off >= 0x1000000000000 || n >= 0x1000000000000 || h >= PC_NONE - 1 {
+  if n == 0 || off >= 0x1000000000000 || n >= 0x1000000000000 || h >= PC_NONE - 1 || pc_cap(m) == 0 {
     return;
   }
   let end = off + n;
@@ -786,8 +637,8 @@ fn pc_fill(c: &mut PCache, m: &mut Mem, h: u64, off: u64, buf: &Bytes, n: u64, e
   while pg * 4096 < end && ((pg + 1) * 4096 <= end || eof)
     invariant pc_ok(c) && mem_ok(m) && n <= blen(buf) && end == off + n && end < 0x2000000000000 && pg <= end / 4096 + 1
   {
-    if pc_find(c, h, pg) >= c.n {
-      if pc_add(&mut c, &mut m, h, pg, buf, 0, true) < c.n {
+    if pc_find(c, h, pg) >= PC_N {
+      if pc_add(&mut c, &mut m, h, pg, buf, 0, true) < PC_N {
         added = true;
       }
     }
@@ -830,7 +681,7 @@ fn clear_l1(t: &mut PageTable, m: &mut Mem, i: u64)
 fn pc_any(c: &PCache, h: u64) -> bool
   requires pc_ok(c)
 {
-  return h < PC_NONE - 1 && bget(c.has, pc_hx(h)) != 0;
+  return h < PC_NONE - 1 && (h >= PC_HN || bget(c.has, h) != 0);
 }
 
 /// Zeroes the bytes past `from` on the cached page of file h that holds
@@ -848,7 +699,7 @@ fn pc_zero_tail(c: &mut PCache, h: u64, from: u64)
     return;
   }
   let i = pc_find(c, h, from / 4096);
-  if i < c.n {
+  if i < PC_N {
     match pc_take(&mut c) {
       PcTab::Off => {},
       PcTab::On(mut t) => {
@@ -867,10 +718,14 @@ fn pc_resize(c: &mut PCache, m: &mut Mem, h: u64, size: u64)
   requires pc_ok(c) && mem_ok(m)
   ensures pc_ok(c) && mem_ok(m)
 {
-  if h >= PC_NONE - 1 || !pc_any(c, h) {
+  if h >= PC_NONE - 1 || (h < PC_HN && bget(c.has, h) == 0) {
     return;
   }
-  let bound = pc_bound(cast[u64](bget(c.has, pc_hx(h))));
+  // Below 255, every page the file has is below mark - 1.
+  let mut mark = 255;
+  if h < PC_HN {
+    mark = cast[u64](bget(c.has, h));
+  }
   if h < PC_HN && size == 0 {
     bset(&mut c.has, h, 0);
   }
@@ -878,51 +733,49 @@ fn pc_resize(c: &mut PCache, m: &mut Mem, h: u64, size: u64)
     PcTab::Off => {},
     PcTab::On(mut t) => {
       let quiet = pt_lease_count(&mut t) == 0;
-      if bound <= c.n / 4 {
-        // Every page the file has here is below bound: look those up.
+      if mark >= 2 && mark < 255 {
         let mut pg = size / 4096;
-        while pg < bound
-          invariant bound <= PC_N && pt_level(t) == 2 && mem_ok(m) && pc_out(c)
+        while pg + 1 < mark
+          invariant (pg <= 255 || pg == size / 4096) && pt_level(t) == 2 && mem_ok(m) && len(c.keys) == PCK_LEN
+          invariant vlen(c.tab) == 1 && vget(c.tab, 0) is PcTab::Off && len(c.link) == PC_LK && blen(c.has) == PC_HN
           invariant quiet ==> pt_leases(t) == 0
         {
-          let i = pc_find_in(c.keys, c.link, c.nb, c.n, h, pg);
-          if i < c.n {
-            pc_cut(&mut c, &mut t, &mut m, i, size, quiet);
+          let i = pc_find(c, h, pg);
+          if i < PC_N && get(c.keys, 3 * i) == h + 1 {
+            if pg >= size / 4096 + 1 || (pg == size / 4096 && size % 4096 == 0) {
+              pc_unkey(&mut c.keys, &mut c.link, i);
+              if quiet && pt_has(t, i / 512) {
+                pt_borrow(&mut t, i / 512, clear_l1, &mut m, i % 512);
+              }
+            } else if pg == size / 4096 && pt_has(t, i / 512) {
+              pt_borrow(&mut t, i / 512, zero_l1, i % 512, size % 4096);
+            }
           }
           pg = pg + 1;
         }
       } else {
         let mut i = 0;
-        while i < c.n
-          invariant pt_level(t) == 2 && mem_ok(m) && pc_out(c)
+        while i < PC_N
+          invariant i <= PC_N && pt_level(t) == 2 && mem_ok(m) && len(c.keys) == PCK_LEN
+          invariant vlen(c.tab) == 1 && vget(c.tab, 0) is PcTab::Off && len(c.link) == PC_LK && blen(c.has) == PC_HN
           invariant quiet ==> pt_leases(t) == 0
         {
-          if get(c.keys, PC_K + 3 * i) == h + 1 {
-            pc_cut(&mut c, &mut t, &mut m, i, size, quiet);
+          if get(c.keys, 3 * i) == h + 1 {
+            let pg = get(c.keys, 3 * i + 1);
+            if pg >= size / 4096 + 1 || (pg == size / 4096 && size % 4096 == 0) {
+              pc_unkey(&mut c.keys, &mut c.link, i);
+              if quiet && pt_has(t, i / 512) {
+                pt_borrow(&mut t, i / 512, clear_l1, &mut m, i % 512);
+              }
+            } else if pg == size / 4096 && pt_has(t, i / 512) {
+              pt_borrow(&mut t, i / 512, zero_l1, i % 512, size % 4096);
+            }
           }
           i = i + 1;
         }
       }
       pc_put(&mut c, PcTab::On(t));
     },
-  }
-}
-
-/// The file whose page slot i holds is now size bytes long: drops the
-/// page if it is past the end, zeroes its tail if the end is on it. t is
-/// the cache's table, taken out; `quiet` that nothing is lent from it.
-fn pc_cut(c: &mut PCache, t: &mut PageTable, m: &mut Mem, i: u64, size: u64, quiet: bool)
-  requires pc_out(c) && pt_level(t) == 2 && mem_ok(m) && i < c.n && (quiet ==> pt_leases(t) == 0)
-  ensures pc_out(c) && c.n == old(c.n) && pt_level(t) == 2 && mem_ok(m) && (quiet ==> pt_leases(t) == 0)
-{
-  let pg = get(c.keys, PC_K + 3 * i + 1);
-  if pg >= size / 4096 + 1 || (pg == size / 4096 && size % 4096 == 0) {
-    pc_unkey(&mut c.keys, &mut c.link, c.nb, c.n, i);
-    if quiet && pt_has(t, i / 512) {
-      pt_borrow(&mut t, i / 512, clear_l1, &mut m, i % 512);
-    }
-  } else if pg == size / 4096 && pt_has(t, i / 512) {
-    pt_borrow(&mut t, i / 512, zero_l1, i % 512, size % 4096);
   }
 }
 
@@ -962,8 +815,7 @@ fn pc_kept(keep: &Buf, n: u64, h: u64) -> bool
 /// writes to it reach the file only at write-back, so a later mapping of
 /// that part of the file would get stale bytes (zeros, for a memfd) and no
 /// longer share memory with the processes that map it now.
-/// The pages not used since the clock hand last passed go first, from the
-/// hand on. Returns how many slots it emptied.
+/// Returns how many slots it emptied.
 fn pc_shrink(c: &mut PCache, m: &mut Mem, want: u64, keep: &Buf, nk: u64) -> u64
   requires pc_ok(c) && mem_ok(m)
   ensures pc_ok(c) && mem_ok(m)
@@ -974,27 +826,19 @@ fn pc_shrink(c: &mut PCache, m: &mut Mem, want: u64, keep: &Buf, nk: u64) -> u64
     PcTab::Off => {},
     PcTab::On(mut t) => {
       if pt_lease_count(&mut t) == 0 {
-        let mut i = get(c.keys, PC_HAND) % c.n;
-        let mut steps = 0;
-        while steps < 2 * c.n && n < want
-          invariant i < c.n && n <= want && pt_level(t) == 2 && mem_ok(m) && pt_leases(t) == 0 && pc_out(c)
+        let mut i = 0;
+        while i < PC_N && n < want
+          invariant i <= PC_N && n <= want && pt_level(t) == 2 && mem_ok(m) && len(c.keys) == PCK_LEN && pt_leases(t) == 0
+          invariant vlen(c.tab) == 1 && vget(c.tab, 0) is PcTab::Off && len(c.link) == PC_LK && blen(c.has) == PC_HN
         {
-          let at = PC_K + 3 * i;
-          let k1 = get(c.keys, at);
-          let mark = get(c.keys, at + 2);
-          if k1 != 0 && mark == 1 && steps < c.n && want < c.n {
-            c.keys = set(c.keys, at + 2, 0);    // used since the last pass: the second one takes it
-          } else if k1 != 0 && !(mark == 2 && pc_kept(keep, nk, k1 - 1)) && pt_has(t, i / 512) && pt_borrow(&mut t, i / 512, any_l1, &mut m, i % 512) {
-            pc_unkey(&mut c.keys, &mut c.link, c.nb, c.n, i);
+          let k1 = get(c.keys, 3 * i);
+          let held = k1 != 0 && get(c.keys, 3 * i + 2) == 2 && pc_kept(keep, nk, k1 - 1);
+          if k1 != 0 && !held && pt_has(t, i / 512) && pt_borrow(&mut t, i / 512, any_l1, &mut m, i % 512) {
+            pc_unkey(&mut c.keys, &mut c.link, i);
             n = n + 1;
           }
           i = i + 1;
-          if i == c.n {
-            i = 0;
-          }
-          steps = steps + 1;
         }
-        c.keys = set(c.keys, PC_HAND, i);
       }
       pc_put(&mut c, PcTab::On(t));
     },
@@ -1006,12 +850,9 @@ fn pc_shrink(c: &mut PCache, m: &mut Mem, want: u64, keep: &Buf, nk: u64) -> u64
 /// that part of the file makes a new one. A process that maps the old page
 /// keeps it until it lets go.
 fn pc_drop_slot(c: &mut PCache, m: &mut Mem, i: u64)
-  requires pc_ok(c) && mem_ok(m)
+  requires pc_ok(c) && mem_ok(m) && i < PC_N
   ensures pc_ok(c) && mem_ok(m)
 {
-  if i >= c.n {
-    return;
-  }
   match pc_take(&mut c) {
     PcTab::Off => {},
     PcTab::On(mut t) => {
@@ -1021,16 +862,16 @@ fn pc_drop_slot(c: &mut PCache, m: &mut Mem, i: u64)
       pc_put(&mut c, PcTab::On(t));
     },
   }
-  pc_unkey(&mut c.keys, &mut c.link, c.nb, c.n, i);
+  pc_unkey(&mut c.keys, &mut c.link, i);
 }
 
 /// Is slot i a MAP_SHARED mapping's page (mark 2)? Only those stay the one
 /// page of that part of the file while the cache is full: the clock takes a
 /// page of program text, or one a read cached, when it passes it unused.
 fn pc_slot_shared(c: &PCache, i: u64) -> bool
-  requires pc_ok(c)
+  requires pc_ok(c) && i < PC_N
 {
-  return i < c.n && get(c.keys, PC_K + 3 * i + 2) == 2;
+  return get(c.keys, 3 * i + 2) == 2;
 }
 
 /// File h went away (its handle will name another file): drops its pages.
@@ -1048,10 +889,10 @@ fn pc_forget_range(c: &mut PCache, m: &mut Mem, lo: u64, hi: u64)
   ensures pc_ok(c) && mem_ok(m)
 {
   let mut i = 0;
-  while i < c.n
-    invariant pc_ok(c) && mem_ok(m)
+  while i < PC_N
+    invariant i <= PC_N && pc_ok(c) && mem_ok(m)
   {
-    let h1 = get(c.keys, PC_K + 3 * i);
+    let h1 = get(c.keys, 3 * i);
     if h1 != 0 && h1 - 1 >= lo && h1 - 1 < hi {
       pc_forget(&mut c, &mut m, h1 - 1);
     }
@@ -1164,25 +1005,25 @@ fn pc_map_run(l1: &mut PageTable, c: &mut PCache, h: u64, pg: u64, i: u64, n: u6
       let mut go = true;
       let mut prev = 0;
       while go && done < n
-        invariant done <= n && prev < c.n && pc_out(c) && pt_level(t) == 2 && pt_level(l1) == 1
+        invariant done <= n && prev < PC_N && len(c.keys) == PCK_LEN && len(c.link) == PC_LK && pt_level(t) == 2 && pt_level(l1) == 1
       {
         // A file read in order fills consecutive slots: try the next one
         // before the index.
         let mut s = PC_NONE;
-        if done > 0 && prev + 1 < c.n && get(c.keys, PC_K + 3 * (prev + 1)) == h + 1 && get(c.keys, PC_K + 3 * (prev + 1) + 1) == pg + done {
+        if done > 0 && prev + 1 < PC_N && get(c.keys, 3 * (prev + 1)) == h + 1 && get(c.keys, 3 * (prev + 1) + 1) == pg + done {
           s = prev + 1;
         } else {
-          s = pc_find_in(c.keys, c.link, c.nb, c.n, h, pg + done);
+          s = pc_find_in(c.keys, c.link, h, pg + done);
         }
-        if s >= c.n || !pt_has(t, s / 512) {
+        if s >= PC_N || !pt_has(t, s / 512) {
           go = false;
-        } else if text && get(c.keys, PC_K + 3 * s + 2) == 2 {
+        } else if text && get(c.keys, 3 * s + 2) == 2 {
           go = false;                         // a MAP_SHARED mapping's page: the caller copies it
-        } else if !text && get(c.keys, PC_K + 3 * s + 2) != 2 {
+        } else if !text && get(c.keys, 3 * s + 2) != 2 {
           go = false;                         // program text or read bytes: the caller makes it a MAP_SHARED page first (pc_drop_slot)
         } else if pt_borrow(&mut t, s / 512, dup_l1, s % 512, &mut l1, i + done, w) {
-          if get(c.keys, PC_K + 3 * s + 2) == 0 {
-            c.keys = set(c.keys, PC_K + 3 * s + 2, 1);
+          if get(c.keys, 3 * s + 2) == 0 {
+            c.keys = set(c.keys, 3 * s + 2, 1);
           }
           prev = s;
           done = done + 1;

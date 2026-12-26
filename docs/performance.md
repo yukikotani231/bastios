@@ -166,7 +166,8 @@ instructions on both. Where BastiOS is behind:
   written costs one commit. Host writes for the 500-file root went from 2249
   to 1329, and `untar` from a median of 1.4 s to 1.05 s over six runs each
   (the host is noisy: single runs ranged 1.1 to 1.8 s before the change);
-  `apk` improved by about 5%.
+  `apk` improved by about 5%. Directories and hard links are still written
+  at once, so a directory is on the disk before the entries in it.
   A write to another file no longer commits the batch: the file it leaves
   is retired (its directory block is noted like a lazy entry's) and the
   batch goes on with the next one, so several small files share a commit,
@@ -207,14 +208,6 @@ instructions on both. Where BastiOS is behind:
   `disk_child` and `vfs_lookup` (one hash probe per component) and the rest
   spread over the call's entry, path copy and `put_stat`, with no one function
   above 4%.
-  Instruction counts of that kind missed one cost: `rep movsq` counts as a
-  few. Bastio's C backend passed a shared borrow of a struct as a copy, and
-  the `Kernel` struct is 5.9 KB, so each call that gcc did not inline and that
-  took `k: &Kernel` copied it. A path call made several. The kernel is now
-  translated with `bastioc1 --ref-params`, which passes a pointer. Under
-  `-icount`, one processor: `stat` on tmpfs 8.4 to 6.0 us, on the disk 10.6 to
-  7.2, `open` 13.8 to 10.7 and 16.8 to 12.6, `create` 35 to 30 and 70 to 60,
-  `exec` 420 to 384, a loopback TCP round trip 53 to 46.
 - `hello` was 3.6x off Linux when run again (3.65 s against 1.02 s), and
   slower the second time than the first. The time was in the emulator, not
   the disk: the page cache that shares program code between runs
@@ -227,27 +220,11 @@ instructions on both. Where BastiOS is behind:
 - The disk's block cache stops at 32 MiB because doubling it makes Z3 give up
   on `lx_syscall`; it is a sixteenth of memory below that (`dq_slots_for` in
   `src/diskq.bastio`; the kernel heap extension, which it takes half of, is
-  an eighth of the page pool). The page cache used to stop at 32 MiB because
-  its arrays were fixed in size and took kernel heap on a small machine too.
-  Its table now grows as it fills, to half of the page pool and at most
-  1 GiB; past an eighth of the pool it grows only while a quarter of memory
-  is free, and a system call gives pages back when less than an eighth is.
-- `tgz` (1.7x under KVM) read the source tree from the disk on every run,
-  however often it had been read: 3,400 disk commands a run. Two kinds of read
-  went past the page cache. The last page of a file, which is most of a small
-  one, was not cached when it was partial, and `sendfile`, which BusyBox's
-  `tar` uses, read the disk without looking. Both use the cache now. A warm
-  run sends the disk no read at all, and went from 2.16 s to 1.41 s under
-  TCG with one processor (Linux 1.56 s).
-- `git` (3.7x under KVM) makes each object under a temporary name, links it
-  to its own name and unlinks the first. A hard link was written at once,
-  after waiting for the queue, and so was the removal. A link now waits for
-  the next commit as other new entries do, and when the temporary name goes
-  before that commit the change is made in memory: the disk sees one new
-  file. `untar` waited when the directory ran out of slots, once for each
-  directory block it added; it now adds up to 64 blocks with one write, a
-  flush and one sector write that names them. TCG, one processor: `git`
-  0.58 s to 0.51 s, `untar` 0.37 s to 0.30 s.
+  an eighth of the page pool). The page cache stops at 32 MiB because its
+  arrays are fixed in size and so take kernel heap on a small machine too: 64
+  MiB (16384 slots) took enough of a 30 MiB machine's heap that crashsim and
+  the memory test failed. Sizing the arrays to the machine would fix that
+  but gave Z3 more than it could prove in `lx_syscall`.
 
 ### Over a network card
 
@@ -478,13 +455,16 @@ machine, because they come from algorithms, not from emulation.
    went from 1.9 to 6.6 MiB/s (median of 3, TCG, same host). The cost is
    that a write is on the disk only after one of those, not when the call
    returns. A `read` of a disk file now leaves the pages it read in the page
-   cache (`pc_fill`, `src/pcache.bastio`), and the next read of those pages is answered from
+   cache (`pc_fill`, `src/pcache.bastio`), up to an eighth of memory and
+   at most 16 MiB, and the next read of those pages is answered from
    there without the disk (`pc_have` in `vfs_read`, `src/fs.bastio`);
    writes, truncation and removal keep them current as for mapped pages.
    `fileread@disk` went from 47 to 157 MiB/s (median of 3, TCG, same
    host; the first of the benchmark's eight passes over the 8 MiB file
-   still reads the disk). What is left: a miss reads through the block
-   cache.
+   still reads the disk). What is left: a miss reads through the 1 MiB
+   block cache with 8 blocks of read-ahead, a write does not fill the
+   cache, and nothing gives cached pages back when memory runs low (the
+   cap is what bounds them).
    Writes are limited by the host, not by the kernel's code: a
    `bench/prof.py` profile of `filewrite@disk` charges about 40% of the
    samples to the host kernel's file system and scheduler inside the QEMU

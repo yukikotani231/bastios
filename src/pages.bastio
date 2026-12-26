@@ -5,11 +5,7 @@
 //
 // `low` is a page below which none is free, so the search for a free page
 // starts there instead of at page 0: it skips every page in use at the
-// bottom of memory, which is most of them. A page freed low down moves it
-// back, though, and the pages in use above that one would be passed one by
-// one again, so `room` counts the free pages of each group of 512 and the
-// search steps over a group that has none. Both are hints: the bitmap is
-// what the proof reads, and a page is taken only if its entry is 1.
+// bottom of memory, which is most of them.
 //
 // The bitmap has an entry for each page of the pool, however much RAM the
 // machine has: 8 bytes a page, from the arena's extension the compiler's
@@ -17,7 +13,6 @@
 
 const NPAGES: u64 = 0x8000000;  // the most pages a pool can have (2^27, 512 GiB); "no page"
 const LOW_PAGES: u64 = 64;      // the bitmap has at least this many entries: drivers take fixed pages below it
-const ROOM_PAGES: u64 = 512;         // pages per count in `room`
 
 spec fn tracks(bm: &Buf, pool: &Pool) -> bool {
   len(bm) >= pool_size(pool) && len(bm) >= LOW_PAGES && len(bm) <= NPAGES
@@ -25,56 +20,13 @@ spec fn tracks(bm: &Buf, pool: &Pool) -> bool {
   && (forall i: u64 :: pool_has(pool, i) ==> i < pool_size(pool))
 }
 
-// The allocator: the bitmap and the pool it tracks, kept together. room[g]
-// is at least the number of free pages in group g, and nfree about the
-// number in the whole pool (a driver that takes its pages from the bitmap
-// itself leaves both too high).
-struct Mem { bm: Buf, pool: Pool, low: u64, room: Buf, nfree: u64 }
+// The allocator: the bitmap and the pool it tracks, kept together.
+struct Mem { bm: Buf, pool: Pool, low: u64 }
 
 spec fn mem_ok(m: &Mem) -> bool {
   tracks(m.bm, m.pool)
   && m.low <= len(m.bm)
-  && len(m.room) == len(m.bm) / ROOM_PAGES + 1
-}
-
-/// One free page less in group g.
-fn room_sub(room: &mut Buf, g: u64)
-  requires g < len(room)
-  ensures len(room) == old(len(room))
-{
-  let n = get(room, g);
-  if n > 0 {
-    room = set(room, g, n - 1);
-  }
-}
-
-/// One free page more in group g.
-fn room_add(room: &mut Buf, g: u64)
-  requires g < len(room)
-  ensures len(room) == old(len(room))
-{
-  let n = get(room, g);
-  if n < ROOM_PAGES {
-    room = set(room, g, n + 1);
-  }
-}
-
-/// n - 1, or 0.
-fn one_less(n: u64) -> u64
-{
-  if n == 0 {
-    return 0;
-  }
-  return n - 1;
-}
-
-/// n + 1, up to NPAGES.
-fn one_more(n: u64) -> u64
-{
-  if n >= NPAGES {
-    return NPAGES;
-  }
-  return n + 1;
+  && (forall i: u64 :: i < m.low ==> get(m.bm, i) != 1)
 }
 
 fn larger(a: u64, b: u64) -> u64
@@ -112,15 +64,10 @@ fn find_free(m: &mut Mem) -> u64
 {
   let mut i = m.low;
   while i < len(m.bm) && get(m.bm, i) != 1
-    invariant i <= len(m.bm) && mem_ok(m)
+    invariant m.low <= i && i <= len(m.bm)
+    invariant forall j: u64 :: j < i ==> get(m.bm, j) != 1
   {
-    if get(m.room, i / ROOM_PAGES) != 0 {
-      i = i + 1;
-    } else if len(m.bm) - i <= ROOM_PAGES - i % ROOM_PAGES {
-      i = len(m.bm);
-    } else {
-      i = i + (ROOM_PAGES - i % ROOM_PAGES);      // nothing free in this group: on to the next
-    }
+    i = i + 1;
   }
   m.low = i;
   if i == len(m.bm) {
@@ -150,20 +97,7 @@ fn mem_new(pool: Pool) -> Mem
   ensures mem_ok(result)
 {
   let bm = bm_new(pool);
-  let n = pool_size(pool);
-  let mut room = alloc(len(bm) / ROOM_PAGES + 1);
-  let mut g = 0;
-  while g < len(room)
-    invariant g <= len(room) && len(room) == len(bm) / ROOM_PAGES + 1
-  {
-    if g < n / ROOM_PAGES {
-      room = set(room, g, ROOM_PAGES);
-    } else if g == n / ROOM_PAGES {
-      room = set(room, g, n % ROOM_PAGES);
-    }
-    g = g + 1;
-  }
-  return Mem { bm: bm, pool: pool, low: 0, room: room, nfree: n };
+  return Mem { bm: bm, pool: pool, low: 0 };
 }
 
 /// Writes the highest free page (the end of the last run of RAM, above
@@ -210,8 +144,6 @@ fn take_page(m: &mut Mem, i: u64) -> Frame
   ensures frame_id(result) == i
 {
   m.bm = set(m.bm, i, 0);
-  room_sub(&mut m.room, i / ROOM_PAGES);
-  m.nfree = one_less(m.nfree);
   return pool_take(&mut m.pool, i);
 }
 
@@ -221,8 +153,6 @@ fn give_page(m: &mut Mem, f: Frame)
 {
   let i = frame_id(f);
   m.bm = set(m.bm, i, 1);
-  room_add(&mut m.room, i / ROOM_PAGES);
-  m.nfree = one_more(m.nfree);
   if i < m.low {
     m.low = i;
   }
@@ -253,8 +183,6 @@ fn drop_shared(m: &mut Mem, s: Shared)
   let i = shared_drop(&mut m.pool, s);
   if i < len(m.bm) {
     m.bm = set(m.bm, i, 1);
-    room_add(&mut m.room, i / ROOM_PAGES);
-    m.nfree = one_more(m.nfree);
     if i < m.low {
       m.low = i;
     }
@@ -269,8 +197,6 @@ fn take_dirty(m: &mut Mem, i: u64) -> Dirty
   ensures dirty_id(result) == i
 {
   m.bm = set(m.bm, i, 0);
-  room_sub(&mut m.room, i / ROOM_PAGES);
-  m.nfree = one_less(m.nfree);
   return pool_take_dirty(&mut m.pool, i);
 }
 
@@ -288,8 +214,6 @@ fn take_text_page(m: &mut Mem, i: u64) -> Frame
   ensures frame_id(result) == i
 {
   m.bm = set(m.bm, i, TXT_PAGE);
-  room_sub(&mut m.room, i / ROOM_PAGES);
-  m.nfree = one_less(m.nfree);
   return pool_take(&mut m.pool, i);
 }
 
