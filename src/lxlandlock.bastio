@@ -272,7 +272,7 @@ fn ll_dom_free(k: &mut Kernel) -> u64
     while s < LL_DM_N
       invariant s <= LL_DM_N && kok(k)
     {
-      if get(k.sys, SYS_LLD + s * LL_DM_W) == 0 {
+      if get(k.sys, SYS_LLD + s * LL_DM_W) == 0 && grant(k, s, LL_DM_N) == s {
         return s;
       }
       s = s + 1;
@@ -353,6 +353,7 @@ fn ll_create(k: &mut Kernel, pid: u64, attr: u64, size: u64, flags: u64) -> u64
   {
     r = r + 1;
   }
+  r = grant(k, r, LL_RS_N);
   if r >= LL_RS_N {
     return ENOMEM;
   }

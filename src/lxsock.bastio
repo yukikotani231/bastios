@@ -367,6 +367,11 @@ fn lx_inet_socket(k: &mut Kernel, pid: u64, kind: u64, proto: u64) -> u64
   if s >= SOCKS {
     return ENOBUFS;                         // every socket taken, or no network card
   }
+  let cap = sock_grow(&mut k.nic, s);
+  if s < cap && grant(k, s, cap) >= cap {
+    sock_close(&mut k.nic, s);
+    return ENOBUFS;
+  }
   if raw && proto == IPPROTO_ESP {
     sock_make_raw_esp(&mut k.nic, s);
   } else if raw {

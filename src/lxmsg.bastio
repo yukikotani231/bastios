@@ -505,6 +505,96 @@ fn recv_cred(k: &mut Kernel, pid: u64, fd: u64, ctl: u64, clen: u64) -> u64
   return 32;
 }
 
+/// What rights_out did: the bytes of control data written, msg_flags, and
+/// whether the message's header could not be written.
+struct RightsOut { used: u64, mflags: u64, bad: bool }
+
+/// Several descriptions, the message channel rx had in flight (fly, its
+/// first, as uc_fly gave it, and nx others): as many as the control buffer
+/// at ctl (clen bytes) holds are installed in pid, the rest closed.
+fn rights_out(k: &mut Kernel, pid: u64, rx: u64, fly: u64, nx: u64, ctl: u64, clen: u64, cloexec: bool) -> RightsOut
+  requires kok(k) && pid < NPROC && rx < UX_N && fly > 0 && fly <= OFD_N && nx <= UX_XTRA
+  ensures kok(k)
+{
+  let mut base = 0;
+  let mut room = 0;
+  if ctl != 0 && ctl <= 0xFFFFFFFFFFFF0000 && clen >= CMSG_ONE {
+    base = ctl;
+    room = smaller(nx + 1, (clen - 16) / 4);
+  }
+  let mut mflags = 0;
+  let mut inst = 0;
+  let mut q = 0;
+  while q <= nx
+    invariant q <= nx + 1 && nx <= UX_XTRA && inst <= q && base <= 0xFFFFFFFFFFFF0000 && kok(k) && rx < UX_N
+  {
+    let mut ds = fly;
+    if q > 0 {
+      ds = uc_xtra(k, rx, q - 1);
+    }
+    if ds > 0 && ds <= OFD_N {
+      if q >= room {
+        mflags = MSG_CTRUNC;
+        unref_value(&mut k, FD_OFD + ds - 1);
+      } else if right_out(&mut k, pid, ds - 1, base + 16 + 4 * inst, cloexec) {
+        inst = inst + 1;
+      } else {
+        mflags = MSG_CTRUNC;
+        room = 0;                           // the rest are closed too, as on Linux
+      }
+    }
+    q = q + 1;
+  }
+  let mut z = 0;
+  while z < UX_XTRA
+    invariant z <= UX_XTRA && kok(k) && rx < UX_N
+  {
+    uc_set_xtra(&mut k, rx, z, 0);
+    z = z + 1;
+  }
+  if inst == 0 {
+    return RightsOut { used: 0, mflags: mflags, bad: false };
+  }
+  let span = 16 + 4 * inst;
+  lx_fill(&mut k, 0, 16);
+  xfer_u64(&mut k.fs.xfer, 0, span);
+  xfer_u64(&mut k.fs.xfer, 8, SOL_SOCKET + 0x100000000 * SCM_RIGHTS);
+  if lx_put_out(&mut k, pid, base, 16) != 0 {
+    return RightsOut { used: 0, mflags: mflags, bad: true };
+  }
+  let used = smaller(clen, span + span % 8);
+  if span % 8 != 0 && used == span + 4 {
+    lx_fill(&mut k, 0, 4);
+    if lx_put_out(&mut k, pid, base + span, 4) != 0 {
+      return RightsOut { used: 0, mflags: mflags, bad: true };
+    }
+  }
+  return RightsOut { used: used, mflags: mflags, bad: false };
+}
+
+/// Description h, whose message holds a reference, becomes a descriptor of
+/// pid, whose number goes to user address va. False, with the reference
+/// given up, if pid has no descriptor left or va is bad.
+fn right_out(k: &mut Kernel, pid: u64, h: u64, va: u64, cloexec: bool) -> bool
+  requires kok(k) && pid < NPROC && h < OFD_N
+  ensures kok(k)
+{
+  let fd = fd_install(&mut k, pid, h);
+  if fd >= LXNFD {
+    return false;                           // fd_install dropped it
+  }
+  if cloexec {
+    fd_set_k(&mut k, pid, fd, FD_OFD + h + FD_CLOEXEC);
+  }
+  xfer_u64(&mut k.fs.xfer, 0, fd);
+  if lx_put_out(&mut k, pid, va, 4) != 0 {
+    fd_set_k(&mut k, pid, fd, 0);
+    unref_value(&mut k, FD_OFD + h);
+    return false;
+  }
+  return true;
+}
+
 /// recvmsg(fd, msg, flags): fills the buffers in turn, as recv would; the
 /// first may wait, the rest take only what is already there. Writes the
 /// source to msg_name (msg_namelen updated), a description in flight as
@@ -661,70 +751,12 @@ fn lx_recvmsg(k: &mut Kernel, pid: u64, fd: u64, msg: u64, flags: u64) -> u64
     nx = uc_xcount(k, rx);
   }
   if nx > 0 {
-    // Several descriptions: as many as the buffer holds are installed, the
-    // rest closed.
-    let mut room = 0;
-    if ctl != 0 && ctl <= 0xFFFFFFFFFFFF0000 && clen >= CMSG_ONE {
-      room = smaller(nx + 1, (clen - 16) / 4);
+    let o = rights_out(&mut k, pid, rx, fly, nx, ctl, clen, flags / MSG_CMSG_CLOEXEC % 2 == 1);
+    if o.bad {
+      return EFAULT;
     }
-    let mut inst = 0;
-    let mut q = 0;
-    while q <= nx
-      invariant q <= nx + 1 && nx <= UX_XTRA && inst <= q && inst <= SCM_MAX && kok(k) && rx < UX_N
-    {
-      let mut ds = fly;
-      if q > 0 {
-        ds = uc_xtra(k, rx, q - 1);
-      }
-      if ds > 0 && ds <= OFD_N {
-        if q < room {
-          let nf = fd_install(&mut k, pid, ds - 1);
-          if nf < LXNFD {
-            if flags / MSG_CMSG_CLOEXEC % 2 == 1 {
-              fd_set(&mut k.lxfd, pid, nf, FD_OFD + ds - 1 + FD_CLOEXEC);
-            }
-            xfer_u64(&mut k.fs.xfer, 0, nf);
-            if lx_put_out(&mut k, pid, ctl + 16 + 4 * inst, 4) == 0 {
-              inst = inst + 1;
-            } else {
-              fd_set_k(&mut k, pid, nf, 0); // bad control data: it and the rest are closed, as on Linux
-              unref_value(&mut k, FD_OFD + ds - 1);
-              mflags = MSG_CTRUNC;
-              room = 0;
-            }
-          } else {
-            mflags = MSG_CTRUNC;            // fd_install dropped it
-          }
-        } else {
-          mflags = MSG_CTRUNC;
-          unref_value(&mut k, FD_OFD + ds - 1);
-        }
-      }
-      q = q + 1;
-    }
-    let mut z = 0;
-    while z < UX_XTRA
-      invariant z <= UX_XTRA && kok(k) && rx < UX_N
-    {
-      uc_set_xtra(&mut k, rx, z, 0);
-      z = z + 1;
-    }
-    if inst > 0 {
-      let span = 16 + 4 * inst;
-      lx_fill(&mut k, 0, 16);
-      xfer_u64(&mut k.fs.xfer, 0, span);
-      xfer_u64(&mut k.fs.xfer, 8, SOL_SOCKET + 0x100000000 * SCM_RIGHTS);
-      if lx_put_out(&mut k, pid, ctl, 16) != 0 {
-        return EFAULT;
-      }
-      cused = smaller(clen, span + span % 8);
-      if span % 8 != 0 && cused == span + 4 && ctl <= 0xFFFFFFFFFFFF0000 {
-        lx_fill(&mut k, 0, 4);
-        if lx_put_out(&mut k, pid, ctl + span, 4) != 0 {
-          return EFAULT;
-        }
-      }
-    }
+    cused = o.used;
+    mflags = o.mflags;
   } else if fly > 0 && fly <= OFD_N {
     if ctl != 0 && clen >= CMSG_ONE {
       let console = of_get(k.ofd, fly - 1, 0) == OF_CONSOLE;

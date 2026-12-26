@@ -558,6 +558,7 @@ fn uc_new(k: &mut Kernel) -> u64
   {
     c = c + 1;
   }
+  c = grant(k, c, UX_N);
   if c >= UX_N {
     return UX_N;
   }
@@ -996,6 +997,7 @@ fn ux_bind(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u64
   {
     l = l + 1;
   }
+  l = grant(k, l, UX_LIS);
   if l >= UX_LIS {
     return ENOBUFS;
   }

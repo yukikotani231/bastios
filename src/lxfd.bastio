@@ -1001,6 +1001,7 @@ fn ofd_new(k: &mut Kernel, kind: u64, x: u64) -> u64
   {
     h = h + 1;
   }
+  h = grant(k, h, OFD_N);
   if h >= OFD_N {
     return OFD_N;
   }

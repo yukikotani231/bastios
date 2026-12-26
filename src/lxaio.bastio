@@ -67,7 +67,7 @@ fn aio_slot(k: &Kernel) -> u64
   while c < AIO_N
     invariant c <= AIO_N && kok(k)
   {
-    if get(k.sys, aiow(c, 0)) == 0 {
+    if get(k.sys, aiow(c, 0)) == 0 && grant(k, c, AIO_N) == c {
       return c;
     }
     c = c + 1;

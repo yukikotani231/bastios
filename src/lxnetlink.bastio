@@ -46,6 +46,10 @@ fn netns_unshare(k: &mut Kernel, pid: u64) -> u64
 {
   netns_gc(&mut k);
   let s = nic_ns_new(&mut k.nic);
+  if s < NNET && grant(k, s, NNET) >= NNET {
+    nic_ns_end(&mut k.nic, s);
+    return ENOSPC;
+  }
   if s >= NNET {
     return ENOSPC;                           // as Linux past max_net_namespaces
   }
@@ -151,6 +155,10 @@ fn nl_socket(k: &mut Kernel, pid: u64, kind: u64, proto: u64) -> u64
   }
   let q = nic_nl_open(&mut k.nic, net_ns(k, pid), port);
   if q >= NLS {
+    return ENOBUFS;
+  }
+  if grant(k, q, NLS) >= NLS {
+    nic_nl_close(&mut k.nic, q);
     return ENOBUFS;
   }
   nic_nl_set_proto(&mut k.nic, q, proto);

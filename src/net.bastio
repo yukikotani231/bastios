@@ -2754,6 +2754,25 @@ fn sock_new(c: &mut Nic, ns: u64) -> u64
   }
 }
 
+/// How many sockets the table holds, after making room for more if socket s
+/// (just opened) is among its last eighth and there is memory.
+fn sock_grow(c: &mut Nic, s: u64) -> u64
+  requires nic_ok(c)
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => { c = Nic::None; return 0; },
+    Nic::Up(mut n) => {
+      if n.ucap < SOCKS && s >= n.ucap - n.ucap / 8 {
+        udp_room(&mut n, n.ucap + 1);
+      }
+      let r = n.ucap;
+      c = Nic::Up(n);
+      return r;
+    },
+  }
+}
+
 /// Makes socket s (just opened) a raw ICMP socket.
 fn sock_make_raw(c: &mut Nic, s: u64)
   requires nic_ok(c)

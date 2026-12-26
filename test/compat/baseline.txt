@@ -2196,6 +2196,26 @@ t_sock2: 56 or more AF_UNIX socketpairs at once, each with its own byte; the 65t
 t_sock2: at least 28 AF_UNIX listeners, each accepting a connection; the 33rd is refused
 t_sock2: 24 bound AF_UNIX datagram sockets send around a ring and name their senders
 t_sock2: a seqpacket message sent from three buffers with a descriptor comes in whole over two, as Firefox's sandbox asks for files
+t_spare: RLIMIT_NPROC counts threads, spawn and fork
+t_spare: seccomp filters
+t_spare: open files
+t_spare: processes
+t_spare: socket pairs
+t_spare: socket names
+t_spare: pseudo-terminals
+t_spare: epoll instances
+t_spare: timers
+t_spare: inotify instances
+t_spare: io_uring rings
+t_spare: hash sockets
+t_spare: netlink sockets
+t_spare: UDP sockets
+t_spare: TCP listeners
+t_spare: semaphore sets
+t_spare: keys
+t_spare: Landlock rulesets
+t_spare: user namespaces
+t_spare: network namespaces
 t_statmount: MNT_BASIC alone leaves out the strings
 t_statmount: a small buffer is EOVERFLOW
 t_statmount: an unknown mount is ENOENT

@@ -1415,6 +1415,26 @@ t_sock2: signalfd carries a sigqueue value
 t_sock2: signalfd sees a blocked SIGCHLD
 t_sock2: sigqueue carries a value
 t_sock2: write after SHUT_WR is EPIPE
+t_spare: RLIMIT_NPROC counts threads, spawn and fork
+t_spare: seccomp filters
+t_spare: open files
+t_spare: processes
+t_spare: socket pairs
+t_spare: socket names
+t_spare: pseudo-terminals
+t_spare: epoll instances
+t_spare: timers
+t_spare: inotify instances
+t_spare: io_uring rings
+t_spare: hash sockets
+t_spare: netlink sockets
+t_spare: UDP sockets
+t_spare: TCP listeners
+t_spare: semaphore sets
+t_spare: keys
+t_spare: Landlock rulesets
+t_spare: user namespaces
+t_spare: network namespaces
 t_statmount: MNT_BASIC alone leaves out the strings
 t_statmount: a small buffer is EOVERFLOW
 t_statmount: an unknown mount is ENOENT

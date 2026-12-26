@@ -1320,6 +1320,7 @@ struct Kernel {
   mt_hi: u64,           // one past the highest mount entry ever given to a namespace (me_set): no later one is in use
   pid_hi: u64,          // one past the highest process id ever handed out by new_pid_from: every row from there on is FREE (scans for a ready process stop there)
   fd_hi: u64,           // one past the highest descriptor number ever open: every non-zero word of lxfd is below it (rows are scanned only that far)
+  asker: u64,           // the process whose system call is being handled (grant, src/lxcap.bastio)
   ux_xtra: bool,        // some channel may hold extra descriptions in flight (set by sendmsg, cleared by ux_reap once none does): unref_value skips its scan while false
   ux_loop: bool,        // a unix socket may be in flight over a unix socket (set by sendmsg, cleared by ux_cycles once none is): unref_value looks for cycles only while true
   ofd_hi: u64,          // one past the highest open file description ever made: no later one is in use (scans stop there)
@@ -1876,8 +1877,28 @@ fn new_pid_from(k: &mut Kernel, round: bool) -> u64
     return pid;
   }
   let cap = len(k.procs) / STRIDE;
-  if cap >= NPROC {
+  if !proc_rows(&mut k) {
     return 0;
+  }
+  let grown = free_pid(k.procs, cap, k.pid_hi);
+  if grown >= k.pid_hi && grown != 0 {
+    k.pid_hi = grown + 1;
+  }
+  if grown != 0 && round {
+    pset(&mut k.procs, 0, F_START, grown);
+  }
+  return grown;
+}
+
+/// Doubles the rows of the per-process tables, up to NPROC. False if they
+/// are at that already or memory runs out.
+fn proc_rows(k: &mut Kernel) -> bool
+  requires kok(k)
+  ensures kok(k)
+{
+  let cap = len(k.procs) / STRIDE;
+  if cap >= NPROC {
+    return false;
   }
   let mut n = cap * 2;
   if n < PGROW {
@@ -1890,16 +1911,9 @@ fn new_pid_from(k: &mut Kernel, round: bool) -> u64
   if !zgrow(&mut k.sigact, n * SIGACT_ROW) || !zgrow(&mut k.cwd, n * CWD_STRIDE)
      || !zgrow(&mut k.croot, n * CWD_STRIDE) || !zgrow(&mut k.lxfd, n * LXNFD)
      || !zgrow(&mut k.fs.ftab, (FD_POOL + n * NFD) * FD_STRIDE) || !zgrow(&mut k.sigsave, n * SIGSAVE_ROW) || !zgrow(&mut k.maps, n * MP_ROW) || !zgrow(&mut k.procs, n * STRIDE) {
-    return 0;
+    return false;
   }
-  let grown = free_pid(k.procs, cap, k.pid_hi);
-  if grown >= k.pid_hi && grown != 0 {
-    k.pid_hi = grown + 1;
-  }
-  if grown != 0 && round {
-    pset(&mut k.procs, 0, F_START, grown);
-  }
-  return grown;
+  return true;
 }
 
 /// Writes `name` (at most ARGV0_MAX bytes of it) and a NUL into `args`:

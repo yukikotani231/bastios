@@ -944,6 +944,7 @@ fn syscall(con: &mut Con, k: &mut Kernel, mmu: &Mmu, pid: u64) -> u64
   requires con_ok(con) && kok(k) && 1 <= pid && pid < NPROC && mmu_root(mmu) == KERNEL_ROOT
   ensures kok(k) && con_ok(con)
 {
+  k.asker = pid;
   let n = pget(k.procs, pid, reg_word(R_NUM));
   let a = pget(k.procs, pid, reg_word(R_ARG0));
   let b = pget(k.procs, pid, reg_word(R_ARG1));

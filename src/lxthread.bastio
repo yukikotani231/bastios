@@ -416,6 +416,10 @@ fn lx_thread_clone(k: &mut Kernel, pid: u64, flags: u64, stack: u64, ptid: u64, 
   if flags & CLONE_VM == 0 || flags & CLONE_SIGHAND == 0 || flags & CLONE_VFORK != 0 {
     return EINVAL;
   }
+  let lim = nproc_check(&mut k, pid);
+  if lim != 0 {
+    return lim;                             // -EAGAIN: RLIMIT_NPROC counts threads too
+  }
   if !cow_break_all(&mut k, pid) {
     return ENOMEM;                          // its copy-on-write pages need copies first (src/lxcow.bastio)
   }
