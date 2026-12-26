@@ -703,9 +703,26 @@ jobs:
             build/compat/alpine/*.tar.gz
             build/compat/alpine/*.json
         continue-on-error: true
+      # The sources the git cases clone (test/compat/ossrepos.sh) come from
+      # github.com, which refuses fetches when many jobs ask at once; the
+      # repositories made from them are kept here, keyed by the script that
+      # lists the pins.
+      - name: Restore the repositories of open-source projects
+        uses: actions/cache/restore@v4
+        with:
+          key: compat-oss-${{ hashFiles('test/compat/ossrepos.sh') }}
+          path: build/compat/oss
       - name: Run the x86-64 guests under KVM
         run: tools/ci-kvm.sh
       - run: make compat COMPAT_DISKS="$(printf 'build/compat/%s ' ${{ matrix.disks }})"
+        id: compat
+      - name: Keep the repositories of open-source projects
+        if: always() && steps.compat.conclusion != 'skipped' && hashFiles('build/compat/oss/*.git/HEAD') != ''
+        uses: actions/cache/save@v4
+        with:
+          key: compat-oss-${{ hashFiles('test/compat/ossrepos.sh') }}
+          path: build/compat/oss
+        continue-on-error: true
       - name: What failed
         if: failure()
         run: |
