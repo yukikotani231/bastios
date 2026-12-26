@@ -1186,11 +1186,10 @@ fn dk_move(d: &mut DiskFs, nopen: &Buf, i: u64, x: &Bytes, p: u64, n: u64, over:
   return true;
 }
 
-/// The file named by the first n bytes of the transfer buffer, as a
-/// handle for vfs_read_at and vfs_size, or NO_FILE. Handles number files
-/// like vfs_dirent: 0 to NFILES - 1 in memory, then DSLOTS on the disk. A
-/// handle names the same file until that file is removed.
-fn vfs_lookup(v: &mut Vfs, n: u64) -> u64
+/// vfs_lookup without following a hard link: the handle of the directory
+/// entry the name selects, whose name vfs_dirent gives back (what
+/// /proc/PID/exe names for a program run through a hard link).
+fn vfs_find(v: &mut Vfs, n: u64) -> u64
   requires vfs_ok(v) && n <= XBUF
   ensures vfs_ok(v)
   ensures result < HFILES || result == NO_FILE
@@ -1200,7 +1199,7 @@ fn vfs_lookup(v: &mut Vfs, n: u64) -> u64
     if d >= DSLOTS {
       return NO_FILE;
     }
-    return vfs_target(&mut v, NFILES + d);
+    return NFILES + d;
   }
   let lp = lo_pfx(&mut v, n);
   if lp != 0 {
@@ -1208,13 +1207,29 @@ fn vfs_lookup(v: &mut Vfs, n: u64) -> u64
     if d >= DSLOTS {
       return NO_FILE;
     }
-    return vfs_target(&mut v, LO0 + d);
+    return LO0 + d;
   }
   let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n);
   if i >= NFILES {
     return NO_FILE;
   }
-  return vfs_target(&mut v, i);
+  return i;
+}
+
+/// The file named by the first n bytes of the transfer buffer, as a
+/// handle for vfs_read_at and vfs_size, or NO_FILE. Handles number files
+/// like vfs_dirent: 0 to NFILES - 1 in memory, then DSLOTS on the disk. A
+/// handle names the same file until that file is removed.
+fn vfs_lookup(v: &mut Vfs, n: u64) -> u64
+  requires vfs_ok(v) && n <= XBUF
+  ensures vfs_ok(v)
+  ensures result < HFILES || result == NO_FILE
+{
+  let r = vfs_find(&mut v, n);
+  if r == NO_FILE {
+    return NO_FILE;
+  }
+  return vfs_target(&mut v, r);
 }
 
 /// The file that handle f names: f itself, or what f is a hard link to.
