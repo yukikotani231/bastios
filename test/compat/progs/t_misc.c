@@ -334,6 +334,22 @@ int main(void) {
         if (c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0) pass();
         else fail("status %#x", st);
     }
+    /* pthread_setname_np writes /proc/self/task/TID/comm; PR_GET_NAME and
+     * the file itself read the name back (15 bytes at most). */
+    if (begin("a thread's name written to /proc/self/task/TID/comm is read back by PR_GET_NAME and by the file")) {
+        char path[64], got[32] = {0}, rd[32] = {0};
+        snprintf(path, sizeof path, "/proc/self/task/%ld/comm", (long)syscall(SYS_gettid));
+        int fd = open(path, O_WRONLY);
+        long w = fd >= 0 ? write(fd, "a-long-thread-name-here\n", 24) : -1;
+        if (fd >= 0) close(fd);
+        prctl(PR_GET_NAME, got, 0, 0, 0);
+        fd = open(path, O_RDONLY);
+        if (fd >= 0) { read(fd, rd, sizeof rd - 1); close(fd); }
+        if (w != 24) fail("write gave %ld (errno %d)", w, errno);
+        else if (strcmp(got, "a-long-thread-n")) fail("PR_GET_NAME gave [%s]", got);
+        else if (strcmp(rd, "a-long-thread-n\n")) fail("the file reads [%s]", rd);
+        else pass();
+    }
 #ifdef __aarch64__
     /* The Go runtime reads ID_AA64ISAR0_EL1 when it starts; Linux emulates
      * the read (HWCAP_CPUID) instead of killing the program. */

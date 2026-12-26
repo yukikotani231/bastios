@@ -1631,8 +1631,34 @@ fn is_px_timens(f: u64) -> bool {
   return f >= pbase && f < pbase + NPROC * PXF_N && (f - pbase) % PXF_N == 10;
 }
 
+/// Is f some process's comm: the name prctl(PR_SET_NAME) sets, which
+/// pthread_setname_np writes through /proc/PID/task/TID/comm.
+fn is_comm_file(f: u64) -> bool
+  ensures result == (f >= PROC_DEV + 16 && f < PROC_DEV + PSYS && (f - PROC_DEV) % 16 == PF_COMM)
+{
+  return f >= PROC_DEV + 16 && f < PROC_DEV + PSYS && (f - PROC_DEV) % 16 == PF_COMM;
+}
+
+/// May process pid write comm file f without being root: it is owned by the
+/// same user (a thread names itself, and root names anyone's).
+fn comm_owner(k: &Kernel, pid: u64, f: u64) -> bool
+  requires kok(k) && pid < NPROC
+{
+  if !is_comm_file(f) {
+    return false;
+  }
+  if f < PROC_DEV {
+    return false;
+  }
+  let t = (f - PROC_DEV) / 16;
+  if t >= NPROC {
+    return false;
+  }
+  return fs_id(k.procs, pid, false) == id_get(k.procs, t, F_UID, true);
+}
+
 fn proc_writable(f: u64) -> bool {
-  return is_px_timens(f) || is_mem_file(f) || is_px_adj(f) || is_sct_file(f) || is_ino_file(f) || f == PROC_DEV + PSYS + SY_PID_MAX || f == PROC_DEV + PSYS + SY_NROPEN || is_nextid_file(f) || f == PROC_DEV + PSYS + SY_IPC || f == PROC_DEV + PSYS + SY_IPC + 5 || f == PROC_DEV + PSYS + SY_UTS || f == PROC_DEV + PSYS + SY_UTS + 1 || f == PROC_DEV + PSYS + SY_PIPE_MAX || f == PROC_DEV + PSYS + SY_CORE || f == PROC_DEV + PSYS + SY_DROP || f == PROC_DEV + PSYS + SY_RTC + 5 || is_um_file(f) || (is_cg_file(f) && cgf_writable(cgd_f(f)));
+  return is_comm_file(f) || is_px_timens(f) || is_mem_file(f) || is_px_adj(f) || is_sct_file(f) || is_ino_file(f) || f == PROC_DEV + PSYS + SY_PID_MAX || f == PROC_DEV + PSYS + SY_NROPEN || is_nextid_file(f) || f == PROC_DEV + PSYS + SY_IPC || f == PROC_DEV + PSYS + SY_IPC + 5 || f == PROC_DEV + PSYS + SY_UTS || f == PROC_DEV + PSYS + SY_UTS + 1 || f == PROC_DEV + PSYS + SY_PIPE_MAX || f == PROC_DEV + PSYS + SY_CORE || f == PROC_DEV + PSYS + SY_DROP || f == PROC_DEV + PSYS + SY_RTC + 5 || is_um_file(f) || (is_cg_file(f) && cgf_writable(cgd_f(f)));
 }
 
 /// What stat says about /proc file f (a proc_file device).
@@ -5164,10 +5190,50 @@ fn core_pattern_write(k: &mut Kernel, pid: u64, va: u64, n: u64) -> u64
   return n;
 }
 
+/// write(2) to /proc/PID/comm of some process t: up to 15 bytes of the text
+/// (a newline or NUL ends it) become that process's name, as PR_SET_NAME
+/// does. Returns n, as Linux does for a longer write.
+fn comm_write(k: &mut Kernel, pid: u64, f: u64, va: u64, n: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  if f < PROC_DEV {
+    return EINVAL;
+  }
+  let t = (f - PROC_DEV) / 16;
+  if t >= NPROC {
+    return EINVAL;
+  }
+  let mut nb = balloc(16);
+  let mut i = 0;
+  let mut more = true;
+  while i < 15 && i < n && more
+    invariant i <= 15 && blen(nb) == 16 && kok(k)
+  {
+    if va > 0xFFFFFFFFFFFFFF00 || copy_from_user(&mut k.spaces, &mut k.mem, k.anon, pid, va + i, &mut k.fs.xfer, 1) != 1 {
+      bfree(nb);
+      return EFAULT;
+    }
+    let ch = bget(k.fs.xfer, 0);
+    if ch == 0 || ch == 10 {
+      more = false;
+    } else {
+      bset(&mut nb, i, ch);
+      i = i + 1;
+    }
+  }
+  pr_set_comm(&mut k, t, nb);
+  bfree(nb);
+  return n;
+}
+
 fn proc_write(k: &mut Kernel, pid: u64, f: u64, va: u64, n: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
+  if is_comm_file(f) {
+    return comm_write(&mut k, pid, f, va, n);
+  }
   if is_cg_file(f) {
     return cg_write(&mut k, pid, f, va, n);   // src/lxcgroup.bastio
   }
@@ -5207,7 +5273,7 @@ fn uts_file_index(f: u64) -> u64
 /// Whether a write of the transfer buffer can set /proc file f: the number
 /// files, which need no user memory beyond that buffer.
 fn proc_xfer_writable(f: u64) -> bool {
-  return proc_writable(f) && !is_mem_file(f) && !is_cg_file(f) && !is_um_file(f) && f != PROC_DEV + PSYS + SY_UTS && f != PROC_DEV + PSYS + SY_UTS + 1 && f != PROC_DEV + PSYS + SY_CORE;
+  return proc_writable(f) && !is_comm_file(f) && !is_mem_file(f) && !is_cg_file(f) && !is_um_file(f) && f != PROC_DEV + PSYS + SY_UTS && f != PROC_DEV + PSYS + SY_UTS + 1 && f != PROC_DEV + PSYS + SY_CORE;
 }
 
 /// A write of n bytes in k.fs.xfer, starting at i after the blanks, to
