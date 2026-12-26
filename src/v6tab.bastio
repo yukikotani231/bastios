@@ -1,0 +1,944 @@
+// The tables behind IPv6 (src/net6.bastio): the addresses in use and the
+// tokens that stand for them, our own addresses, and the routes.
+//
+// The UDP and TCP code knows only 32-bit addresses. Every IPv6 address it
+// deals with, a peer's or one of ours, gets a stand-in for one: a token in
+// 240.0.0.0/8 (reserved, never a real IPv4 address), which names a row of
+// the address table n.v6. The table starts small and doubles, up to V6N
+// rows; after that a new address takes the row that was used longest ago and
+// that no connection, address of ours or route needs. The row's token then
+// changes (its upper 12 bits count the uses of the row), so an old token
+// stands for nothing any more, not for somebody else. Rows are found by
+// address through V6H hash chains.
+//
+// A link-scope address (fe80::/10, and all multicast) means something on one
+// interface only: the row says which (V_ZONE), and the same address on two
+// interfaces has two tokens.
+//
+// n.a6 holds our addresses, for every interface of every namespace; n.r6 the
+// routes, on-link prefixes included, so that a destination that is in none
+// of them is unreachable at once. Both have the times at which a router's
+// advertisement lets them expire.
+
+// The constants are in src/net.bastio, which needs them first.
+
+/// Is `ip` a token (of any row, whether it still stands for an address or
+/// not)?
+fn is_v6tok(ip: u64) -> bool
+  ensures result == (V6_BASE <= ip && ip < V6_BASE + V6_TOKS)
+{
+  return V6_BASE <= ip && ip < V6_BASE + V6_TOKS;
+}
+
+/// A copy of b with room for `want` words; an empty buffer when memory runs
+/// out.
+fn buf_more(b: &Buf, want: u64) -> Buf
+  requires len(b) <= want
+  ensures len(result) == want || len(result) == 0
+{
+  let mut nb = try_alloc(want);
+  if len(nb) != want {
+    free(nb);
+    return alloc(0);
+  }
+  let mut i = 0;
+  while i < len(b)
+    invariant i <= len(b) && len(nb) == want && len(b) <= want
+  {
+    nb = set(nb, i, get(b, i));
+    i = i + 1;
+  }
+  return nb;
+}
+
+/// How many rows the address table has now.
+fn v6_cap(n: &Net) -> u64
+  requires net_ok(n)
+  ensures result <= V6N && result * V6W <= len(n.v6)
+{
+  return len(n.v6) / V6W;
+}
+
+fn vw(n: &Net, i: u64, f: u64) -> u64
+  requires net_ok(n) && i < V6N && f < V6W
+{
+  if i * V6W + f < len(n.v6) {
+    return get(n.v6, i * V6W + f);
+  }
+  return 0;
+}
+
+fn vset(n: &mut Net, i: u64, f: u64, v: u64)
+  requires net_ok(n) && i < V6N && f < V6W
+  ensures net_ok(n)
+{
+  if i * V6W + f < len(n.v6) {
+    n.v6 = set(n.v6, i * V6W + f, v);
+  }
+}
+
+/// The row token tok names, or V6N if it stands for nothing (any more).
+fn tok_row(n: &Net, tok: u64) -> u64
+  requires net_ok(n)
+  ensures result <= V6N
+{
+  if !is_v6tok(tok) {
+    return V6N;
+  }
+  let i = (tok - V6_BASE) % V6N;
+  if vw(n, i, V_TOK) == tok {
+    return i;
+  }
+  return V6N;
+}
+
+/// The high (half 0) or low half of the address tok stands for, 0 if none.
+fn tok_half(n: &Net, tok: u64, half: u64) -> u64
+  requires net_ok(n)
+{
+  let i = tok_row(n, tok);
+  if i >= V6N {
+    return 0;
+  }
+  if half == 0 {
+    return vw(n, i, V_HI);
+  }
+  return vw(n, i, V_LO);
+}
+
+/// The interface (its slot + 1) token tok's address is on, 0 if it is not
+/// tied to one.
+fn tok_zone(n: &Net, tok: u64) -> u64
+  requires net_ok(n)
+{
+  let i = tok_row(n, tok);
+  if i >= V6N {
+    return 0;
+  }
+  return vw(n, i, V_ZONE);
+}
+
+/// Is the address with high half hi link-local (fe80::/10)?
+fn v6_ll(hi: u64) -> bool {
+  return hi / 18014398509481984 == 0x3FA;   // the first 10 bits
+}
+
+/// Is the address with high half hi multicast (ff00::/8)?
+fn v6_mc(hi: u64) -> bool {
+  return hi / 72057594037927936 == 0xFF;
+}
+
+/// The interface (slot + 1) to keep with an address met on interface i.
+fn v6_zone(hi: u64, i: u64) -> u64
+  requires i < IFN
+  ensures result <= IFN
+{
+  if v6_ll(hi) || v6_mc(hi) {
+    return i + 1;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------- rows
+
+fn v6_hash(n: &Net, hi: u64, lo: u64) -> u64
+  requires net_ok(n)
+  ensures result < V6H
+{
+  return net_mix(net_mix(hi ^ n.v6_key) ^ lo) % V6H;
+}
+
+/// The row of address hi:lo in zone, or V6N.
+fn v6_row(n: &Net, hi: u64, lo: u64, zone: u64) -> u64
+  requires net_ok(n)
+  ensures result <= V6N
+{
+  let mut at = get(n.v6h, v6_hash(n, hi, lo));
+  let mut steps = 0;
+  while 1 <= at && at <= V6N && steps < V6N
+    invariant steps <= V6N
+  {
+    let i = at - 1;
+    if vw(n, i, V_LO) == lo && vw(n, i, V_HI) == hi && vw(n, i, V_ZONE) == zone {
+      return i;
+    }
+    at = vw(n, i, V_NEXT);
+    steps = steps + 1;
+  }
+  return V6N;
+}
+
+/// Puts row i at the head of its chain.
+fn v6_link(n: &mut Net, i: u64)
+  requires net_ok(n) && i < V6N
+  ensures net_ok(n)
+{
+  let h = v6_hash(n, vw(n, i, V_HI), vw(n, i, V_LO));
+  vset(&mut n, i, V_NEXT, get(n.v6h, h));
+  n.v6h = set(n.v6h, h, i + 1);
+}
+
+/// Takes row i out of its chain.
+fn v6_unlink(n: &mut Net, i: u64)
+  requires net_ok(n) && i < V6N
+  ensures net_ok(n)
+{
+  let h = v6_hash(n, vw(n, i, V_HI), vw(n, i, V_LO));
+  let mut at = get(n.v6h, h);
+  if at == i + 1 {
+    n.v6h = set(n.v6h, h, vw(n, i, V_NEXT));
+    return;
+  }
+  let mut steps = 0;
+  while 1 <= at && at <= V6N && steps < V6N
+    invariant steps <= V6N && net_ok(n) && i < V6N
+  {
+    let nx = vw(n, at - 1, V_NEXT);
+    if nx == i + 1 {
+      vset(&mut n, at - 1, V_NEXT, vw(n, i, V_NEXT));
+      return;
+    }
+    at = nx;
+    steps = steps + 1;
+  }
+}
+
+/// Files every row again under a new hash key: the kernel's generator has
+/// given the stack its secret, so nobody can choose addresses that all land
+/// in one chain.
+fn v6_rekey(n: &mut Net, key: u64)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  n.v6_key = key;
+  let mut h = 0;
+  while h < V6H
+    invariant h <= V6H && net_ok(n)
+  {
+    n.v6h = set(n.v6h, h, 0);
+    h = h + 1;
+  }
+  let mut i = 0;
+  while i < V6N && i < v6_cap(n)
+    invariant i <= V6N && net_ok(n)
+  {
+    if vw(n, i, V_TOK) != 0 {
+      v6_link(&mut n, i);
+    }
+    i = i + 1;
+  }
+}
+
+/// Does a connection use token tok, as its peer's address or as ours?
+fn tok_in_use(n: &Net, tok: u64) -> bool
+  requires net_ok(n)
+{
+  let mut t = 0;
+  while t < TCBS
+    invariant t <= TCBS
+  {
+    if tw(n, t, W_STATE) != T_CLOSED && (tw(n, t, W_RIP) == tok || tw(n, t, W_LIP) == tok) {
+      return true;
+    }
+    t = t + 1;
+  }
+  return false;
+}
+
+/// The row that has gone unused longest of those nothing holds, V6N if there
+/// is none; a row that was never used comes first.
+fn v6_oldest(n: &Net) -> u64
+  requires net_ok(n)
+  ensures result <= V6N
+{
+  let mut best = V6N;
+  let mut seen = 0;
+  let mut i = 0;
+  while i < V6N && i < v6_cap(n)
+    invariant i <= V6N && best <= V6N
+  {
+    if vw(n, i, V_TOK) == 0 {
+      return i;
+    }
+    if vw(n, i, V_PINS) == 0 && (best >= V6N || vw(n, i, V_SEEN) < seen) {
+      best = i;
+      seen = vw(n, i, V_SEEN);
+    }
+    i = i + 1;
+  }
+  return best;
+}
+
+/// A row for a new address: an unused one, one the table grows by, or else
+/// the one that has gone unused longest. V6N if every row is
+/// held (by our addresses and routes, or by connections).
+fn v6_take(n: &mut Net) -> u64
+  requires net_ok(n)
+  ensures net_ok(n) && result <= V6N
+{
+  let mut tries = 0;
+  while tries < 64
+    invariant tries <= 64 && net_ok(n)
+  {
+    let i = v6_oldest(n);
+    if i < V6N && vw(n, i, V_TOK) == 0 {
+      return i;
+    }
+    let cap = v6_cap(n);
+    if cap < V6N {
+      let mut want = cap * 2;
+      if want < V60 {
+        want = V60;
+      }
+      if want > V6N {
+        want = V6N;
+      }
+      let nb = buf_more(n.v6, want * V6W);
+      if len(nb) == want * V6W {
+        let was = n.v6;
+        n.v6 = nb;
+        free(was);
+        return cap;
+      }
+      free(nb);
+    }
+    if i >= V6N {
+      return V6N;
+    }
+    if !tok_in_use(n, vw(n, i, V_TOK)) {
+      v6_unlink(&mut n, i);
+      return i;
+    }
+    vset(&mut n, i, V_SEEN, n.now);   // a connection has it: look at the next oldest
+    tries = tries + 1;
+  }
+  return V6N;
+}
+
+/// The token of address hi:lo in zone, making a row for it. NO_SOCK if there
+/// is no room.
+fn v6_token(n: &mut Net, hi: u64, lo: u64, zone: u64) -> u64
+  requires net_ok(n)
+  ensures net_ok(n) && (result == NO_SOCK || (V6_BASE <= result && result < V6_BASE + V6_TOKS))
+{
+  let have = v6_row(n, hi, lo, zone);
+  if have < V6N {
+    vset(&mut n, have, V_SEEN, n.now);
+    let t = vw(n, have, V_TOK);
+    if is_v6tok(t) {
+      return t;
+    }
+    return NO_SOCK;
+  }
+  let i = v6_take(&mut n);
+  if i >= V6N {
+    return NO_SOCK;
+  }
+  // The row's next token.
+  let was = vw(n, i, V_TOK);
+  let mut gen = 0;
+  if is_v6tok(was) {
+    gen = ((was - V6_BASE) / V6N + 1) % V6_GENS;
+  }
+  let tok = V6_BASE + gen * V6N + i;
+  let mut f = 0;
+  while f < V6W
+    invariant f <= V6W && i < V6N && net_ok(n)
+  {
+    vset(&mut n, i, f, 0);
+    f = f + 1;
+  }
+  vset(&mut n, i, V_TOK, tok);
+  vset(&mut n, i, V_HI, hi);
+  vset(&mut n, i, V_LO, lo);
+  vset(&mut n, i, V_ZONE, zone);
+  vset(&mut n, i, V_SEEN, n.now);
+  v6_link(&mut n, i);
+  return tok;
+}
+
+/// One more (or, with off, one fewer) of our addresses or routes names tok.
+fn tok_pin(n: &mut Net, tok: u64, off: bool)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  let i = tok_row(n, tok);
+  if i >= V6N {
+    return;
+  }
+  let p = vw(n, i, V_PINS);
+  if off && p > 0 {
+    vset(&mut n, i, V_PINS, p - 1);
+  } else if !off && p < 1000000 {
+    vset(&mut n, i, V_PINS, p + 1);
+  }
+}
+
+// ---------------------------------------------------------------- prefixes
+
+/// The high half of address hi:lo with only its first plen bits kept.
+fn pfx_hi(hi: u64, plen: u64) -> u64 {
+  if plen >= 64 {
+    return hi;
+  }
+  if plen == 0 {
+    return 0;
+  }
+  let d = 1 << (64 - plen);
+  return hi - hi % d;
+}
+
+fn pfx_lo(lo: u64, plen: u64) -> u64 {
+  if plen >= 128 {
+    return lo;
+  }
+  if plen <= 64 {
+    return 0;
+  }
+  let d = 1 << (128 - plen);
+  return lo - lo % d;
+}
+
+/// How many leading bits a and b share.
+fn same_bits(a: u64, b: u64) -> u64
+  ensures result <= 64
+{
+  let mut x = a ^ b;
+  let mut k = 0;
+  while k < 64 && x < 0x8000000000000000
+    invariant k <= 64
+  {
+    x = x * 2;
+    k = k + 1;
+  }
+  return k;
+}
+
+/// The label of an address in the policy table of RFC 6724 2.1: a source is
+/// best with the label of its destination.
+fn v6_label(hi: u64) -> u64 {
+  if hi / 144115188075855872 == 0x7E {
+    return 13;                        // fc00::/7: unique local
+  }
+  if hi / 281474976710656 == 0x2002 {
+    return 2;                         // 6to4
+  }
+  if hi / 4294967296 == 0x20010000 {
+    return 5;                         // Teredo
+  }
+  return 1;
+}
+
+// ---------------------------------------------------------------- our addresses
+
+fn aw(n: &Net, r: u64, f: u64) -> u64
+  requires net_ok(n) && r < A6N && f < A6W
+{
+  if r * A6W + f < len(n.a6) {
+    return get(n.a6, r * A6W + f);
+  }
+  return 0;
+}
+
+fn aset(n: &mut Net, r: u64, f: u64, v: u64)
+  requires net_ok(n) && r < A6N && f < A6W
+  ensures net_ok(n)
+{
+  if r * A6W + f < len(n.a6) {
+    n.a6 = set(n.a6, r * A6W + f, v);
+  }
+}
+
+/// The interface row r's address is on, NO_IF for a free row.
+fn a6_if(n: &Net, r: u64) -> u64
+  requires net_ok(n) && r < A6N
+  ensures result == NO_IF || result < IFN
+{
+  let i = aw(n, r, A_IF);
+  if i == 0 || i > IFN {
+    return NO_IF;
+  }
+  return i - 1;
+}
+
+/// May row r's address be used in namespace ns: its interface is there and
+/// up, and no other node was found to have it?
+fn a6_live(n: &Net, r: u64, ns: u64) -> bool
+  requires net_ok(n) && r < A6N
+{
+  let i = a6_if(n, r);
+  return i < IFN && iw(n, i, IF_NS) == ns && if_up(n, i) && aw(n, r, A_FLAGS) / A6_DUP % 2 == 0;
+}
+
+/// Is token tok one of namespace ns's own addresses? (::1 always is.)
+fn v6_own(n: &Net, ns: u64, tok: u64) -> bool
+  requires net_ok(n)
+{
+  if tok == V6_LO {
+    return true;
+  }
+  let i = tok_row(n, tok);
+  if i >= V6N || vw(n, i, V_PINS) == 0 {
+    return false;
+  }
+  let mut r = 0;
+  while r < A6N && r < n.a6_n
+    invariant r <= A6N
+  {
+    if aw(n, r, A_TOK) == tok && a6_live(n, r, ns) {
+      return true;
+    }
+    r = r + 1;
+  }
+  return false;
+}
+
+/// The row of address tok on interface i, or A6N.
+fn a6_find(n: &Net, i: u64, tok: u64) -> u64
+  requires net_ok(n)
+  ensures result <= A6N
+{
+  let mut r = 0;
+  while r < A6N && r < n.a6_n
+    invariant r <= A6N
+  {
+    if a6_if(n, r) == i && i < IFN && aw(n, r, A_TOK) == tok {
+      return r;
+    }
+    r = r + 1;
+  }
+  return A6N;
+}
+
+/// A free row of n.a6, which grows for it; A6N if there is none.
+fn a6_free(n: &mut Net) -> u64
+  requires net_ok(n)
+  ensures net_ok(n) && result <= A6N
+{
+  let cap = len(n.a6) / A6W;
+  let mut r = 0;
+  while r < A6N && r < cap
+    invariant r <= A6N && net_ok(n)
+  {
+    if aw(n, r, A_IF) == 0 {
+      if n.a6_n <= r {
+        n.a6_n = r + 1;
+      }
+      return r;
+    }
+    r = r + 1;
+  }
+  if cap >= A6N {
+    return A6N;
+  }
+  let mut want = cap * 2;
+  if want < A60 {
+    want = A60;
+  }
+  if want > A6N {
+    want = A6N;
+  }
+  let nb = buf_more(n.a6, want * A6W);
+  if len(nb) != want * A6W {
+    free(nb);
+    return A6N;
+  }
+  let was = n.a6;
+  n.a6 = nb;
+  free(was);
+  n.a6_n = cap + 1;
+  return cap;
+}
+
+/// Puts address hi:lo/plen on interface i, valid and preferred until the
+/// given ticks: 0, or an errno. With a prefix shorter than the address, what
+/// is under it is on the link: a route says so, unless flags has A6_NOPFX.
+fn a6_add(n: &mut Net, i: u64, hi: u64, lo: u64, plen: u64, flags: u64, valid: u64, pref: u64) -> u64
+  requires net_ok(n) && i < IFN && plen <= 128
+  ensures net_ok(n)
+{
+  let tok = v6_token(&mut n, hi, lo, v6_zone(hi, i));
+  if tok == NO_SOCK {
+    return NE_NOMEM;
+  }
+  if a6_find(n, i, tok) < A6N {
+    return NE_EXIST;
+  }
+  let r = a6_free(&mut n);
+  if r >= A6N {
+    return NE_NOMEM;
+  }
+  aset(&mut n, r, A_TOK, tok);
+  aset(&mut n, r, A_PLEN, plen);
+  aset(&mut n, r, A_FLAGS, flags);
+  aset(&mut n, r, A_VALID, valid);
+  aset(&mut n, r, A_PREF, pref);
+  aset(&mut n, r, A_DAD, 0);
+  aset(&mut n, r, A_IF, i + 1);
+  tok_pin(&mut n, tok, false);
+  v6_wake(&mut n, valid);
+  rt_event_x(&mut n, i, RTNLGRP_IPV6_IFADDR_BIT, RTM_NEWADDR, 4, r, 0, 0);
+  if plen < 128 && flags / A6_NOPFX % 2 == 0 {
+    r6_add(&mut n, i, pfx_hi(hi, plen), pfx_lo(lo, plen), plen, 0, R6_PRIO_LINK, RTPROT_KERNEL, valid);
+  }
+  if i == IF_ETH {
+    a6_probe(&mut n, r);
+  }
+  return 0;
+}
+
+/// Takes the address of row r away, and the on-link route it brought if no
+/// other address of the interface needs it.
+fn a6_del(n: &mut Net, r: u64)
+  requires net_ok(n) && r < A6N
+  ensures net_ok(n)
+{
+  let i = a6_if(n, r);
+  if i >= IFN {
+    return;
+  }
+  rt_event_x(&mut n, i, RTNLGRP_IPV6_IFADDR_BIT, RTM_DELADDR, 4, r, 0, 0);
+  let tok = aw(n, r, A_TOK);
+  let plen = aw(n, r, A_PLEN);
+  let hi = tok_half(n, tok, 0);
+  let lo = tok_half(n, tok, 1);
+  aset(&mut n, r, A_IF, 0);
+  tok_pin(&mut n, tok, true);
+  if plen >= 128 {
+    return;
+  }
+  let phi = pfx_hi(hi, plen);
+  let plo = pfx_lo(lo, plen);
+  let mut k = 0;
+  while k < A6N && k < n.a6_n
+    invariant k <= A6N && net_ok(n) && i < IFN
+  {
+    if a6_if(n, k) == i && aw(n, k, A_PLEN) == plen {
+      let t = aw(n, k, A_TOK);
+      if pfx_hi(tok_half(n, t, 0), plen) == phi && pfx_lo(tok_half(n, t, 1), plen) == plo {
+        return;
+      }
+    }
+    k = k + 1;
+  }
+  let w = r6_find(n, i, phi, plo, plen, 0, R6_PRIO_LINK);
+  if w < R6N && r6w(n, w, R_PROTO) == RTPROT_KERNEL {
+    r6_del(&mut n, w);
+  }
+}
+
+/// Every IPv6 address and route of interface i goes: it is down or gone.
+fn v6_flush_if(n: &mut Net, i: u64)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  let mut r = 0;
+  while r < A6N
+    invariant r <= A6N && net_ok(n)
+  {
+    if i < IFN && a6_if(n, r) == i {
+      a6_del(&mut n, r);
+    }
+    r = r + 1;
+  }
+  let mut w = 0;
+  while w < R6N
+    invariant w <= R6N && net_ok(n)
+  {
+    if r6w(n, w, R_NS) != 0 && r6w(n, w, R_IF) == i {
+      r6_del(&mut n, w);
+    }
+    w = w + 1;
+  }
+}
+
+/// v6_tick has something to do at tick `at`.
+fn v6_wake(n: &mut Net, at: u64)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  if at < n.v6_due {
+    n.v6_due = at;
+  }
+}
+
+// ---------------------------------------------------------------- routes
+
+fn r6w(n: &Net, r: u64, f: u64) -> u64
+  requires net_ok(n) && r < R6N && f < R6W
+{
+  if r * R6W + f < len(n.r6) {
+    return get(n.r6, r * R6W + f);
+  }
+  return 0;
+}
+
+fn r6set(n: &mut Net, r: u64, f: u64, v: u64)
+  requires net_ok(n) && r < R6N && f < R6W
+  ensures net_ok(n)
+{
+  if r * R6W + f < len(n.r6) {
+    n.r6 = set(n.r6, r * R6W + f, v);
+  }
+}
+
+/// The route to exactly hi:lo/plen out of interface i through gateway token
+/// gw (0: on the link) with this metric, or R6N.
+fn r6_find(n: &Net, i: u64, hi: u64, lo: u64, plen: u64, gw: u64, prio: u64) -> u64
+  requires net_ok(n)
+  ensures result <= R6N
+{
+  let mut r = 0;
+  while r < R6N && r < n.r6_n
+    invariant r <= R6N
+  {
+    if r6w(n, r, R_NS) != 0 && r6w(n, r, R_IF) == i && r6w(n, r, R_HI) == hi && r6w(n, r, R_LO) == lo
+      && r6w(n, r, R_PLEN) == plen && r6w(n, r, R_GW) == gw && r6w(n, r, R_PRIO) == prio {
+      return r;
+    }
+    r = r + 1;
+  }
+  return R6N;
+}
+
+/// A free row of n.r6, which grows for it; R6N if there is none.
+fn r6_free(n: &mut Net) -> u64
+  requires net_ok(n)
+  ensures net_ok(n) && result <= R6N
+{
+  let cap = len(n.r6) / R6W;
+  let mut r = 0;
+  while r < R6N && r < cap
+    invariant r <= R6N && net_ok(n)
+  {
+    if r6w(n, r, R_NS) == 0 {
+      if n.r6_n <= r {
+        n.r6_n = r + 1;
+      }
+      return r;
+    }
+    r = r + 1;
+  }
+  if cap >= R6N {
+    return R6N;
+  }
+  let mut want = cap * 2;
+  if want < R60 {
+    want = R60;
+  }
+  if want > R6N {
+    want = R6N;
+  }
+  let nb = buf_more(n.r6, want * R6W);
+  if len(nb) != want * R6W {
+    free(nb);
+    return R6N;
+  }
+  let was = n.r6;
+  n.r6 = nb;
+  free(was);
+  n.r6_n = cap + 1;
+  return cap;
+}
+
+/// Puts in the route to hi:lo/plen (its bits after the prefix 0) out of
+/// interface i, through the gateway with token gw (0: on the link), until
+/// tick `until`; one that is there gets the new time. 0, or an errno.
+fn r6_add(n: &mut Net, i: u64, hi: u64, lo: u64, plen: u64, gw: u64, prio: u64, proto: u64, until: u64) -> u64
+  requires net_ok(n) && i < IFN && plen <= 128
+  ensures net_ok(n)
+{
+  let have = r6_find(n, i, hi, lo, plen, gw, prio);
+  if have < R6N {
+    r6set(&mut n, have, R_UNTIL, until);
+    v6_wake(&mut n, until);
+    return 0;
+  }
+  let r = r6_free(&mut n);
+  if r >= R6N {
+    return NE_NOSPC;
+  }
+  r6set(&mut n, r, R_HI, hi);
+  r6set(&mut n, r, R_LO, lo);
+  r6set(&mut n, r, R_PLEN, plen);
+  r6set(&mut n, r, R_IF, i);
+  r6set(&mut n, r, R_GW, gw);
+  r6set(&mut n, r, R_PRIO, prio);
+  r6set(&mut n, r, R_PROTO, proto);
+  r6set(&mut n, r, R_UNTIL, until);
+  r6set(&mut n, r, R_PREF, 1);
+  v6_wake(&mut n, until);
+  r6set(&mut n, r, R_NS, iw(n, i, IF_NS) % NNET + 1);
+  tok_pin(&mut n, gw, false);
+  rt_event_x(&mut n, i, RTNLGRP_IPV6_ROUTE_BIT, RTM_NEWROUTE, 5, r, 0, 0);
+  return 0;
+}
+
+fn r6_del(n: &mut Net, r: u64)
+  requires net_ok(n) && r < R6N
+  ensures net_ok(n)
+{
+  let i = r6w(n, r, R_IF);
+  if i < IFN {
+    rt_event_x(&mut n, i, RTNLGRP_IPV6_ROUTE_BIT, RTM_DELROUTE, 5, r, 0, 0);
+  }
+  tok_pin(&mut n, r6w(n, r, R_GW), true);
+  r6set(&mut n, r, R_NS, 0);
+}
+
+/// What route r counts for among those as long: its metric, then the
+/// router's preference; one whose gateway does not answer comes last.
+fn r6_rank(n: &Net, r: u64) -> u64
+  requires net_ok(n) && r < R6N
+{
+  let mut k = (r6w(n, r, R_PRIO) % 4294967296) * 4 + r6w(n, r, R_PREF) % 4;
+  let g = tok_row(n, r6w(n, r, R_GW));
+  if g < V6N && vw(n, g, V_ASKN) == ND_LOST {
+    k = k + 68719476736;
+  }
+  return k;
+}
+
+/// The route namespace ns has for address hi:lo: the longest prefix, then
+/// the least r6_rank. R6N if there is none.
+fn r6_sel(n: &Net, ns: u64, hi: u64, lo: u64) -> u64
+  requires net_ok(n)
+  ensures result <= R6N
+{
+  let mut best = R6N;
+  let mut blen6 = 0;
+  let mut rank = 0;
+  let mut r = 0;
+  while r < R6N && r < n.r6_n
+    invariant r <= R6N && best <= R6N
+  {
+    let plen = r6w(n, r, R_PLEN);
+    if r6w(n, r, R_NS) == ns % NNET + 1 && (best >= R6N || plen >= blen6)
+      && r6w(n, r, R_HI) == pfx_hi(hi, plen) && r6w(n, r, R_LO) == pfx_lo(lo, plen) && if_up(n, r6w(n, r, R_IF)) {
+      let k = r6_rank(n, r);
+      if best >= R6N || plen > blen6 || k < rank {
+        best = r;
+        blen6 = plen;
+        rank = k;
+      }
+    }
+    r = r + 1;
+  }
+  return best;
+}
+
+// The way to an address: the interface, and the token of the address on its
+// link that takes the packet. ifc is NO_IF if there is none.
+struct Way6 { ifc: u64, hop: u64 }
+
+/// The way from namespace n.ns to token tok (not one of our addresses).
+fn way6(n: &Net, tok: u64) -> Way6
+  requires net_ok(n)
+  ensures result.ifc == NO_IF || (result.ifc < IFN && is_tok(result.hop))
+{
+  let none = Way6 { ifc: NO_IF, hop: 0 };
+  let v = tok_row(n, tok);
+  if v >= V6N {
+    return none;
+  }
+  let z = vw(n, v, V_ZONE);
+  if z != 0 {
+    // A link-scope address: on its interface, or nowhere.
+    if z > IFN || !if_up(n, z - 1) || iw(n, z - 1, IF_NS) != n.ns {
+      return none;
+    }
+    return Way6 { ifc: z - 1, hop: tok };
+  }
+  let r = r6_sel(n, n.ns, vw(n, v, V_HI), vw(n, v, V_LO));
+  if r >= R6N {
+    return none;
+  }
+  let i = r6w(n, r, R_IF);
+  let g = r6w(n, r, R_GW);
+  if i >= IFN {
+    return none;
+  }
+  if g == 0 {
+    return Way6 { ifc: i, hop: tok };
+  }
+  if tok_row(n, g) >= V6N || !is_v6tok(g) {
+    return none;
+  }
+  return Way6 { ifc: i, hop: g };
+}
+
+spec fn is_tok(ip: u64) -> bool {
+  V6_BASE <= ip && ip < V6_BASE + V6_TOKS
+}
+
+/// The virtual interface token tok's packets leave by, NO_IF if they go out
+/// of the card or nowhere (route_if in src/netns.bastio, for IPv6).
+fn route_if6(n: &Net, tok: u64) -> u64
+  requires net_ok(n)
+  ensures result == NO_IF || result < IFN
+{
+  let w = way6(n, tok);
+  if w.ifc == IF_ETH || w.ifc >= IFN || iw(n, w.ifc, IF_KIND) == IFK_LO {
+    return NO_IF;
+  }
+  return w.ifc;
+}
+
+/// Our address to send to token dst from (RFC 6724 5): the best of the ones
+/// namespace n.ns has, by scope, deprecation, interface, label and common
+/// prefix, in that order. 0 if there is none.
+fn src6(n: &Net, dst: u64) -> u64
+  requires net_ok(n)
+  ensures result == 0 || is_tok(result)
+{
+  if v6_own(n, n.ns, dst) && is_v6tok(dst) {
+    return dst;
+  }
+  let v = tok_row(n, dst);
+  if v >= V6N {
+    return 0;
+  }
+  let hi = vw(n, v, V_HI);
+  let lo = vw(n, v, V_LO);
+  let zone = vw(n, v, V_ZONE);
+  // Multicast of link scope or less (its low four bits) goes as link-local.
+  let near = v6_ll(hi) || (v6_mc(hi) && hi / 281474976710656 % 16 <= 2);
+  let w = way6(n, dst);
+  let label = v6_label(hi);
+  let mut best = 0;
+  let mut score = 0;
+  let mut r = 0;
+  while r < A6N && r < n.a6_n
+    invariant r <= A6N && (best == 0 || is_tok(best)) && score <= 8192
+  {
+    let t = aw(n, r, A_TOK);
+    let i = a6_if(n, r);
+    if a6_live(n, r, n.ns) && is_v6tok(t) && i < IFN && (zone == 0 || zone == i + 1) {
+      let ahi = tok_half(n, t, 0);
+      let mut s = 1;
+      if v6_ll(ahi) == near {
+        s = s + 4096;
+      }
+      if n.now < aw(n, r, A_PREF) {
+        s = s + 2048;
+      }
+      if i == w.ifc {
+        s = s + 1024;
+      }
+      if v6_label(ahi) == label {
+        s = s + 512;
+      }
+      let c = same_bits(ahi, hi);
+      s = s + c;
+      if c == 64 {
+        s = s + same_bits(tok_half(n, t, 1), lo);
+      }
+      if s > score {
+        score = s;
+        best = t;
+      }
+    }
+    r = r + 1;
+  }
+  return best;
+}

@@ -82,10 +82,57 @@ const UDP_START: u64 = 2;             // sockets whose queues exist at first (dq
 const RXQ: u64 = 64;                  // datagrams each socket can queue
 const UDP_MAX: u64 = 1472;            // the largest payload one frame carries
 const NO_SOCK: u64 = 18446744073709551615;
-const V6N: u64 = 64;                  // IPv6 peers (src/net6.bastio)
-const V6W: u64 = 4;                   // words per peer: address (2), MAC, in use
-const V6_BASE: u64 = 0xF0000000;      // 240.0.0.0: the first peer's token
-const V6_SELF: u64 = 0xF0000040;      // V6_BASE + V6N (keep in step): in a socket's name, our own IPv6 address
+// The tables behind IPv6 (src/v6tab.bastio): the addresses in use and the
+// tokens for them, ours among them, and the routes. Each starts small and
+// doubles.
+const V6_BASE: u64 = 0xF0000000;      // 240.0.0.0: the first token
+const V6_TOKS: u64 = 16777216;        // how many there are: V6_GENS for each of the V6N rows
+const V6_GENS: u64 = 4096;
+const V6_LO: u64 = 0xF0000000;        // the token of ::1: row 0's first, and kept
+const V6N: u64 = 4096;                // addresses, at most ...
+const V60: u64 = 64;                  // ... and at first
+const V6W: u64 = 12;                  // words per address:
+const V_TOK: u64 = 0;                 //   its token (0: the row was never used)
+const V_HI: u64 = 1;                  //   the address
+const V_LO: u64 = 2;
+const V_ZONE: u64 = 3;                //   for a link-scope address, its interface's slot + 1
+const V_NEXT: u64 = 4;                //   the next row in its hash chain, + 1 (0: the last)
+const V_SEEN: u64 = 5;                //   the tick it was last looked up at
+const V_PINS: u64 = 6;                //   how many of our addresses, routes and connected sockets name it
+const V_MAC: u64 = 7;                 //   a neighbour's MAC (0: not known)
+const V_CONF: u64 = 8;                //   the tick the neighbour last answered at
+const V_ASKN: u64 = 9;                //   solicitations sent without an answer; ND_LOST: given up
+const V_ASKAT: u64 = 10;              //   the tick to send the next (or give up) at
+const V_MTU: u64 = 11;                //   the path's MTU + 65536 * the tick it is forgotten at (0: the link's)
+const V6H: u64 = 256;                 // hash chains
+const A6N: u64 = 512;                 // our IPv6 addresses, all interfaces together
+const A60: u64 = 16;
+const A6W: u64 = 8;                   // words per address:
+const A_IF: u64 = 0;                  //   its interface's slot + 1 (0: free)
+const A_TOK: u64 = 1;                 //   its token
+const A_PLEN: u64 = 2;                //   its prefix length
+const A_FLAGS: u64 = 3;               //   A6_*
+const A_VALID: u64 = 4;               //   the tick it goes at (FOREVER_TICKS: never) ...
+const A_PREF: u64 = 5;                //   ... and the tick from which new connections avoid it
+const A_DAD: u64 = 6;                 //   the tick the search for another node with it ends at (0: over)
+const A6_DUP: u64 = 1;                // another node has it: not used
+const A6_NOPFX: u64 = 2;              // it brought no on-link route
+const A6_AUTO: u64 = 4;               // made from a router's prefix
+const R6N: u64 = 512;                 // IPv6 routes, all namespaces together
+const R60: u64 = 16;
+const R6W: u64 = 10;                  // words per route:
+const R_NS: u64 = 0;                  //   its namespace + 1 (0: free)
+const R_HI: u64 = 1;                  //   the prefix
+const R_LO: u64 = 2;
+const R_PLEN: u64 = 3;                //   its length
+const R_IF: u64 = 4;                  //   the interface it leaves by
+const R_GW: u64 = 5;                  //   the token of the gateway there (0: on the link)
+const R_PRIO: u64 = 6;                //   its metric
+const R_PROTO: u64 = 7;               //   who put it in (RTPROT_*)
+const R_UNTIL: u64 = 8;               //   the tick it goes at
+const R_PREF: u64 = 9;                //   the router's preference (RFC 4191): 0 high, 1 medium, 2 low
+const R6_PRIO_LINK: u64 = 256;        // Linux's metrics: an on-link prefix's ...
+const R6_PRIO_RA: u64 = 1024;         // ... and an advertised or hand-made route's
 const LOQ: u64 = 64;                  // frames the loopback queue holds at most ...
 const LO_BYTES: u64 = 98304;         // ... in this many bytes (a ring: a frame is as long as it is)
 // The frame buffers (pkt, out, and the loopback queue's slots) are far larger
@@ -115,7 +162,11 @@ const RAW_ESP: u64 = 65539;            // S_PORT of a raw ESP socket: it only se
 const S_FAM: u64 = 8;                 // FAM_*: which peers it takes datagrams from
 const S_ERR: u64 = 9;                 // an ICMP error about a datagram it sent: 1 + 16 * (peer address * 65536 + port) + the ICMP code; 0: none
 const S_GEN: u64 = 10;                // counts what arrived (datagrams, ICMP errors): an edge-triggered epoll entry's edge (src/lxevent.bastio)
-const SOCK_FIELDS: u64 = 16;          // S_GEN + spare (a size the lx_msg_call and lx_read_call proofs still take)
+const S_LIP: u64 = 11;                // the address it is bound to, by bind or by the route of its peer; 0: any
+const S_CONN: u64 = 12;               // the peer it is connected to, address * 65536 + port: it takes datagrams from no other; 0: none
+const S_F6A: u64 = 13;                // a raw ICMPv6 socket's ICMP6_FILTER: the types 0 to 63 it does not take ...
+const S_F6B: u64 = 14;                // ... and the types 128 to 191
+const SOCK_FIELDS: u64 = 16;          // S_F6B + spare (a size the lx_msg_call and lx_read_call proofs still take)
 // Which address family a socket (UDP here, TCP listeners in tcp.bastio)
 // answers to. The IPv4 and IPv6 sides share one port space, as on Linux,
 // except that an IPv6-only socket and an IPv4 one may hold the same port.
@@ -280,11 +331,9 @@ struct Net {
   dhcp_end: u64,
   dns: u64,           // the name server DHCP named (0: none)
   dns_new: bool,      // ... not yet written to /etc/resolv.conf (nic_dns_take)
-  ev_ip: u64,         // the card's address, its mask size, gateway, IPv6 prefix and router
+  ev_ip: u64,         // the card's address, its mask size and gateway
   ev_span: u64,       // ... as netlink listeners last heard them (nic_rt_poll in src/rtnl.bastio)
   ev_gw: u64,
-  ev_pfx: u64,
-  ev_rtr: u64,
   now: u64,           // the tick count at the last nic_tick
   ping_state: u64,
   ping_pid: u64,      // who asked
@@ -317,14 +366,23 @@ struct Net {
   seen_rx: u64,       // rx and the tick count when sock_wake last looked
   seen_tick: u64,
   irq_on: bool,       // received frames raise the card's interrupt (nic_listen)
-  v6: Buf,            // IPv6 peers, V6W words each (src/net6.bastio)
-  v6_next: u64,       // the slot the next new peer takes
-  iid: u64,           // our interface id (low half of our IPv6 addresses)
-  pfx: u64,           // the advertised prefix (high half of our global address), 0: none yet
-  rtr_mac: u64,       // the IPv6 default router's MAC, 0: none
-  rtr_lo: u64,        // and the low half of its link-local address (fe80::...)
+  v6: Buf,            // IPv6 addresses in use and their tokens, V6W words each (src/v6tab.bastio)
+  v6h: Buf,           // the hash chains they are found by, V6H of them: the first row + 1
+  v6_key: u64,        // what the hash is keyed with (nic_seed)
+  a6: Buf,            // our IPv6 addresses, A6W words each
+  a6_n: u64,          // the rows from this one on are free
+  r6: Buf,            // IPv6 routes, R6W words each
+  r6_n: u64,          // the rows from this one on are free
+  w6: Bytes,          // the IPv6 packet being made from (or into) a frame of the stack (src/net6.bastio)
+  v6_wire: bool,      // the frame in pkt stands for an IPv6 packet: tokens are allowed in it
+  v6_due: u64,        // the tick v6_tick next has something to do at
+  mtu6: u64,          // the MTU the routers advertise for the card's link
+  mld_n: u64,         // multicast listener reports still to send, the next one at this tick
+  mld_at: u64,
+  iid: u64,           // the card's interface id (low half of the IPv6 addresses it makes)
   dns6_hi: u64,       // an IPv6 name server from a router advertisement (RDNSS), 0: none
   dns6_lo: u64,
+  dns6_until: u64,    // ... and the tick it is forgotten at
   rs_n: u64,          // router solicitations sent
   rs_until: u64,      // the tick to send the next at
   ns: u64,            // the network namespace being handled (src/netns.bastio)
@@ -368,7 +426,7 @@ spec fn net_ok(n: &Net) -> bool {
   && len(n.socks) == SOCKS * SOCK_FIELDS && n.ucap <= SOCKS && blen(n.dq) == n.ucap * RXQ * UDP_MAX && len(n.dm) == n.ucap * RXQ * SLOT_W && blen(n.cork) == n.ucap * UDP_MAX
   && len(n.tcbs) <= TCBS * TCB_W && rings_ok(n.rb)
   && blen(n.lo) == LO_BYTES && len(n.lo_len) == LOQ && len(n.lo_at) == LOQ && n.lo_tail < LO_BYTES && n.lo_used <= LO_BYTES && n.lo_head < LOQ && n.lo_n <= LOQ
-  && len(n.v6) == V6N * V6W && n.rtr_mac < MAC_LIMIT
+  && len(n.v6) <= V6N * V6W && len(n.v6h) == V6H && len(n.a6) <= A6N * A6W && len(n.r6) <= R6N * R6W && blen(n.w6) == RX_BUF
   && len(n.ifs) == IFN * IF_W && len(n.nss) == NNET * NS_W && n.ns < NNET && len(n.lo_if) == LOQ
   && blen(n.nlq) == NLS * NLQ && len(n.nls) == NLS * NL_W
   && len(n.nat) == NATN * NAT_W && len(n.wgd) == IFN * WG_W && len(n.wgp) == WGPX_LEN
@@ -573,17 +631,24 @@ fn is_local(n: &Net, ip: u64) -> bool
 fn is_local_in(n: &Net, ns: u64, ip: u64) -> bool
   requires net_ok(n)
 {
+  if is_v6tok(ip) {
+    return v6_own(n, ns, ip);
+  }
   return ip / 16777216 == LO_NET || (ns == 0 && ip == n.ip && n.ip != 0) || ns_owns(n, ns, ip);
 }
 
 /// The source address for a packet to `dst`: a loopback address answers
-/// from itself; else the address of the interface it goes out of.
+/// from itself; else the address of the interface it goes out of (for an
+/// IPv6 address, one of ours that suits it: src6). 0 if there is none.
 fn src_ip(n: &Net, dst: u64) -> u64
   requires net_ok(n)
   ensures result <= IP_MAX || result == dst
 {
   if dst / 16777216 == LO_NET {
     return dst;
+  }
+  if is_v6tok(dst) {
+    return src6(n, dst);
   }
   let i = route_if(n, dst);
   if i < IFN && (n.ns != 0 || if_ip(n, i) != 0) {
@@ -619,6 +684,13 @@ fn next_hop(n: &Net, ip: u64) -> u64
   if is_local(n, ip) {
     return ip;
   }
+  if is_v6tok(ip) {
+    let w = way6(n, ip);
+    if w.ifc != NO_IF {
+      return w.hop;
+    }
+    return ip;                        // no way there: send6 says so
+  }
   let r = route_sel(n, ip);           // a route put in by hand (src/routes.bastio)
   if r < RTN {
     let g = rtw(n, r, RT_GW);
@@ -637,8 +709,8 @@ fn next_hop(n: &Net, ip: u64) -> u64
     }
     return 0;
   }
-  if ip / n.span == n.ip / n.span || is_v6tok(ip) {
-    return ip;                        // an IPv6 peer's token: src/net6.bastio
+  if ip / n.span == n.ip / n.span {
+    return ip;
   }
   return n.gw;
 }
@@ -647,14 +719,17 @@ fn next_hop(n: &Net, ip: u64) -> u64
 fn can_reach(n: &Net, ip: u64) -> bool
   requires net_ok(n)
 {
-  if is_local(n, ip) || route_if(n, ip) < IFN {
+  if is_local(n, ip) {
+    return true;
+  }
+  if is_v6tok(ip) {
+    return way6(n, ip).ifc != NO_IF && src6(n, ip) != 0;
+  }
+  if route_if(n, ip) < IFN {
     return true;
   }
   if n.ns != 0 {
     return route_if(n, nsw(n, n.ns, NS_GW)) < IFN;
-  }
-  if is_v6tok(ip) {
-    return card_live(n.dev);          // IPv6 needs no IPv4 address to send
   }
   return card_live(n.dev) && n.ip != 0;
 }
@@ -793,15 +868,12 @@ fn reply_raw(n: &mut Net, ip: u64, flen: u64) -> bool
   if is_local(n, ip) {
     return lo_send(&mut n, flen);
   }
-  if n.ns != 0 || route_if(n, ip) < IFN {
+  if n.ns != 0 || is_v6tok(ip) || route_if(n, ip) < IFN {
     let hop = next_hop(n, ip);
     if hop > IP_MAX || flen < 14 {
       return false;
     }
     return send_via_raw(&mut n, hop, flen);
-  }
-  if is_v6tok(ip) {
-    return v6_out(&mut n, flen);
   }
   return net_send(&mut n, flen);
 }
@@ -828,6 +900,9 @@ fn send_via_raw(n: &mut Net, hop: u64, flen: u64) -> bool
   requires net_ok(n) && hop <= IP_MAX && 14 <= flen && flen <= NET_BUF
   ensures net_ok(n)
 {
+  if is_v6tok(hop) {
+    return send6(&mut n, hop, flen);  // IPv6 (src/net6.bastio)
+  }
   if esp_out(&mut n, flen) != 0 {
     return true;                      // wrapped in ESP and sent, or dropped by a policy
   }
@@ -848,6 +923,9 @@ fn send_nowg(n: &mut Net, hop: u64, flen: u64) -> bool
   requires net_ok(n) && hop <= IP_MAX && 14 <= flen && flen <= NET_BUF
   ensures net_ok(n)
 {
+  if is_v6tok(hop) {
+    return send6(&mut n, hop, flen);  // a tunnel whose far end has an IPv6 address
+  }
   if is_local(n, hop) {
     return lo_send(&mut n, flen);
   }
@@ -863,9 +941,6 @@ fn send_nowg(n: &mut Net, hop: u64, flen: u64) -> bool
   }
   if n.ns != 0 {
     return false;                     // no route out of this namespace
-  }
-  if is_v6tok(hop) {
-    return v6_out(&mut n, flen);
   }
   let mac = arp_find(n, hop);
   if mac != 0 {
@@ -955,9 +1030,31 @@ fn arp_in(n: &mut Net, flen: u64)
 
 // ---------------------------------------------------------------- IPv4
 
-/// Fills in an IPv4 header (no options) at 14 and its checksum.
+/// Fills in an IPv4 header (no options) at 14 and its checksum, from the
+/// address the way to dst has here (src_ip).
 fn ip_header(n: &mut Net, total: u64, proto: u64, dst: u64)
   requires net_ok(n) && 20 <= total && total <= NET_BUF - 14 && proto <= 255 && dst <= IP_MAX
+  ensures net_ok(n)
+{
+  let src = src_ip(n, dst);
+  ip_header_from(&mut n, total, proto, src, dst);
+}
+
+/// The address an answer to the packet in pkt goes out from: the one it was
+/// sent to, if that is one of ours and not a broadcast or a group.
+fn reply_ip(n: &Net) -> u64
+  requires net_ok(n)
+  ensures result <= IP_MAX
+{
+  let to = be32(n.pkt, 30);
+  if is_local(n, to) {
+    return to;
+  }
+  return src_ip(n, be32(n.pkt, 26));
+}
+
+fn ip_header_from(n: &mut Net, total: u64, proto: u64, src: u64, dst: u64)
+  requires net_ok(n) && 20 <= total && total <= NET_BUF - 14 && proto <= 255 && src <= IP_MAX && dst <= IP_MAX
   ensures net_ok(n)
 {
   bset(&mut n.out, 14, 0x45);         // version 4, 5 words of header
@@ -972,18 +1069,23 @@ fn ip_header(n: &mut Net, total: u64, proto: u64, dst: u64)
   bset(&mut n.out, 22, 64);           // time to live
   bset(&mut n.out, 23, cast[u8](proto));
   put16(&mut n.out, 24, 0);
-  put32(&mut n.out, 26, src_ip(n, dst));
+  put32(&mut n.out, 26, src);
   put32(&mut n.out, 30, dst);
   put16(&mut n.out, 24, csum(n.out, 14, 20));
 }
 
-/// Fills in the UDP checksum of the datagram being built (ulen bytes at 34).
+/// Fills in the UDP checksum of the datagram being built (ulen bytes at 34,
+/// its IP header done). One for an IPv6 address gets its checksum when it
+/// becomes an IPv6 packet (v6_put).
 fn udp_seal(n: &mut Net, dst: u64, ulen: u64)
   requires net_ok(n) && dst <= IP_MAX && 8 <= ulen && ulen <= FRAME_MAX - 34
   ensures net_ok(n)
 {
   put16(&mut n.out, 40, 0);
-  let mut c = 65535 - l4_sum(n.out, src_ip(n, dst), dst, IP_UDP, ulen);
+  if is_v6tok(dst) {
+    return;
+  }
+  let mut c = 65535 - l4_sum(n.out, be32(n.out, 26), dst, IP_UDP, ulen);
   if c == 0 {
     c = 65535;                        // 0 would mean "no checksum"
   }
@@ -999,7 +1101,8 @@ fn icmp_echo_reply(n: &mut Net, total: u64)
   let smac = be48(n.pkt, 6);
   net_copy(&mut n, 14 + total);
   eth_header(&mut n, smac, ETH_IP);
-  ip_header(&mut n, total, IP_ICMP, src);
+  let me = reply_ip(n);
+  ip_header_from(&mut n, total, IP_ICMP, me, src);
   bset(&mut n.out, 34, cast[u8](ICMP_ECHO_REPLY));
   put16(&mut n.out, 36, 0);
   put16(&mut n.out, 36, csum(n.out, 34, total - 20));
@@ -1018,7 +1121,8 @@ fn udp_echo(n: &mut Net, ulen: u64)
   let dport = be16(n.pkt, 36);
   net_copy(&mut n, 34 + ulen);
   eth_header(&mut n, smac, ETH_IP);
-  ip_header(&mut n, 20 + ulen, IP_UDP, src);
+  let me = reply_ip(n);
+  ip_header_from(&mut n, 20 + ulen, IP_UDP, me, src);
   put16(&mut n.out, 34, dport);
   put16(&mut n.out, 36, sport);
   udp_seal(&mut n, src, ulen);
@@ -1028,11 +1132,15 @@ fn udp_echo(n: &mut Net, ulen: u64)
 /// ICMP destination unreachable, port unreachable (RFC 1122 4.1.3.4) for
 /// the datagram in pkt: the start of it (its IP header and 8 bytes) goes
 /// back to its sender. At most ICMP_RATE a second are sent (RFC 1122
-/// 3.2.2), and none to an IPv6 peer's token (src/net6.bastio answers those).
+/// 3.2.2); an IPv6 sender gets the ICMPv6 message for it (icmp6_error).
 fn icmp_unreach(n: &mut Net)
   requires net_ok(n)
   ensures net_ok(n)
 {
+  if is_v6tok(be32(n.pkt, 26)) {
+    icmp6_error(&mut n, 1, 4, 0);
+    return;
+  }
   icmp_unreach_code(&mut n, 3);
 }
 
@@ -1047,6 +1155,22 @@ fn icmp_unreach_code(n: &mut Net, code: u64)
   }
 }
 
+/// May one more ICMP error go out this second? It is counted.
+fn icmp_may(n: &mut Net) -> bool
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  if n.now / 100 != n.icmp_sec {
+    n.icmp_sec = n.now / 100;
+    n.icmp_n = 0;
+  }
+  if n.icmp_n >= ICMP_RATE {
+    return false;
+  }
+  n.icmp_n = n.icmp_n + 1;
+  return true;
+}
+
 /// Builds the message in the outgoing frame and returns the address to send
 /// it to, or 0 if there is to be none (a packet filter's reject sends it
 /// without running the output hook again, so it cannot recurse).
@@ -1055,20 +1179,13 @@ fn icmp_unreach_frame(n: &mut Net, code: u64) -> u64
   ensures net_ok(n)
 {
   let src = be32(n.pkt, 26);
-  if is_v6tok(src) || src == 0 {
+  if is_v6tok(src) || src == 0 || !icmp_may(&mut n) {
     return 0;
   }
-  if n.now / 100 != n.icmp_sec {
-    n.icmp_sec = n.now / 100;
-    n.icmp_n = 0;
-  }
-  if n.icmp_n >= ICMP_RATE {
-    return 0;
-  }
-  n.icmp_n = n.icmp_n + 1;
   let smac = be48(n.pkt, 6);
   eth_header(&mut n, smac, ETH_IP);
-  ip_header(&mut n, 56, IP_ICMP, src);
+  let me = reply_ip(n);
+  ip_header_from(&mut n, 56, IP_ICMP, me, src);
   bset(&mut n.out, 34, 3);            // destination unreachable ...
   bset(&mut n.out, 35, cast[u8](code));   // ... port, normally
   put16(&mut n.out, 36, 0);
@@ -1089,7 +1206,7 @@ fn udp_in(n: &mut Net, total: u64)
   if ulen < 8 || ulen > total - 20 {
     return;
   }
-  if be16(n.pkt, 40) != 0 && l4_sum(n.pkt, be32(n.pkt, 26), be32(n.pkt, 30), IP_UDP, ulen) != 65535 {
+  if be16(n.pkt, 40) != 0 && !is_v6tok(be32(n.pkt, 26)) && l4_sum(n.pkt, be32(n.pkt, 26), be32(n.pkt, 30), IP_UDP, ulen) != 65535 {
     return;
   }
   let dport = be16(n.pkt, 36);
@@ -1103,7 +1220,7 @@ fn udp_in(n: &mut Net, total: u64)
   if 14 + 20 + ulen <= FRAME_MAX && esp_encap_port(n, dport) && esp_in_udp(&mut n, ulen) {
     return;                           // ESP in UDP (src/xfrm.bastio)
   }
-  let s = sock_find_in(n, dport, is_v6tok(be32(n.pkt, 26)));
+  let s = sock_for(n, be32(n.pkt, 30), dport, be32(n.pkt, 26), be16(n.pkt, 34));
   if s < SOCKS {
     udp_deliver(&mut n, s, ulen);
   } else if dport == UDP_ECHO_PORT {
@@ -1150,10 +1267,12 @@ fn ip_in(n: &mut Net, frame_len: u64)
   }
   // RFC 1122 3.2.1.3: a source that is a broadcast, multicast or class E
   // address, or a loopback address that came in from the wire, is silently
-  // dropped (an IPv6 peer's token stands in for a source, net6.bastio). The
-  // unspecified address is only a DHCP client's.
+  // dropped. The unspecified address is only a DHCP client's. Class E is
+  // where the tokens of IPv6 addresses are (net6.bastio): they are good only
+  // in what v6_in made and in what this machine sent itself, never in an
+  // IPv4 packet off the wire.
   let src = be32(n.pkt, 26);
-  if !n.lo_in && !is_v6tok(src) && (src / 16777216 == LO_NET || src >= 3758096384) {
+  if !n.lo_in && !n.v6_wire && (src / 16777216 == LO_NET || src >= 3758096384 || is_v6tok(be32(n.pkt, 30))) {
     return;
   }
   if src == 0 && cast[u64](bget(n.pkt, 23)) != IP_UDP {
@@ -1163,7 +1282,7 @@ fn ip_in(n: &mut Net, frame_len: u64)
   // lease is being sought the address offered.
   let dst = be32(n.pkt, 30);
   let seeking = n.ns == 0 && (n.dhcp_state == DHCP_DISCOVER || n.dhcp_state == DHCP_REQUEST);
-  let mine = is_local(n, dst) || (seeking && dst == n.dhcp_offer && dst != 0);
+  let mine = is_local(n, dst) || (n.v6_wire && is_v6tok(dst)) || (seeking && dst == n.dhcp_offer && dst != 0);
   // A frame longer than a card's is a TCP segment this machine sent to
   // itself (tcp_emit); nothing else takes it in, forwards it or answers it.
   if flen > FRAME_MAX && !(mine && n.lo_in && cast[u64](bget(n.pkt, 23)) == IP_TCP) {
@@ -1205,7 +1324,7 @@ fn ip_in(n: &mut Net, frame_len: u64)
   // IPsec (src/xfrm.bastio): what came in plain must not be what an in
   // policy wants in ESP. (A packet round the loopback queue is this machine's
   // own: the one inside an ESP packet comes back that way.)
-  if mine && !(n.lo_in && n.in_if == ns_lo(n)) && !esp_plain_ok(n, src, dst, proto) {
+  if mine && !is_v6tok(dst) && !(n.lo_in && n.in_if == ns_lo(n)) && !esp_plain_ok(n, src, dst, proto) {
     return;
   }
   if proto == IPPROTO_ESP && mine {
@@ -1227,6 +1346,8 @@ fn ip_in(n: &mut Net, frame_len: u64)
     if mine {
       raw_deliver(&mut n, total);
     }
+  } else if proto == IP_ICMP6 && mine {
+    icmp6_in(&mut n, total);
   } else if proto == IP_UDP {
     udp_in(&mut n, total);
   } else if proto == IP_TCP && mine {
@@ -1550,7 +1671,7 @@ fn ping_start(n: &mut Net, ip: u64, pid: u64, now: u64) -> u64
     return 4;
   }
   let hop = next_hop(n, ip);
-  if hop > IP_MAX {
+  if hop > IP_MAX || is_v6tok(ip) {
     return 4;
   }
   n.seq = (n.seq + 1) % 65536;
@@ -1660,30 +1781,80 @@ fn fam_takes(fam: u64, v6: bool) -> bool
   return fam != FAM_V6;
 }
 
-/// The socket a datagram from an IPv6 (v6) or IPv4 peer to `port` goes
-/// to; SOCKS if none.
-fn sock_find_in(n: &Net, port: u64, v6: bool) -> u64
+/// Who a datagram from src:sport reads as from in namespace n.ns: an answer
+/// from the resolver bound to 127.0.0.11 comes from its port 53
+/// (dns_redirect).
+fn udp_from_dns(n: &Net, src: u64, sport: u64) -> bool
   requires net_ok(n)
+{
+  return n.ns != 0 && sport != 0 && sport == nsw(n, n.ns, NS_DNS) % 65536 && src / 16777216 == LO_NET;
+}
+
+/// The socket a datagram from src:sport to dst:port goes to: of the ones on
+/// the port that may take it (their address is any or dst, and they have no
+/// peer or this one), the one that says most about it. SOCKS if none.
+fn sock_for(n: &Net, dst: u64, port: u64, src: u64, sport: u64) -> u64
+  requires net_ok(n) && src <= IP_MAX && sport <= 65535
   ensures result <= SOCKS
 {
   if port == 0 {
     return SOCKS;
   }
+  let v6 = is_v6tok(src);
+  let mut peer = src * 65536 + sport;
+  if udp_from_dns(n, src, sport) {
+    peer = DNS_IP * 65536 + DNS_PORT;
+  }
+  let mut best = SOCKS;
+  let mut score = 0;
   let mut s = 0;
   while s < SOCKS
-    invariant s <= SOCKS
+    invariant s <= SOCKS && best <= SOCKS && score <= 7
   {
     if sk_get(n, s, S_OPEN) == 1 && sk_get(n, s, S_PORT) == port && sk_get(n, s, S_NS) == n.ns
       && fam_takes(sk_get(n, s, S_FAM), v6) {
-      return s;
+      let lip = sk_get(n, s, S_LIP);
+      let con = sk_get(n, s, S_CONN);
+      if (lip == 0 || lip == dst) && (con == 0 || con == peer) {
+        let mut c = 1;
+        if lip != 0 {
+          c = c + 2;
+        }
+        if con != 0 {
+          c = c + 4;
+        }
+        if c > score {
+          best = s;
+          score = c;
+        }
+      }
     }
     s = s + 1;
   }
-  return SOCKS;
+  return best;
 }
 
-/// Does a socket of family fam keep another from `port`?
-fn port_busy(n: &Net, port: u64, fam: u64) -> bool
+/// The family a socket of family fam bound to address lip answers to: an
+/// address is of one family, whatever the socket could take.
+fn bound_fam(fam: u64, lip: u64) -> u64 {
+  if lip == 0 {
+    return fam;
+  }
+  if is_v6tok(lip) {
+    return FAM_V6;
+  }
+  return FAM_V4;
+}
+
+/// Do two sockets on one port, of families f and g and bound to addresses a
+/// and b (0: any), get in each other's way?
+fn bound_clash(f: u64, a: u64, g: u64, b: u64) -> bool {
+  return !fam_apart(bound_fam(f, a), bound_fam(g, b)) && (a == 0 || b == 0 || a == b);
+}
+
+/// Does a socket keep another, of family fam and for address lip, from
+/// `port`?
+fn port_busy(n: &Net, port: u64, fam: u64, lip: u64) -> bool
   requires net_ok(n)
 {
   if port == 0 {
@@ -1694,7 +1865,7 @@ fn port_busy(n: &Net, port: u64, fam: u64) -> bool
     invariant s <= SOCKS
   {
     if sk_get(n, s, S_OPEN) == 1 && sk_get(n, s, S_PORT) == port && sk_get(n, s, S_NS) == n.ns
-      && !fam_apart(sk_get(n, s, S_FAM), fam) {
+      && bound_clash(sk_get(n, s, S_FAM), sk_get(n, s, S_LIP), fam, lip) {
       return true;
     }
     s = s + 1;
@@ -1789,8 +1960,7 @@ fn udp_deliver(n: &mut Net, s: u64, ulen: u64)
   bcopy(&mut n.dq, at, n.pkt, 42, plen);
   dm_set(&mut n, s, slot, 0, plen);
   let sport = be16(n.pkt, 34);
-  if n.ns != 0 && sport != 0 && sport == nsw(n, n.ns, NS_DNS) % 65536 && be32(n.pkt, 26) / 16777216 == LO_NET {
-    // An answer from the resolver bound to 127.0.0.11 reads as from its port 53.
+  if udp_from_dns(n, be32(n.pkt, 26), sport) {
     dm_set(&mut n, s, slot, 1, DNS_IP);
     dm_set(&mut n, s, slot, 2, DNS_PORT);
   } else {
@@ -1854,7 +2024,8 @@ fn raw_deliver(n: &mut Net, total: u64)
     invariant s <= SOCKS && net_ok(n) && plen <= UDP_MAX
   {
     let count = sk_get(n, s, S_COUNT);
-    if sk_get(n, s, S_OPEN) == 1 && sk_get(n, s, S_PORT) == RAW_ICMP && sk_get(n, s, S_NS) == n.ns && count < RXQ && udp_slot_ok(n, s) {
+    if sk_get(n, s, S_OPEN) == 1 && sk_get(n, s, S_PORT) == RAW_ICMP && sk_get(n, s, S_NS) == n.ns && count < RXQ && udp_slot_ok(n, s)
+      && (sk_get(n, s, S_LIP) == 0 || sk_get(n, s, S_LIP) == be32(n.pkt, 30)) {
       let slot = (sk_get(n, s, S_HEAD) % RXQ + count) % RXQ;
       let at = (s * RXQ + slot) * UDP_MAX;
       bcopy(&mut n.dq, at, n.pkt, 14, plen);
@@ -1891,13 +2062,15 @@ fn raw_sendto(n: &mut Net, s: u64, to: u64, buf: &Bytes, size: u64) -> u64
   }
   if kind == RAW_ICMP6 {
     proto = IP_ICMP6;
-    if !is_v6tok(ip) {
-      return raw6_local(&mut n, ip, buf, size);   // ::1 or our own address
-    }
-  } else if is_v6tok(ip) {
-    return NO_SOCK;                   // an ICMPv4 message cannot go to an IPv6 peer
+  }
+  if is_v6tok(ip) != (kind == RAW_ICMP6) {
+    return NO_SOCK;                   // an ICMPv4 message cannot go to an IPv6 address, nor the other way round
   }
   if !can_reach(n, ip) {
+    return NO_SOCK;
+  }
+  let from = sk_src(n, s, ip);
+  if from == 0 || from > IP_MAX {
     return NO_SOCK;
   }
   let hop = next_hop(n, ip);
@@ -1905,7 +2078,7 @@ fn raw_sendto(n: &mut Net, s: u64, to: u64, buf: &Bytes, size: u64) -> u64
     return NO_SOCK;
   }
   eth_header(&mut n, 0, ETH_IP);
-  ip_header(&mut n, 20 + size, proto, ip);
+  ip_header_from(&mut n, 20 + size, proto, from, ip);
   bcopy(&mut n.out, 34, buf, 0, size);
   if !send_via(&mut n, hop, 34 + size) {
     return NO_SOCK;
@@ -1936,11 +2109,77 @@ fn udp_open(n: &mut Net) -> u64
       sk_set(&mut n, s, S_NS, n.ns);
       sk_set(&mut n, s, S_FAM, FAM_V4);
       sk_set(&mut n, s, S_ERR, 0);
+      sk_set(&mut n, s, S_LIP, 0);
+      sk_set(&mut n, s, S_CONN, 0);
+      sk_set(&mut n, s, S_F6A, 0);
+      sk_set(&mut n, s, S_F6B, 0);
       return s;
     }
     s = s + 1;
   }
   return NO_SOCK;
+}
+
+/// The address socket s sends to ip from: the one it is bound to, if it can
+/// (it is still ours, of ip's family, and not a loopback address for another
+/// machine), else what the way there has. 0 if there is none.
+fn sk_src(n: &Net, s: u64, ip: u64) -> u64
+  requires net_ok(n) && s < SOCKS && ip <= IP_MAX
+  ensures result <= IP_MAX
+{
+  let lip = sk_get(n, s, S_LIP);
+  if lip == 0 {
+    return src_ip(n, ip);
+  }
+  if lip > IP_MAX || is_v6tok(lip) != is_v6tok(ip) || !is_local(n, lip) {
+    return 0;
+  }
+  if (lip / 16777216 == LO_NET || lip == V6_LO) && !is_local(n, ip) {
+    return 0;
+  }
+  return lip;
+}
+
+/// Socket s has no peer any more.
+fn sk_unpeer(n: &mut Net, s: u64)
+  requires net_ok(n) && s < SOCKS
+  ensures net_ok(n)
+{
+  let was = sk_get(n, s, S_CONN);
+  if was != 0 {
+    sk_set(&mut n, s, S_CONN, 0);
+    tok_pin(&mut n, was / 65536, true);
+  }
+}
+
+/// Connects socket s, which bind gave address lip (0: none), to ip:port: from
+/// now on it takes datagrams from there only, at the address it sends there
+/// from. 0, or an errno.
+fn udp_connect(n: &mut Net, s: u64, ip: u64, port: u64, lip: u64) -> u64
+  requires net_ok(n) && ip <= IP_MAX && port <= 65535 && lip <= IP_MAX
+  ensures net_ok(n)
+{
+  if !udp_is_open(n, s) || sk_get(n, s, S_PORT) >= RAW_ICMP {
+    return 0;
+  }
+  sk_enter(&mut n, s);
+  sk_unpeer(&mut n, s);
+  sk_set(&mut n, s, S_ERR, 0);
+  sk_set(&mut n, s, S_LIP, lip);
+  if !can_reach(n, ip) {
+    return NE_NETUNREACH;
+  }
+  let from = sk_src(n, s, ip);
+  if from == 0 {
+    return NE_NETUNREACH;
+  }
+  if sk_get(n, s, S_PORT) == 0 && udp_bind_any(&mut n, s) == 0 {
+    return 11;                        // EAGAIN: no port is free
+  }
+  sk_set(&mut n, s, S_LIP, from);
+  sk_set(&mut n, s, S_CONN, ip * 65536 + port);
+  tok_pin(&mut n, ip, false);
+  return 0;
 }
 
 /// Makes socket s's namespace the one being handled.
@@ -2030,6 +2269,8 @@ fn nic_seed(c: &mut Nic, x: u64)
       if n.sec == 0 {
         n.sec = x | 1;
         n.eph = net_keyed(n, 0, 0, 0) % EPH_N;
+        let key = net_keyed(n, 0, 0, 6);
+        v6_rekey(&mut n, key);
         if n.dhcp_state == DHCP_DISCOVER && n.dhcp_offer == 0 {
           dhcp_start(&mut n);         // the first DISCOVER went out with a guessable transaction id
         }
@@ -2061,23 +2302,35 @@ fn udp_bind_any(n: &mut Net, s: u64) -> u64
   return 0;
 }
 
-/// Binds socket s to `port` (0: any free ephemeral port). False if s is not
-/// open, is already bound, or another socket has the port.
-fn udp_bind(n: &mut Net, s: u64, port: u64) -> bool
+/// Binds socket s to `port` (0: any free ephemeral port) of our address lip
+/// (0: every one). False if s is not open, is already bound, or another
+/// socket has the port. A raw socket has no port to bind.
+fn udp_bind(n: &mut Net, s: u64, lip: u64, port: u64) -> bool
   requires net_ok(n)
   ensures net_ok(n)
 {
-  if !udp_is_open(n, s) || sk_get(n, s, S_PORT) != 0 || port > 65535 {
+  if !udp_is_open(n, s) {
+    return false;
+  }
+  if sk_get(n, s, S_PORT) >= RAW_ICMP {
+    sk_set(&mut n, s, S_LIP, lip);
+    return true;
+  }
+  if sk_get(n, s, S_PORT) != 0 || port > 65535 {
     return false;
   }
   sk_enter(&mut n, s);
   if port == 0 {
-    return udp_bind_any(&mut n, s) != 0;
+    if udp_bind_any(&mut n, s) == 0 {
+      return false;
+    }
+  } else {
+    if port_busy(n, port, sk_get(n, s, S_FAM), lip) {
+      return false;
+    }
+    sk_set(&mut n, s, S_PORT, port);
   }
-  if port_busy(n, port, sk_get(n, s, S_FAM)) {
-    return false;
-  }
-  sk_set(&mut n, s, S_PORT, port);
+  sk_set(&mut n, s, S_LIP, lip);
   return true;
 }
 
@@ -2140,11 +2393,12 @@ fn udp_frame(n: &mut Net, s: u64, ip: u64, port: u64, buf: &Bytes, size: u64) ->
   }
   let sport = sk_get(n, s, S_PORT);
   let hop = next_hop(n, ip);
-  if sport > 65535 || hop > IP_MAX {
+  let from = sk_src(n, s, ip);
+  if sport > 65535 || hop > IP_MAX || from == 0 {
     return IP_MAX + 1;
   }
   eth_header(&mut n, 0, ETH_IP);
-  ip_header(&mut n, 28 + size, IP_UDP, ip);
+  ip_header_from(&mut n, 28 + size, IP_UDP, from, ip);
   put16(&mut n.out, 34, sport);
   let mut dport = port;
   let via = dns_redirect(n, n.ns, ip, port, false);
@@ -2412,19 +2666,20 @@ fn net_up(d: Card) -> Nic
 {
   let mut n = Net { dev: d, pkt: balloc(NET_BUF), out: balloc(NET_BUF), ip: 0, gw: 0, span: 1,
     arp: alloc(ARP_N * 3), arp_next: 0, icmp_sec: 0, icmp_n: 0, held: balloc(HELD_N * RX_BUF), held_len: alloc(HELD_N), held_hop: alloc(HELD_N), held_n: 0,
-    dhcp_state: DHCP_OFF, dhcp_xid: 0, dhcp_offer: 0, dhcp_server: 0, dhcp_tries: 0, dhcp_until: 0, dhcp_t1: 0, dhcp_t2: 0, dhcp_end: 0, dns: 0, dns_new: false, ev_ip: 0, ev_span: 0, ev_gw: 0, ev_pfx: 0, ev_rtr: 0, now: 0,
+    dhcp_state: DHCP_OFF, dhcp_xid: 0, dhcp_offer: 0, dhcp_server: 0, dhcp_tries: 0, dhcp_until: 0, dhcp_t1: 0, dhcp_t2: 0, dhcp_end: 0, dns: 0, dns_new: false, ev_ip: 0, ev_span: 0, ev_gw: 0, now: 0,
     ping_state: PING_IDLE, ping_pid: 0, ping_ip: 0, ping_hop: 0, ping_until: 0, seq: 0, rx: 0, tx: 0,
     socks: alloc(SOCKS * SOCK_FIELDS), ucap: 0, dq: balloc(0), dm: alloc(0), cork: balloc(0), eph: 0,
     tcbs: alloc(TCB0 * TCB_W), rb: rings_new(), iss: 0, sec: 0,
     lo: balloc(LO_BYTES), lo_len: alloc(LOQ), lo_at: alloc(LOQ), lo_tail: 0, lo_used: 0, lo_head: 0, lo_n: 0, lo_in: false, lo_split: false, lo_src: 0, seen_rx: 0, seen_tick: 0, irq_on: false,
-    v6: alloc(V6N * V6W), v6_next: 0, iid: 0, pfx: 0, rtr_mac: 0, rtr_lo: 0, dns6_hi: 0, dns6_lo: 0, rs_n: 0, rs_until: 0,
+    v6: alloc(V60 * V6W), v6h: alloc(V6H), v6_key: 0, a6: alloc(A60 * A6W), a6_n: 0, r6: alloc(R60 * R6W), r6_n: 0,
+    w6: balloc(RX_BUF), v6_wire: false, v6_due: 0, mtu6: 1500, mld_n: 0, mld_at: 0, iid: 0, dns6_hi: 0, dns6_lo: 0, dns6_until: 0, rs_n: 0, rs_until: 0,
     ns: 0, ifs: alloc(IFN * IF_W), nss: alloc(NNET * NS_W), ns_seq: 0, lo_if: alloc(LOQ), in_if: IF_ETH,
     nlq: balloc(NLS * NLQ), nls: alloc(NLS * NL_W), nl_at: 0, nl_lim: 0, nl_msg: 0, nl_full: false,
     nat: alloc(NATN * NAT_W), nat_next: 0, wgd: alloc(IFN * WG_W), wgp: alloc(WGPX_LEN),
     nfw: alloc(NF_WORDS), nfb: balloc(NFS * NFSB), nfr: balloc(NF_REGS), ctw: alloc(NCT_WORDS),
     rts: alloc(RTN * RT_W), rt_n: 0, tun: alloc(TUNS * TUN_W), tunl: alloc(TUNS * TUNQ), tcap: 0, tunq: balloc(0) };
   netns_init(&mut n);
-  n.iid = v6_iid(card_mac(n.dev));
+  v6_init(&mut n);
   // The address comes from DHCP, sought from now on.
   if card_live(n.dev) {
     dhcp_start(&mut n);
@@ -2620,16 +2875,22 @@ fn nic_tick(c: &mut Nic, now: u64)
   }
 }
 
-/// How many ticks from `now` until the lease needs the timer (the renewal
-/// at T1, or its end), or a very long time: static addresses and no card.
-fn nic_dhcp_due(c: &Nic, now: u64) -> u64 {
+/// How many ticks from `now` until the stack needs the timer (the lease's
+/// renewal at T1, or its end; what v6_tick does next), or a very long time:
+/// no card.
+fn nic_dhcp_due(c: &Nic, now: u64) -> u64
+  requires now <= 1152921504606846976
+{
   match c {
     Nic::None => { return 1099511627776; },
     Nic::Up(n) => {
-      if n.dhcp_state != DHCP_BOUND {
-        return 1099511627776;
+      let mut due = now + 1099511627776;
+      if n.dhcp_state == DHCP_BOUND {
+        due = smaller(n.dhcp_t1, n.dhcp_end);
       }
-      let due = smaller(n.dhcp_t1, n.dhcp_end);
+      if card_live(n.dev) {
+        due = smaller(due, n.v6_due);
+      }
       if due <= now {
         return 0;
       }
@@ -2795,6 +3056,10 @@ fn net_dismantle(n: Net, m: &mut Mem) -> Card
   free(n.tunl);
   bfree(n.tunq);
   free(n.v6);
+  free(n.v6h);
+  free(n.a6);
+  free(n.r6);
+  bfree(n.w6);
   return n.dev;
 }
 
@@ -2913,8 +3178,50 @@ fn sock_raw_send(c: &mut Nic, s: u64, ip: u64, buf: &Bytes, size: u64) -> u64
   }
 }
 
-/// Binds socket s to a local port (0: any free ephemeral one).
-fn sock_bind(c: &mut Nic, s: u64, port: u64) -> bool
+/// Connects socket s to ip:port, or with ip 0 undoes that (lip: the address
+/// bind gave it, 0 for none). 0, or an errno.
+fn sock_connect(c: &mut Nic, s: u64, ip: u64, port: u64, lip: u64) -> u64
+  requires nic_ok(c)
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => {
+      c = Nic::None;
+      return NE_NETUNREACH;
+    },
+    Nic::Up(mut n) => {
+      let mut r = 0;
+      if ip != 0 && ip <= IP_MAX && port <= 65535 && lip <= IP_MAX {
+        r = udp_connect(&mut n, s, ip, port, lip);
+      } else if udp_is_open(n, s) && sk_get(n, s, S_CONN) != 0 {
+        sk_unpeer(&mut n, s);
+        sk_set(&mut n, s, S_LIP, lip);
+      }
+      c = Nic::Up(n);
+      return r;
+    },
+  }
+}
+
+/// The address socket s is bound to, by bind or by connect (0: any).
+fn sock_lip(c: &Nic, s: u64) -> u64
+  requires nic_ok(c)
+  ensures result <= 4294967295
+{
+  match c {
+    Nic::None => { return 0; },
+    Nic::Up(n) => {
+      if udp_is_open(n, s) && sk_get(n, s, S_LIP) <= 4294967295 {
+        return sk_get(n, s, S_LIP);
+      }
+      return 0;
+    },
+  }
+}
+
+/// Binds socket s to a local port (0: any free ephemeral one) of address
+/// lip (0: any).
+fn sock_bind(c: &mut Nic, s: u64, lip: u64, port: u64) -> bool
   requires nic_ok(c)
   ensures nic_ok(c)
 {
@@ -2924,7 +3231,7 @@ fn sock_bind(c: &mut Nic, s: u64, port: u64) -> bool
       return false;
     },
     Nic::Up(mut n) => {
-      let ok = udp_bind(&mut n, s, port);
+      let ok = udp_bind(&mut n, s, lip, port);
       c = Nic::Up(n);
       return ok;
     },
@@ -3097,7 +3404,7 @@ fn udp_icmp_error(n: &mut Net, total: u64)
   if cast[u64](bget(n.pkt, 42)) != 69 || cast[u64](bget(n.pkt, 51)) != IP_UDP {
     return;
   }
-  let s = sock_find_in(n, be16(n.pkt, 62), false);
+  let s = sock_for(n, be32(n.pkt, 54), be16(n.pkt, 62), be32(n.pkt, 58), be16(n.pkt, 64));
   if s >= SOCKS || !udp_is_open(n, s) {
     return;
   }
@@ -3272,7 +3579,8 @@ fn sock_close(c: &mut Nic, s: u64) -> bool
     },
     Nic::Up(mut n) => {
       let ok = udp_is_open(n, s);
-      if ok {
+      if ok && s < SOCKS {
+        sk_unpeer(&mut n, s);
         sk_set(&mut n, s, S_OPEN, 0);
         sk_set(&mut n, s, S_PORT, 0);
         sk_set(&mut n, s, S_COUNT, 0);

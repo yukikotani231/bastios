@@ -67,9 +67,13 @@ fn lx_tcp_soerror(k: &mut Kernel, pid: u64, fd: u64) -> u64
   if tcp_status(k.nic, tk.t) != 2 {
     return 0;
   }
+  let e = tcp_errno(k.nic, tk.t);
   tcp_close(&mut k.nic, tk.t);
   of_set(&mut k.ofd, tk.h, 2, TCBS);
   of_set(&mut k.ofd, tk.h, 3, tm_word(tk.nb, 0, TM_NEW));
+  if e != 0 {
+    return e;
+  }
   return 111;
 }
 
@@ -117,6 +121,10 @@ fn lx_tcp_bind(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u64
   let sin = sin_in(&mut k, pid, addr, alen);
   if sin.err != 0 {
     return sin.err;
+  }
+  let unfit = sin_fits(k, tk.h, sin);
+  if unfit != 0 {
+    return bind_errno(unfit);
   }
   let why = bind_check(k, pid, sin.ip, sin.port);
   if why != 0 {
@@ -171,7 +179,7 @@ fn lx_listen(k: &mut Kernel, pid: u64, fd: u64) -> u64
   if tk.mode != TM_NEW {
     return EINVAL;
   }
-  let t = tcp_listen(&mut k.nic, net_ns(k, pid), tk.port, ofd_fam(k, tk.h), sock_flag(k, tk.h, SOF_REUSEPORT));    // port 0: an ephemeral one
+  let t = tcp_listen(&mut k.nic, net_ns(k, pid), sock_bound_ip(k, tk.h), tk.port, ofd_fam(k, tk.h), sock_flag(k, tk.h, SOF_REUSEPORT));    // port 0: an ephemeral one
   if t >= TCBS {
     return EADDRINUSE;
   }
@@ -208,9 +216,6 @@ fn lx_accept(k: &mut Kernel, pid: u64, fd: u64, addr: u64, lenp: u64, flags: u64
   of_set(&mut k.ofd, h, 3, tm_word(flags / SOCK_NONBLOCK % 2, tk.port, TM_CONN));
   if ofd_v6(k, tk.h) {
     k.inet6 = set(k.inet6, h, 1);           // an AF_INET6 listener's connections are too
-    if tcp_peer_ip(k.nic, c) == 0x7F000001 && tcp_peer_fam(k.nic, c) == FAM_V4 {
-      k.inet6 = set(k.inet6, h, 2);         // an IPv4 peer on loopback reads as ::ffff:127.0.0.1, not ::1
-    }
   }
   let nfd = fd_install(&mut k, pid, h);
   if nfd >= LXNFD {
@@ -219,7 +224,7 @@ fn lx_accept(k: &mut Kernel, pid: u64, fd: u64, addr: u64, lenp: u64, flags: u64
   if flags / SOCK_CLOEXEC % 2 == 1 {
     fd_set_k(&mut k, pid, nfd, FD_OFD + h + FD_CLOEXEC);
   }
-  let r = sin_out_m(&mut k, pid, addr, lenp, tcp_peer_ip(k.nic, c), tcp_peer_port(k.nic, c), ofd_v6(k, h), ofd_mapped(k, h));
+  let r = sin_out(&mut k, pid, addr, lenp, tcp_peer_ip(k.nic, c), tcp_peer_port(k.nic, c), ofd_v6(k, h));
   if r != 0 {
     return r;
   }
@@ -261,11 +266,20 @@ fn lx_tcp_connect(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u6
     if sin.err != 0 {
       return sin.err;
     }
-    let mut cfam = FAM_V4;                   // what the listener sees on loopback, where 127.0.0.1 and ::1 are one address
-    if ofd_v6(k, tk.h) && !sin_mapped(&mut k, pid, addr) {
-      cfam = FAM_BOTH;
+    let unfit = sin_fits(k, tk.h, sin);
+    if unfit != 0 {
+      return unfit;
     }
-    t = tcp_connect(&mut k.nic, net_ns(k, pid), sin.ip, nic_dns_port(k.nic, net_ns(k, pid), sin.ip, sin.port), cfam);
+    let to = to_local(sin);
+    let ns = net_ns(k, pid);
+    let mut lip = sock_bound_ip(k, tk.h);
+    if lip > 4294967295 {
+      lip = 0;
+    }
+    t = tcp_connect(&mut k.nic, ns, lip, tk.port % 65536, to, nic_dns_port(k.nic, ns, to, sin.port));
+    if t == TCP_INUSE {
+      return EADDRNOTAVAIL;
+    }
     if t >= TCBS {
       return ENETUNREACH;
     }
@@ -278,9 +292,13 @@ fn lx_tcp_connect(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u6
     return 0;
   }
   if st == 2 {
+    let e = tcp_errno(k.nic, t);
     tcp_close(&mut k.nic, t);
     of_set(&mut k.ofd, tk.h, 2, TCBS);
     of_set(&mut k.ofd, tk.h, 3, tm_word(tk.nb, 0, TM_NEW));
+    if e != 0 {
+      return neg_errno(e);
+    }
     return ECONNREFUSED;
   }
   if tk.nb == 1 {
@@ -478,6 +496,10 @@ fn lx_tcp_recv(k: &mut Kernel, pid: u64, fd: u64, buf: u64, n: u64, dontwait: bo
   nic_feed(&mut k.nic, &mut k.mem);
   let got = tcp_recv(&mut k.nic, tk.t, &mut k.fs.xfer, smaller(n, XFER), peek);
   if got == NO_SOCK {
+    let e = tcp_errno(k.nic, tk.t);
+    if e != 0 {
+      return neg_errno(e);
+    }
     return ECONNRESET;
   }
   if got == TCP_AGAIN {
@@ -538,25 +560,19 @@ fn lx_tcp_name(k: &mut Kernel, pid: u64, fd: u64, addr: u64, lenp: u64, peer: bo
     if tk.mode == TM_CONN {
       port = tcp_local_port(k.nic, tk.t);   // word 3 only says whether connect reported it
     }
-    let mut me = 0;
-    let bound = sock_bound_ip(k, tk.h);
-    if bound != 0 && bound <= 4294967295 && tk.mode != TM_CONN {
-      me = bound;
+    let mut me = sock_bound_ip(k, tk.h);
+    if tk.mode == TM_CONN {
+      me = tcp_local_ip(k.nic, tk.t);
     }
-    if tk.mode == TM_CONN && tk.t < TCBS {
-      let pip = tcp_peer_ip(k.nic, tk.t);
-      if is_v6tok(pip) {
-        me = V6_SELF;                       // connected over IPv6: our address there
-      } else if pip != 0 && pip <= 4294967295 {
-        me = local_for(k.nic, pip);         // the source address its route picked
-      }
+    if me > 4294967295 {
+      me = 0;
     }
-    return sin_out_m(&mut k, pid, addr, lenp, me, port, ofd_v6(k, tk.h), ofd_mapped(k, tk.h));
+    return sin_out(&mut k, pid, addr, lenp, me, port, ofd_v6(k, tk.h));
   }
   if tk.mode != TM_CONN || tk.t >= TCBS {
     return ENOTCONN;
   }
-  return sin_out_m(&mut k, pid, addr, lenp, tcp_peer_ip(k.nic, tk.t), tcp_peer_port(k.nic, tk.t), ofd_v6(k, tk.h), ofd_mapped(k, tk.h));
+  return sin_out(&mut k, pid, addr, lenp, tcp_peer_ip(k.nic, tk.t), tcp_peer_port(k.nic, tk.t), ofd_v6(k, tk.h));
 }
 
 /// What a poll on a stream socket finds now: a listener is readable when a
@@ -605,7 +621,7 @@ fn tcb_poll_bits(n: &Net, t: u64, listener: bool) -> u64
   if st == T_SYN_SENT || st == T_SYN_RCVD {
     return 0;
   }
-  if tw(n, t, W_RESET) == 1 || st == T_CLOSED {
+  if tw(n, t, W_RESET) != 0 || st == T_CLOSED {
     // As Linux: a connection that has ended is readable (end of file or the
     // error), writable (a write fails at once) and hung up, so a program that
     // asks only for POLLOUT is woken too.

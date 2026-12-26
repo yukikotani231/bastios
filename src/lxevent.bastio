@@ -834,7 +834,7 @@ fn tcp_et_gen(k: &Kernel, pid: u64, fd: u64) -> u64
       }
       let m = ET_GENS - 1;
       let s = tw(n, tk.t, W_RCV) % m + tw(n, tk.t, W_UNA) % m + tw(n, tk.t, W_STATE) % m * 5
-        + tw(n, tk.t, W_FIN) % 4 * 7 + tw(n, tk.t, W_PEERFIN) % 2 * 11 + tw(n, tk.t, W_RESET) % 2 * 13;
+        + tw(n, tk.t, W_FIN) % 4 * 7 + tw(n, tk.t, W_PEERFIN) % 2 * 11 + tw(n, tk.t, W_RESET) % 256 * 13;
       return s % m + 1;
     },
   }

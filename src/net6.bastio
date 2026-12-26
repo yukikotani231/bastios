@@ -1,60 +1,73 @@
 // IPv6 on the wire, translated to and from the IPv4 stack in net.bastio.
 //
 // The UDP and TCP code (net.bastio, tcp.bastio) knows only 32-bit
-// addresses. Each IPv6 peer gets a stand-in for one: a token in 240.0.0.0/8
-// (reserved, never a real IPv4 address), V6_BASE + its slot in a small
-// table of (address, MAC). A UDP datagram or TCP segment that arrives over
-// IPv6 is rewritten in the receive buffer into the IPv4 frame it would have
-// been, from the peer's token to our IPv4 address, and handed to ip_in; a
-// frame the stack builds for a token is rewritten into IPv6 just before it
-// is sent (v6_out). The translation moves the transport header by the 20
-// bytes the two IP headers differ in and recomputes its checksum over the
-// other pseudo-header, after checking the one it arrived with. This is
-// stateless translation (RFC 7915) inside one machine, so sockets and TCP
-// need no second address family.
+// addresses. Every IPv6 address, a peer's or one of ours, gets a stand-in
+// for one: a token in 240.0.0.0/8 (src/v6tab.bastio). An IPv6 packet that
+// arrives is rewritten in the receive buffer into the IPv4 frame it would
+// have been, from the sender's token to our address's (v6_in), and handed
+// to ip_in; a frame the stack builds for a token becomes an IPv6 packet in
+// n.w6 just before it is sent (v6_put). The transport checksum is checked
+// before the first translation and made in the second, so a frame between
+// the two carries none that means anything. Between two addresses of this
+// machine nothing is translated: such a frame goes round the loopback queue
+// as it is. This is stateless translation (RFC 7915) inside one machine, so
+// sockets and TCP need no second address family.
 //
-// ICMPv6 is answered here: neighbor solicitations for our addresses,
-// neighbor advertisements (which fill in a peer's MAC), router
-// advertisements (the prefix our global address is made from, and the
-// router frames for other prefixes go to), and echo requests. Our
-// addresses: the link-local fe80::/64 one and, once a router advertises a
-// prefix with the autonomous flag, prefix::iid, both with the interface id
-// made from the card's MAC (EUI-64, RFC 4291). Router solicitations go out
-// at start and are retried from v6_tick.
+// What belongs to the link is done here on the IPv6 packet itself, for the
+// card: neighbour discovery (RFC 4861: solicitations and advertisements,
+// with a neighbour asked again when it was not heard from for ND_STALE and
+// given up on when it does not answer), router advertisements (default
+// routers and their lifetimes, prefixes, more specific routes, the MTU and
+// the name server), redirects, duplicate address detection (RFC 4862,
+// optimistic: an address is used while the question is out) and multicast
+// listener reports (RFC 3810), without which a switch that listens to them
+// would not let solicitations through to us. Our addresses are made from
+// the card's MAC (EUI-64, RFC 4291): the link-local one, and one for each
+// prefix a router says to do so for, as long as it says so.
 //
-// Not done: extension headers (such packets are dropped), fragments, path
-// MTU discovery (a datagram whose IPv6 frame would pass 1500 bytes is
-// dropped), duplicate address detection, multicast listener reports, and
-// address lifetimes (an address lasts until power off). The table holds
-// V6N peers; a new peer takes the oldest slot, so a connection whose peer
-// was pushed out loses its packets.
+// The rest of ICMPv6 works on the translated frame, so that it is the same
+// for what this machine sends itself: echo requests, errors about our
+// packets (a TCP connection that is opening fails at once, a path's MTU is
+// kept with its destination) and raw sockets.
+//
+// Not done: reassembly (fragments are dropped, as for IPv4; a datagram of
+// ours that is too long for the path is sent in fragments), DHCPv6, and
+// temporary addresses (RFC 8981).
 
 const IP6_HDR: u64 = 40;
 const NH_TCP: u64 = 6;
 const NH_UDP: u64 = 17;
+const NH_FRAG: u64 = 44;
 const NH_ICMP6: u64 = 58;
+const ICMP6_UNREACH: u64 = 1;
+const ICMP6_TOO_BIG: u64 = 2;
 const ICMP6_ECHO: u64 = 128;
 const ICMP6_ECHO_REPLY: u64 = 129;
+const ICMP6_MLD_QUERY: u64 = 130;
 const ICMP6_RS: u64 = 133;
 const ICMP6_RA: u64 = 134;
 const ICMP6_NS: u64 = 135;
 const ICMP6_NA: u64 = 136;
+const ICMP6_REDIRECT: u64 = 137;
+const ICMP6_MLD2_REPORT: u64 = 143;
 const LL_HI: u64 = 0xFE80000000000000;    // fe80::/64
 const MC_HI: u64 = 0xFF02000000000000;    // ff02::/16, link-scope multicast
 const SNM_LO: u64 = 0x00000001FF000000;   // ff02::1:ff00:0/104, solicited-node
 const RS_TRIES: u64 = 3;
 const RS_WAIT: u64 = 100;                  // ticks between router solicitations
+const ND_WAIT: u64 = 100;                  // ticks between solicitations of one neighbour (RetransTimer)
+const ND_TRIES: u64 = 3;
+const ND_LOST: u64 = 255;                  // V_ASKN of a neighbour that did not answer them
+const ND_STALE: u64 = 3000;                // ticks (30 s) a neighbour is taken to be there for (ReachableTime)
+const MTU6_MIN: u64 = 1280;                // every IPv6 link carries this much (RFC 8200 5)
+const PMTU_TICKS: u64 = 60000;             // a path's MTU is kept for 10 minutes (RFC 8201 4)
+const TWO_HOURS: u64 = 720000;
 const TWO24: u64 = 16777216;
 const TWO48: u64 = 281474976710656;
-
-// ---------------------------------------------------------------- addresses
-
-/// Is `ip` the token of a table slot?
-fn is_v6tok(ip: u64) -> bool
-  ensures result == (V6_BASE <= ip && ip < V6_BASE + V6N)
-{
-  return V6_BASE <= ip && ip < V6_BASE + V6N;
-}
+const RTPROT_REDIRECT: u64 = 1;
+const RTPROT_KERNEL: u64 = 2;
+const RTPROT_BOOT: u64 = 3;
+const RTPROT_RA: u64 = 9;
 
 /// A 64-bit big-endian word at o.
 fn be64(b: &Bytes, o: u64) -> u64
@@ -85,58 +98,18 @@ fn v6_iid(mac: u64) -> u64
   return top * 1099511627776 + 0xFFFE * TWO24 + mac % TWO24;
 }
 
-/// Is hi:lo one of our unicast addresses?
-fn v6_mine(n: &Net, hi: u64, lo: u64) -> bool
+/// The tables as they start: ::1 has the first token, and a card that works
+/// its link-local address.
+fn v6_init(n: &mut Net)
   requires net_ok(n)
+  ensures net_ok(n)
 {
-  return lo == n.iid && (hi == LL_HI || (hi == n.pfx && n.pfx != 0));
-}
-
-/// Is the address with high half hi on our link: link-local, or in the
-/// advertised prefix?
-fn v6_onlink(n: &Net, hi: u64) -> bool
-  requires net_ok(n)
-{
-  return hi / TWO48 / 64 == 0xFE80 / 64 || (hi == n.pfx && n.pfx != 0);
-}
-
-/// The slot holding hi:lo, or V6N.
-fn v6_find(n: &Net, hi: u64, lo: u64) -> u64
-  requires net_ok(n)
-  ensures result <= V6N
-{
-  let mut i = 0;
-  while i < V6N
-    invariant i <= V6N && net_ok(n)
-  {
-    if get(n.v6, i * V6W + 3) == 1 && get(n.v6, i * V6W) == hi && get(n.v6, i * V6W + 1) == lo {
-      return i;
-    }
-    i = i + 1;
+  n.iid = v6_iid(card_mac(n.dev));
+  let lo = v6_token(&mut n, 0, 1, 0);
+  tok_pin(&mut n, lo, false);
+  if card_live(n.dev) {
+    a6_add(&mut n, IF_ETH, LL_HI, n.iid, 64, 0, FOREVER_TICKS, FOREVER_TICKS);
   }
-  return V6N;
-}
-
-/// The token for peer hi:lo, making a slot for it (the oldest one, if all
-/// are taken). mac, when not 0, is where its frames come from: its own
-/// MAC, or the router's for a peer off the link.
-fn v6_token(n: &mut Net, hi: u64, lo: u64, mac: u64) -> u64
-  requires net_ok(n) && mac < MAC_LIMIT
-  ensures net_ok(n) && V6_BASE <= result && result < V6_BASE + V6N
-{
-  let mut i = v6_find(n, hi, lo);
-  if i >= V6N {
-    i = n.v6_next % V6N;
-    n.v6_next = (i + 1) % V6N;
-    n.v6 = set(n.v6, i * V6W, hi);
-    n.v6 = set(n.v6, i * V6W + 1, lo);
-    n.v6 = set(n.v6, i * V6W + 2, 0);
-    n.v6 = set(n.v6, i * V6W + 3, 1);
-  }
-  if mac != 0 {
-    n.v6 = set(n.v6, i * V6W + 2, mac);
-  }
-  return V6_BASE + i;
 }
 
 // ---------------------------------------------------------------- sending
@@ -158,54 +131,89 @@ fn l4_csum_at(nh: u64) -> u64
   return 0;
 }
 
-/// The checksum to store in the IPv6 packet being sent (plen bytes of
-/// protocol nh at 54, its addresses already in the header).
-fn v6_csum(b: &Bytes, nh: u64, plen: u64) -> u64
-  requires 54 + plen <= blen(b) && nh <= 255 && plen <= 65535
+/// The sum over an IPv6 packet's pseudo-header (its header is at 14) and
+/// the plen bytes of protocol nh at `at`: 65535 when the checksum in them is
+/// right.
+fn v6_sum(b: &Bytes, nh: u64, at: u64, plen: u64) -> u64
+  requires 54 <= at && at + plen <= blen(b) && nh <= 255 && plen <= 65535
   ensures result <= 65535
 {
   let mut s = csum_sum16(b, 22, 32, 0);
   s = csum_add(s, plen);
   s = csum_add(s, nh);
-  s = csum_sum16(b, 54, plen, s);
-  let c = 65535 - s;
+  return csum_sum16(b, at, plen, s);
+}
+
+/// The checksum to store in such a packet, whose checksum field is 0.
+fn v6_csum(b: &Bytes, nh: u64, at: u64, plen: u64) -> u64
+  requires 54 <= at && at + plen <= blen(b) && nh <= 255 && plen <= 65535
+  ensures result <= 65535
+{
+  let c = 65535 - v6_sum(b, nh, at, plen);
   if c == 0 && nh == NH_UDP {
     return 65535;                     // 0 would mean "no checksum"
   }
   return c;
 }
 
-/// Fills in the IPv6 header at 14 of the outgoing frame and the Ethernet
-/// header before it, and the transport checksum of the plen bytes at 54.
-fn v6_header(n: &mut Net, mac: u64, nh: u64, plen: u64, shi: u64, slo: u64, dhi: u64, dlo: u64, hops: u64)
-  requires net_ok(n) && mac < MAC_LIMIT && nh <= 255 && 54 + plen <= FRAME_MAX && hops <= 255
+/// Fills in the Ethernet and IPv6 headers of the packet in w6: plen bytes
+/// from 54 on, of protocol nh.
+fn v6_head(n: &mut Net, mac: u64, nh: u64, plen: u64, shi: u64, slo: u64, dhi: u64, dlo: u64, hops: u64)
+  requires net_ok(n) && mac < MAC_LIMIT && nh <= 255 && 54 + plen <= RX_BUF && hops <= 255
   ensures net_ok(n)
 {
-  eth_header(&mut n, mac, ETH_IP6);
-  put32(&mut n.out, 14, 0x60000000);  // version 6, no traffic class or flow
-  put16(&mut n.out, 18, plen);
-  bset(&mut n.out, 20, cast[u8](nh));
-  bset(&mut n.out, 21, cast[u8](hops));
-  put64(&mut n.out, 22, shi);
-  put64(&mut n.out, 30, slo);
-  put64(&mut n.out, 38, dhi);
-  put64(&mut n.out, 46, dlo);
+  put48(&mut n.w6, 0, mac);
+  put48(&mut n.w6, 6, card_mac(n.dev));
+  put16(&mut n.w6, 12, ETH_IP6);
+  put32(&mut n.w6, 14, 0x60000000);   // version 6, no traffic class or flow
+  put16(&mut n.w6, 18, plen);
+  bset(&mut n.w6, 20, cast[u8](nh));
+  bset(&mut n.w6, 21, cast[u8](hops));
+  put64(&mut n.w6, 22, shi);
+  put64(&mut n.w6, 30, slo);
+  put64(&mut n.w6, 38, dhi);
+  put64(&mut n.w6, 46, dlo);
+}
+
+/// Fills in the transport checksum of the packet in w6.
+fn v6_seal(n: &mut Net, nh: u64, plen: u64)
+  requires net_ok(n) && nh <= 255 && 54 + plen <= RX_BUF
+  ensures net_ok(n)
+{
   let at = l4_csum_at(nh);
   if at != 0 && at + 2 <= plen {
-    put16(&mut n.out, 54 + at, 0);
-    put16(&mut n.out, 54 + at, v6_csum(n.out, nh, plen));
+    put16(&mut n.w6, 54 + at, 0);
+    put16(&mut n.w6, 54 + at, v6_csum(n.w6, nh, 54, plen));
   }
 }
 
-/// Our source address for a packet to hi: link-local for a link-local
-/// peer or while we have no prefix, else the global one.
-fn v6_src_hi(n: &Net, dhi: u64) -> u64
-  requires net_ok(n)
+/// Sends the first flen bytes of w6, padded to the Ethernet minimum.
+fn w6_send(n: &mut Net, flen: u64) -> bool
+  requires net_ok(n) && flen <= FRAME_MAX
+  ensures net_ok(n)
 {
-  if n.pfx == 0 || dhi / TWO48 / 64 == 0xFE80 / 64 {
-    return LL_HI;
+  let mut l = flen;
+  while l < ETH_MIN
+    invariant flen <= l && l <= FRAME_MAX && net_ok(n)
+  {
+    bset(&mut n.w6, l, 0);
+    l = l + 1;
   }
-  return n.pfx;
+  if n.tx < 18446744073709551615 {
+    n.tx = n.tx + 1;
+  }
+  return card_send(&mut n.dev, n.w6, l);
+}
+
+/// Sends the ICMPv6 message of plen bytes at 54 of w6 to the MAC and address
+/// given, with hop limit 255, as neighbour discovery wants.
+fn nd_send(n: &mut Net, mac: u64, plen: u64, shi: u64, slo: u64, dhi: u64, dlo: u64) -> bool
+  requires net_ok(n) && mac < MAC_LIMIT && 54 + plen <= FRAME_MAX
+  ensures net_ok(n)
+{
+  v6_head(&mut n, mac, NH_ICMP6, plen, shi, slo, dhi, dlo, 255);
+  v6_seal(&mut n, NH_ICMP6, plen);
+  return w6_send(&mut n, 54 + plen);
 }
 
 /// The Ethernet multicast MAC for IPv6 multicast address ...:lo.
@@ -215,23 +223,70 @@ fn mc_mac(lo: u64) -> u64
   return 0x333300000000 + lo % 4294967296;
 }
 
-/// Sends a neighbor solicitation for hi:lo to its solicited-node group.
-fn ns_send(n: &mut Net, hi: u64, lo: u64) -> bool
+/// The MTU of the card's link for IPv6: 1500, or the less a router says.
+fn link_mtu6(n: &Net) -> u64
   requires net_ok(n)
+  ensures MTU6_MIN <= result && result <= 1500
+{
+  if n.mtu6 < MTU6_MIN || n.mtu6 > 1500 {
+    return 1500;
+  }
+  return n.mtu6;
+}
+
+/// The largest IPv6 packet that gets to token tok over the card: the link's
+/// MTU, or the less a router on the way said not long ago.
+fn path_mtu6(n: &Net, tok: u64) -> u64
+  requires net_ok(n)
+  ensures MTU6_MIN <= result && result <= 1500
+{
+  let link = link_mtu6(n);
+  let i = tok_row(n, tok);
+  if i < V6N {
+    let w = vw(n, i, V_MTU);
+    let m = w % 65536;
+    if m >= MTU6_MIN && m < link && n.now < w / 65536 {
+      return m;
+    }
+  }
+  return link;
+}
+
+/// Asks where neighbour hi:lo is: its solicited-node group, or (it has a
+/// MAC, not heard from for a while) itself. The solicitation comes from the
+/// address that suits it, or, to find out whether another node has our
+/// address hi:lo, from none.
+fn ns_send(n: &mut Net, hi: u64, lo: u64, mac: u64, dad: bool) -> bool
+  requires net_ok(n) && mac < MAC_LIMIT
   ensures net_ok(n)
 {
-  let dlo = SNM_LO + lo % TWO24;
-  bset(&mut n.out, 54, cast[u8](ICMP6_NS));
-  bset(&mut n.out, 55, 0);
-  put32(&mut n.out, 56, 0);
-  put32(&mut n.out, 58, 0);
-  put64(&mut n.out, 62, hi);
-  put64(&mut n.out, 70, lo);
-  bset(&mut n.out, 78, 1);            // option: our link-layer address
-  bset(&mut n.out, 79, 1);
-  put48(&mut n.out, 80, card_mac(n.dev));
-  v6_header(&mut n, mc_mac(dlo), NH_ICMP6, 32, v6_src_hi(n, hi), n.iid, MC_HI, dlo, 255);
-  return net_send(&mut n, 86);
+  bset(&mut n.w6, 54, cast[u8](ICMP6_NS));
+  bset(&mut n.w6, 55, 0);
+  put32(&mut n.w6, 56, 0);
+  put32(&mut n.w6, 58, 0);
+  put64(&mut n.w6, 62, hi);
+  put64(&mut n.w6, 70, lo);
+  let group = SNM_LO + lo % TWO24;
+  if dad {
+    return nd_send(&mut n, mc_mac(group), 24, 0, 0, MC_HI, group);
+  }
+  bset(&mut n.w6, 78, 1);             // option: our link-layer address
+  bset(&mut n.w6, 79, 1);
+  put48(&mut n.w6, 80, card_mac(n.dev));
+  let v = v6_row(n, hi, lo, v6_zone(hi, IF_ETH));
+  let mut from = 0;
+  if v < V6N {
+    from = src6(n, vw(n, v, V_TOK));
+  }
+  if tok_row(n, from) >= V6N {
+    return false;                     // no address to ask from
+  }
+  let shi = tok_half(n, from, 0);
+  let slo = tok_half(n, from, 1);
+  if mac != 0 {
+    return nd_send(&mut n, mac, 32, shi, slo, hi, lo);
+  }
+  return nd_send(&mut n, mc_mac(group), 32, shi, slo, MC_HI, group);
 }
 
 /// Sends a router solicitation to all routers (ff02::2).
@@ -239,85 +294,385 @@ fn rs_send(n: &mut Net) -> bool
   requires net_ok(n)
   ensures net_ok(n)
 {
-  bset(&mut n.out, 54, cast[u8](ICMP6_RS));
-  bset(&mut n.out, 55, 0);
-  put32(&mut n.out, 56, 0);
-  put32(&mut n.out, 58, 0);
-  bset(&mut n.out, 62, 1);
-  bset(&mut n.out, 63, 1);
-  put48(&mut n.out, 64, card_mac(n.dev));
-  v6_header(&mut n, mc_mac(2), NH_ICMP6, 16, LL_HI, n.iid, MC_HI, 2, 255);
-  return net_send(&mut n, 70);
+  bset(&mut n.w6, 54, cast[u8](ICMP6_RS));
+  bset(&mut n.w6, 55, 0);
+  put32(&mut n.w6, 56, 0);
+  put32(&mut n.w6, 58, 0);
+  bset(&mut n.w6, 62, 1);
+  bset(&mut n.w6, 63, 1);
+  put48(&mut n.w6, 64, card_mac(n.dev));
+  return nd_send(&mut n, mc_mac(2), 16, LL_HI, n.iid, MC_HI, 2);
 }
 
-/// Sends the IPv4 frame being built (flen bytes, to token dst) as IPv6:
-/// to the peer's MAC if known; to the router's for a peer off the link;
-/// otherwise it is held and a neighbor solicitation sent (v6_na sends it
-/// when the answer comes). False if it could not go.
-fn v6_out(n: &mut Net, flen: u64) -> bool
+/// Says that thi:tlo is ours: to dhi:dlo at mac, who asked (solicited), or
+/// to everyone.
+fn na_send(n: &mut Net, mac: u64, dhi: u64, dlo: u64, thi: u64, tlo: u64, solicited: bool)
+  requires net_ok(n) && mac < MAC_LIMIT
+  ensures net_ok(n)
+{
+  bset(&mut n.w6, 54, cast[u8](ICMP6_NA));
+  bset(&mut n.w6, 55, 0);
+  put32(&mut n.w6, 56, 0);
+  if solicited {
+    put32(&mut n.w6, 58, 0x60000000); // solicited, override
+  } else {
+    put32(&mut n.w6, 58, 0x20000000); // override
+  }
+  put64(&mut n.w6, 62, thi);
+  put64(&mut n.w6, 70, tlo);
+  bset(&mut n.w6, 78, 2);             // option: our link-layer address
+  bset(&mut n.w6, 79, 1);
+  put48(&mut n.w6, 80, card_mac(n.dev));
+  nd_send(&mut n, mac, 32, thi, tlo, dhi, dlo);
+}
+
+/// Is row r of our addresses the first of the card's with its
+/// solicited-node group? (Two addresses made from one interface id share
+/// it.)
+fn snm_first(n: &Net, r: u64) -> bool
+  requires net_ok(n) && r < A6N
+{
+  if a6_if(n, r) != IF_ETH {
+    return false;
+  }
+  let g = tok_half(n, aw(n, r, A_TOK), 1) % TWO24;
+  let mut k = 0;
+  while k < r
+    invariant k <= r && r < A6N
+  {
+    if a6_if(n, k) == IF_ETH && tok_half(n, aw(n, k, A_TOK), 1) % TWO24 == g {
+      return false;
+    }
+    k = k + 1;
+  }
+  return true;
+}
+
+/// Tells the routers and switches on the link which groups we listen to
+/// (MLDv2, RFC 3810): the solicited-node group of each address.
+fn mld_send(n: &mut Net)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  let mut o = 70;
+  let mut k = 0;
+  let mut r = 0;
+  while r < A6N && r < n.a6_n
+    invariant r <= A6N && net_ok(n) && k <= 60 && o == 70 + 20 * k
+  {
+    if k < 60 && snm_first(n, r) {
+      put32(&mut n.w6, o, 0x04000000);   // CHANGE_TO_EXCLUDE_MODE, from no source: every one is wanted
+      put64(&mut n.w6, o + 4, MC_HI);
+      put64(&mut n.w6, o + 12, SNM_LO + tok_half(n, aw(n, r, A_TOK), 1) % TWO24);
+      o = o + 20;
+      k = k + 1;
+    }
+    r = r + 1;
+  }
+  if k == 0 {
+    return;
+  }
+  let len = o - 62;
+  // A hop-by-hop header with the router alert option comes first.
+  put32(&mut n.w6, 54, 0x3A000502);
+  put32(&mut n.w6, 58, 0x00000100);
+  put32(&mut n.w6, 62, 0x8F000000);
+  put16(&mut n.w6, 66, 0);
+  put16(&mut n.w6, 68, k);
+  v6_head(&mut n, mc_mac(22), 0, 8 + len, LL_HI, n.iid, MC_HI, 22, 1);
+  put16(&mut n.w6, 64, v6_csum(n.w6, NH_ICMP6, 62, len));
+  w6_send(&mut n, 62 + len);
+}
+
+/// The card has a new address, in row r: the link hears of its group, and
+/// whoever has the address already is asked to say so. It is used
+/// meanwhile (RFC 4429).
+fn a6_probe(n: &mut Net, r: u64)
+  requires net_ok(n) && r < A6N
+  ensures net_ok(n)
+{
+  if !card_live(n.dev) {
+    return;
+  }
+  let at = ticks_on(n.now, ND_WAIT);
+  aset(&mut n, r, A_DAD, at);
+  n.mld_n = 2;                        // once now, and once more in case it was lost
+  n.mld_at = at;
+  v6_wake(&mut n, at);
+  mld_send(&mut n);
+  let tok = aw(n, r, A_TOK);
+  let hi = tok_half(n, tok, 0);
+  let lo = tok_half(n, tok, 1);
+  ns_send(&mut n, hi, lo, 0, true);
+}
+
+/// k ticks after now, or never past the end of the clock.
+fn ticks_on(now: u64, k: u64) -> u64 {
+  if now > FOREVER_TICKS - k {
+    return FOREVER_TICKS;
+  }
+  return now + k;
+}
+
+/// Asks after the neighbour of row i, unless that is being done already.
+fn neigh_ask(n: &mut Net, i: u64) -> bool
+  requires net_ok(n) && i < V6N
+  ensures net_ok(n)
+{
+  let asked = vw(n, i, V_ASKN);
+  if asked != 0 && asked != ND_LOST {
+    return true;
+  }
+  let at = ticks_on(n.now, ND_WAIT);
+  vset(&mut n, i, V_ASKN, 1);
+  vset(&mut n, i, V_ASKAT, at);
+  v6_wake(&mut n, at);
+  return ns_send(&mut n, vw(n, i, V_HI), vw(n, i, V_LO), vw(n, i, V_MAC) % MAC_LIMIT, false);
+}
+
+/// The neighbour of row i did not answer: the frames held for it are
+/// dropped, and connections being opened by way of it fail now instead of
+/// when they time out.
+fn neigh_lost(n: &mut Net, i: u64)
+  requires net_ok(n) && i < V6N
+  ensures net_ok(n)
+{
+  let tok = vw(n, i, V_TOK);
+  vset(&mut n, i, V_ASKN, ND_LOST);
+  vset(&mut n, i, V_MAC, 0);
+  held_drop(&mut n, tok);
+  let was = n.ns;
+  n.ns = 0;                           // the card's
+  let mut t = 0;
+  while t < TCBS
+    invariant t <= TCBS && net_ok(n)
+  {
+    if tw(n, t, W_STATE) == T_SYN_SENT && tw(n, t, W_NS) == 0 && is_v6tok(tw(n, t, W_RIP)) && next_hop(n, tw(n, t, W_RIP)) == tok {
+      tcb_fail(&mut n, t, 113);       // EHOSTUNREACH
+    }
+    t = t + 1;
+  }
+  n.ns = was;
+}
+
+/// The frames held for next hop tok are dropped; the others move down.
+fn held_drop(n: &mut Net, tok: u64)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  let mut kept = 0;
+  let mut i = 0;
+  while i < n.held_n
+    invariant kept <= i && i <= n.held_n && net_ok(n)
+  {
+    let l = get(n.held_len, i);
+    let hop = get(n.held_hop, i);
+    if hop != tok && l <= RX_BUF {
+      if kept < i {
+        bcopy(&mut n.w6, 0, n.held, i * RX_BUF, l);
+        bcopy(&mut n.held, kept * RX_BUF, n.w6, 0, l);
+        n.held_len = set(n.held_len, kept, l);
+        n.held_hop = set(n.held_hop, kept, hop);
+      }
+      kept = kept + 1;
+    }
+    i = i + 1;
+  }
+  n.held_n = kept;
+}
+
+/// The MAC of token tok is known: the frames held for it go out, oldest
+/// first (as held_release does for ARP).
+fn v6_release(n: &mut Net, tok: u64)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  let mut i = 0;
+  while i < HELD_N
+    invariant i <= HELD_N && net_ok(n)
+  {
+    if i < n.held_n && get(n.held_hop, i) == tok && get(n.held_len, i) <= FRAME_MAX {
+      let l = get(n.held_len, i);
+      bcopy(&mut n.out, 0, n.held, i * RX_BUF, l);
+      n.held_len = set(n.held_len, i, 0);  // (one that has to wait again would be put behind the others)
+      if l >= 34 {
+        v6_out(&mut n, tok, l);
+      }
+    }
+    i = i + 1;
+  }
+  held_drop(&mut n, tok);
+}
+
+/// Sends the outgoing frame (flen bytes, from and to tokens) on its way to
+/// token hop: round the loopback queue if that is ours, else out of the
+/// interface it is on. False if there is no way.
+fn send6(n: &mut Net, hop: u64, flen: u64) -> bool
+  requires net_ok(n) && 14 <= flen && flen <= NET_BUF
+  ensures net_ok(n)
+{
+  if is_local(n, hop) {
+    return lo_send(&mut n, flen);
+  }
+  if flen > FRAME_MAX {
+    return false;                     // only the loopback queue takes these
+  }
+  let w = way6(n, hop);
+  if w.ifc == IF_ETH && card_live(n.dev) {
+    return v6_out(&mut n, hop, flen);
+  }
+  return false;
+}
+
+/// Sends the outgoing frame out of the card to neighbour hop: at once if its
+/// MAC is known, else it is held and the neighbour asked for.
+fn v6_out(n: &mut Net, hop: u64, flen: u64) -> bool
   requires net_ok(n) && flen <= FRAME_MAX
   ensures net_ok(n)
 {
-  if flen < 34 {
+  let i = tok_row(n, hop);
+  if flen < 34 || i >= V6N {
     return false;
   }
   let total = be16(n.out, 16);
-  let nh = cast[u64](bget(n.out, 23));
-  let dst = be32(n.out, 30);
-  if total < 28 || 14 + total > flen || !is_v6tok(dst) || l4_csum_at(nh) == 0 {
+  if total < 28 || 14 + total > flen {
     return false;
   }
-  let plen = total - 20;
-  if 54 + plen > FRAME_MAX {
-    return false;                     // no room for the longer header
+  if v6_mc(vw(n, i, V_HI)) {
+    return v6_put(&mut n, mc_mac(vw(n, i, V_LO)), total);
   }
-  let i = dst - V6_BASE;
-  let dhi = get(n.v6, i * V6W);
-  let dlo = get(n.v6, i * V6W + 1);
-  let mut mac = get(n.v6, i * V6W + 2);
+  let mac = vw(n, i, V_MAC);
   if mac == 0 || mac >= MAC_LIMIT {
-    if v6_onlink(n, dhi) {
-      if n.held_n < HELD_N {
-        bcopy(&mut n.held, n.held_n * RX_BUF, n.out, 0, flen);
-        n.held_len = set(n.held_len, n.held_n, flen);
-        n.held_hop = set(n.held_hop, n.held_n, dst);
-        n.held_n = n.held_n + 1;
-      }
-      return ns_send(&mut n, dhi, dlo);
+    if n.held_n < HELD_N {
+      bcopy(&mut n.held, n.held_n * RX_BUF, n.out, 0, flen);
+      n.held_len = set(n.held_len, n.held_n, flen);
+      n.held_hop = set(n.held_hop, n.held_n, hop);
+      n.held_n = n.held_n + 1;
     }
-    mac = n.rtr_mac;
-    if mac == 0 || mac >= MAC_LIMIT {
-      return false;                   // no router to send it through
-    }
+    return neigh_ask(&mut n, i);
   }
-  // Move the transport header and data up by 20 bytes, from the end.
-  let mut k = plen;
-  while k > 0
-    invariant k <= plen && 54 + plen <= FRAME_MAX && net_ok(n)
+  if n.now < vw(n, i, V_CONF) || n.now - vw(n, i, V_CONF) >= ND_STALE {
+    neigh_ask(&mut n, i);             // still there? The frame goes out meanwhile
+  }
+  return v6_put(&mut n, mac, total);
+}
+
+/// Sends the outgoing frame (total bytes from its IP header on) as an IPv6
+/// packet to MAC mac; in fragments, if it is longer than the path takes and
+/// not TCP's (which makes its segments fit).
+fn v6_put(n: &mut Net, mac: u64, total: u64) -> bool
+  requires net_ok(n) && mac < MAC_LIMIT && 28 <= total && 14 + total <= FRAME_MAX
+  ensures net_ok(n)
+{
+  let src = be32(n.out, 26);
+  let dst = be32(n.out, 30);
+  let nh = cast[u64](bget(n.out, 23));
+  let hops = cast[u64](bget(n.out, 22));
+  if tok_row(n, src) >= V6N || tok_row(n, dst) >= V6N {
+    return false;                     // an address that is gone
+  }
+  let shi = tok_half(n, src, 0);
+  let slo = tok_half(n, src, 1);
+  let dhi = tok_half(n, dst, 0);
+  let dlo = tok_half(n, dst, 1);
+  let plen = total - 20;
+  let mtu = path_mtu6(n, dst);
+  v6_head(&mut n, mac, nh, plen, shi, slo, dhi, dlo, hops);
+  bcopy(&mut n.w6, 54, n.out, 34, plen);
+  v6_seal(&mut n, nh, plen);
+  if IP6_HDR + plen <= mtu {
+    return w6_send(&mut n, 54 + plen);
+  }
+  if nh == NH_TCP {
+    return false;
+  }
+  // The checksum is over the whole: it goes back into the frame, which is
+  // then cut up.
+  bcopy(&mut n.out, 34, n.w6, 54, plen);
+  let most = (mtu - IP6_HDR - 8) / 8 * 8;
+  let id = net_keyed(n, dst, n.tx, 44) % 4294967296;
+  let mut off = 0;
+  let mut ok = true;
+  while off < plen
+    invariant net_ok(n) && 1232 <= most && most <= 1452 && plen <= 1480 && off % 8 == 0
   {
-    bset(&mut n.out, 53 + k, bget(n.out, 33 + k));
-    k = k - 1;
+    let l = smaller(plen - off, most);
+    let mut fo = off;                 // the offset is in eights, above three bits of flags
+    if off + l < plen {
+      fo = fo + 1;                    // more to come
+    }
+    v6_head(&mut n, mac, NH_FRAG, 8 + l, shi, slo, dhi, dlo, hops);
+    bset(&mut n.w6, 54, cast[u8](nh));
+    bset(&mut n.w6, 55, 0);
+    put16(&mut n.w6, 56, fo);
+    put32(&mut n.w6, 58, id);
+    bcopy(&mut n.w6, 62, n.out, 34 + off, l);
+    if !w6_send(&mut n, 62 + l) {
+      ok = false;
+    }
+    off = off + most;
   }
-  v6_header(&mut n, mac, nh, plen, v6_src_hi(n, dhi), n.iid, dhi, dlo, 64);
-  return net_send(&mut n, 54 + plen);
+  return ok;
 }
 
 // ---------------------------------------------------------------- receiving
 
-/// The sum over the received IPv6 packet's pseudo-header and its plen
-/// bytes at 54: 65535 when the transport checksum is right.
-fn v6_sum_in(b: &Bytes, nh: u64, plen: u64) -> u64
-  requires 54 + plen <= blen(b) && nh <= 255 && plen <= 65535
-  ensures result <= 65535
+/// Is hi:lo a group we listen to on the card: all nodes, or the
+/// solicited-node group of one of its addresses?
+fn v6_group(n: &Net, hi: u64, lo: u64) -> bool
+  requires net_ok(n)
 {
-  let mut s = csum_sum16(b, 22, 32, 0);
-  s = csum_add(s, plen);
-  s = csum_add(s, nh);
-  return csum_sum16(b, 54, plen, s);
+  if hi != MC_HI {
+    return hi == 0xFF01000000000000 && lo == 1;
+  }
+  if lo == 1 {
+    return true;
+  }
+  if lo / TWO24 != SNM_LO / TWO24 {
+    return false;
+  }
+  let mut r = 0;
+  while r < A6N && r < n.a6_n
+    invariant r <= A6N
+  {
+    if a6_if(n, r) == IF_ETH && tok_half(n, aw(n, r, A_TOK), 1) % TWO24 == lo % TWO24 {
+      return true;
+    }
+    r = r + 1;
+  }
+  return false;
 }
 
-/// An IPv6 frame (flen bytes): ICMPv6 for us is answered here; UDP and TCP
-/// for one of our addresses go to ip_in as IPv4 from the sender's token.
+/// The token of hi:lo as met on the card if that is an address of
+/// namespace 0, else 0.
+fn v6_mine(n: &Net, hi: u64, lo: u64) -> u64
+  requires net_ok(n)
+{
+  let v = v6_row(n, hi, lo, v6_zone(hi, IF_ETH));
+  if v >= V6N || !v6_own(n, 0, vw(n, v, V_TOK)) {
+    return 0;
+  }
+  return vw(n, v, V_TOK);
+}
+
+/// Is there a raw ICMPv6 socket in namespace n.ns?
+fn raw6_any(n: &Net) -> bool
+  requires net_ok(n)
+{
+  let mut s = 0;
+  while s < SOCKS
+    invariant s <= SOCKS
+  {
+    if sk_get(n, s, S_OPEN) == 1 && sk_get(n, s, S_PORT) == RAW_ICMP6 && sk_get(n, s, S_NS) == n.ns {
+      return true;
+    }
+    s = s + 1;
+  }
+  return false;
+}
+
+/// An IPv6 frame (flen bytes) from the card: what is for the link is dealt
+/// with here, and the rest goes to ip_in as the IPv4 frame it stands for.
 fn v6_in(n: &mut Net, flen: u64)
   requires net_ok(n) && flen <= RX_BUF
   ensures net_ok(n)
@@ -335,27 +690,35 @@ fn v6_in(n: &mut Net, flen: u64)
   let dhi = be64(n.pkt, 38);
   let dlo = be64(n.pkt, 46);
   let smac = be48(n.pkt, 6);
-  let mine = v6_mine(n, dhi, dlo);
-  let group = dhi == MC_HI && (dlo == 1 || dlo == SNM_LO + n.iid % TWO24);
-  if !mine && !group {
+  if smac == card_mac(n.dev) || v6_mc(shi) || (shi == 0 && slo == 1) {
+    return;                           // our own frame come back, or from no node's address
+  }
+  let me = v6_mine(n, dhi, dlo);
+  if (me == 0 && !v6_group(n, dhi, dlo)) || me == V6_LO {
     return;
   }
-  if nh == 0 || nh == 43 || nh == 60 {
+  if v6_ext(nh) {
     // Extension headers (RFC 8200 4): hop-by-hop options, routing (only with
-    // no segments left) and destination options are walked and closed up,
-    // so that everything below sees the plain header. Options in them are
-    // not acted on. Anything else (a fragment, an authentication header)
-    // stays what it was and is dropped below.
+    // no segments left), destination options and a fragment header on a
+    // packet that is whole (RFC 6946) are walked and closed up, so that
+    // everything below sees the plain header. Options in them are not acted
+    // on. Anything else (a fragment, an authentication header) is dropped.
     let end = 54 + plen;
     let mut off = 54;
     let mut steps = 0;
-    while (nh == 0 || nh == 43 || nh == 60) && steps < 8
+    while v6_ext(nh) && steps < 8
       invariant 54 <= off && off <= end && nh <= 255 && end <= FRAME_MAX && end <= flen && flen <= RX_BUF && net_ok(n)
     {
       if off + 8 > end {
         return;
       }
-      let l = 8 * (cast[u64](bget(n.pkt, off + 1)) + 1);
+      let mut l = 8 * (cast[u64](bget(n.pkt, off + 1)) + 1);
+      if nh == NH_FRAG {
+        l = 8;
+        if be16(n.pkt, off + 2) / 8 != 0 || be16(n.pkt, off + 2) % 2 != 0 {
+          return;
+        }
+      }
       if off + l > end || (nh == 43 && bget(n.pkt, off + 3) != 0) {
         return;
       }
@@ -363,344 +726,814 @@ fn v6_in(n: &mut Net, flen: u64)
       off = off + l;
       steps = steps + 1;
     }
-    if nh == 0 || nh == 43 || nh == 60 {
+    if v6_ext(nh) {
       return;
     }
-    let cut = off - 54;
-    let mut i = 54;
-    while i < end - cut
-      invariant 54 <= i && i <= end - cut && end <= FRAME_MAX && end <= flen && flen <= RX_BUF && net_ok(n)
-    {
-      bset(&mut n.pkt, i, bget(n.pkt, i + cut));
-      i = i + 1;
-    }
-    plen = plen - cut;
-    put16(&mut n.pkt, 18, plen);
-    bset(&mut n.pkt, 20, cast[u8](nh));
+    plen = end - off;
+    bcopy(&mut n.w6, 0, n.pkt, off, plen);
+    bcopy(&mut n.pkt, 54, n.w6, 0, plen);
   }
-  if nh == NH_ICMP6 {
-    if plen >= 4 && v6_sum_in(n.pkt, nh, plen) == 65535 {
-      icmp6_in(&mut n, plen, shi, slo, smac);
-    }
-    return;
+  let at = l4_csum_at(nh);
+  if at == 0 || plen < 8 || (nh == NH_TCP && plen < 20) {
+    return;                           // nothing we speak
   }
-  if !mine || (nh != NH_UDP && nh != NH_TCP) || shi / TWO48 == 0xFF02 || shi == 0 {
-    return;
-  }
-  if (nh == NH_UDP && (plen < 8 || be16(n.pkt, 60) == 0)) || (nh == NH_TCP && plen < 20) {
+  if (nh == NH_UDP && be16(n.pkt, 60) == 0) || v6_sum(n.pkt, nh, 54, plen) != 65535 {
     return;                           // IPv6 requires the UDP checksum
   }
-  if v6_sum_in(n.pkt, nh, plen) != 65535 || n.ip == 0 || n.ip > IP_MAX {
-    return;
-  }
-  if nh == NH_UDP {
-    let dport = be16(n.pkt, 56);
-    if dport != UDP_ECHO_PORT && dport != PORT_DHCP_CLIENT && sock_find_in(n, dport, true) >= SOCKS {
-      udp6_refuse(&mut n, plen, shi, slo, smac);
-      return;
+  let hops = cast[u64](bget(n.pkt, 21));
+  if nh == NH_ICMP6 {
+    let kind = cast[u64](bget(n.pkt, 54));
+    if kind == ICMP6_MLD_QUERY && v6_ll(shi) {
+      n.mld_n = 1;
+      n.mld_at = n.now;
+      v6_wake(&mut n, n.now);
+    }
+    if kind == ICMP6_NS || kind == ICMP6_NA || kind == ICMP6_RA || kind == ICMP6_REDIRECT {
+      if hops != 255 || bget(n.pkt, 55) != 0 {
+        return;                       // it did not come from this link
+      }
+      nd_in(&mut n, plen, shi, slo, smac);
+      if (shi == 0 && slo == 0) || !raw6_any(n) {
+        return;
+      }
     }
   }
-  let tok = v6_token(&mut n, shi, slo, smac);
-  // Rewrite it as the IPv4 packet it stands for, and take that in.
-  let mut k = 0;
-  while k < plen
-    invariant k <= plen && 54 + plen <= FRAME_MAX && net_ok(n)
-  {
-    bset(&mut n.pkt, 34 + k, bget(n.pkt, 54 + k));
-    k = k + 1;
+  if shi == 0 && slo == 0 {
+    return;
   }
+  // As the IPv4 frame it stands for.
+  let src = v6_token(&mut n, shi, slo, v6_zone(shi, IF_ETH));
+  let mut dst = me;
+  if me == 0 {
+    dst = v6_token(&mut n, dhi, dlo, v6_zone(dhi, IF_ETH));
+  }
+  if src > IP_MAX || dst > IP_MAX || is_local(n, src) {
+    return;
+  }
+  bcopy(&mut n.w6, 0, n.pkt, 54, plen);
+  bcopy(&mut n.pkt, 34, n.w6, 0, plen);
   put16(&mut n.pkt, 12, ETH_IP);
   bset(&mut n.pkt, 14, 0x45);
   bset(&mut n.pkt, 15, 0);
   put16(&mut n.pkt, 16, plen + 20);
   put32(&mut n.pkt, 18, 0);
-  bset(&mut n.pkt, 22, 64);
+  bset(&mut n.pkt, 22, cast[u8](hops));
   bset(&mut n.pkt, 23, cast[u8](nh));
   put16(&mut n.pkt, 24, 0);
-  put32(&mut n.pkt, 26, tok);
-  put32(&mut n.pkt, 30, n.ip);
+  put32(&mut n.pkt, 26, src);
+  put32(&mut n.pkt, 30, dst);
   put16(&mut n.pkt, 24, csum(n.pkt, 14, 20));
-  let at = 34 + l4_csum_at(nh);
-  put16(&mut n.pkt, at, 0);
-  let mut c = 65535 - l4_sum(n.pkt, tok, n.ip, nh, plen);
-  if c == 0 && nh == NH_UDP {
-    c = 65535;
-  }
-  put16(&mut n.pkt, at, c);
+  n.v6_wire = true;
   ip_in(&mut n, 34 + plen);
+  n.v6_wire = false;
 }
 
-// ---------------------------------------------------------------- raw sockets
-
-/// The queue slot a message for raw ICMPv6 socket s goes in, or RXQ if s
-/// is not one of namespace n.ns's or its queue is full.
-fn raw6_slot(n: &Net, s: u64) -> u64
-  requires net_ok(n) && s < SOCKS
-  ensures result <= RXQ
-  ensures result < RXQ ==> (s + 1) * RXQ * UDP_MAX <= blen(n.dq) && (s + 1) * RXQ * SLOT_W <= len(n.dm)
-{
-  let count = sk_get(n, s, S_COUNT);
-  if udp_slot_ok(n, s) && sk_get(n, s, S_OPEN) == 1 && sk_get(n, s, S_PORT) == RAW_ICMP6 && sk_get(n, s, S_NS) == n.ns && count < RXQ {
-    return (sk_get(n, s, S_HEAD) % RXQ + count) % RXQ;
-  }
-  return RXQ;
+/// Is nh an extension header that v6_in walks over?
+fn v6_ext(nh: u64) -> bool {
+  return nh == 0 || nh == 43 || nh == 60 || nh == NH_FRAG;
 }
 
-/// Queues the ICMPv6 message of plen bytes at 54 of the packet that came
-/// in, from IPv6 peer token src, on every raw ICMPv6 socket of namespace
-/// n.ns, without the IPv6 header (as Linux does).
-fn raw6_deliver(n: &mut Net, plen: u64, src: u64, hops: u64)
-  requires net_ok(n) && plen <= UDP_MAX && 54 + plen <= blen(n.pkt) && hops <= 255
-  ensures net_ok(n)
+// ---------------------------------------------------------------- the link
+
+/// The link-layer address in option `kind` (1: the source's, 2: the
+/// target's) of the neighbour discovery message of plen bytes at 54, whose
+/// options start at o; `other` if it has none.
+fn nd_mac(n: &Net, o: u64, plen: u64, kind: u64, other: u64) -> u64
+  requires net_ok(n) && 54 + plen <= FRAME_MAX && other < MAC_LIMIT
+  ensures result < MAC_LIMIT
 {
-  let mut s = 0;
-  while s < SOCKS
-    invariant s <= SOCKS && net_ok(n) && plen <= UDP_MAX
+  let end = 54 + plen;
+  let mut p = o;
+  while p + 8 <= end
+    invariant end <= FRAME_MAX
   {
-    let slot = raw6_slot(n, s);
-    let count = sk_get(n, s, S_COUNT);
-    if slot < RXQ && count < RXQ {
-      bcopy(&mut n.dq, (s * RXQ + slot) * UDP_MAX, n.pkt, 54, plen);
-      dm_set(&mut n, s, slot, 0, plen);
-      dm_set(&mut n, s, slot, 1, src);
-      dm_set(&mut n, s, slot, 2, hops);   // the "port" of a raw message: its hop limit
-      sk_set(&mut n, s, S_COUNT, count + 1);
+    let l = 8 * cast[u64](bget(n.pkt, p + 1));
+    if l == 0 || p + l > end {
+      return other;
     }
-    s = s + 1;
+    if cast[u64](bget(n.pkt, p)) == kind {
+      return be48(n.pkt, p + 2);
+    }
+    p = p + l;
   }
+  return other;
 }
 
-/// A raw ICMPv6 message (size bytes of buf) to ::1 or to our own address,
-/// which stay inside: an echo request is answered with the echo reply on
-/// the raw ICMPv6 sockets of the namespace, from the address it was sent
-/// to. Anything else is dropped. Returns size.
-fn raw6_local(n: &mut Net, ip: u64, buf: &Bytes, size: u64) -> u64
-  requires net_ok(n) && 8 <= size && size <= UDP_MAX + 8 && size <= blen(buf)
-  ensures net_ok(n)
-{
-  if cast[u64](bget(buf, 0)) != ICMP6_ECHO || size > UDP_MAX {
-    return size;
-  }
-  let mut s = 0;
-  while s < SOCKS
-    invariant s <= SOCKS && net_ok(n) && size <= UDP_MAX
-  {
-    let slot = raw6_slot(n, s);
-    let count = sk_get(n, s, S_COUNT);
-    if slot < RXQ && count < RXQ {
-      let at = (s * RXQ + slot) * UDP_MAX;
-      bcopy(&mut n.dq, at, buf, 0, size);
-      bset(&mut n.dq, at, cast[u8](ICMP6_ECHO_REPLY));
-      dm_set(&mut n, s, slot, 0, size);
-      dm_set(&mut n, s, slot, 1, ip);
-      dm_set(&mut n, s, slot, 2, 64);
-      sk_set(&mut n, s, S_COUNT, count + 1);
-    }
-    s = s + 1;
-  }
-  return size;
-}
-
-/// Tells the sender of the UDP datagram in the frame (plen bytes of UDP at
-/// 54, from shi:slo at MAC smac) that nothing listens on its port: an
-/// ICMPv6 destination unreachable (code 4) carrying the start of it.
-fn udp6_refuse(n: &mut Net, plen: u64, shi: u64, slo: u64, smac: u64)
+/// A neighbour message (checked, from this link) of plen bytes at 54, from
+/// shi:slo at MAC smac.
+fn nd_in(n: &mut Net, plen: u64, shi: u64, slo: u64, smac: u64)
   requires net_ok(n) && 8 <= plen && 54 + plen <= FRAME_MAX && smac < MAC_LIMIT
   ensures net_ok(n)
 {
-  let inv = smaller(40 + plen, 128);
-  bset(&mut n.out, 54, 1);            // destination unreachable
-  bset(&mut n.out, 55, 4);            // port unreachable
-  put32(&mut n.out, 56, 0);
-  put32(&mut n.out, 58, 0);
-  bcopy(&mut n.out, 62, n.pkt, 14, inv);
-  v6_header(&mut n, smac, NH_ICMP6, 8 + inv, be64(n.pkt, 38), be64(n.pkt, 46), shi, slo, 64);
-  net_send(&mut n, 62 + inv);
-}
-
-/// An ICMPv6 message (checked) of plen bytes at 54, from shi:slo at MAC
-/// smac.
-fn icmp6_in(n: &mut Net, plen: u64, shi: u64, slo: u64, smac: u64)
-  requires net_ok(n) && 4 <= plen && 54 + plen <= FRAME_MAX && smac < MAC_LIMIT
-  ensures net_ok(n)
-{
   let kind = cast[u64](bget(n.pkt, 54));
-  let hops = cast[u64](bget(n.pkt, 21));
-  let code = cast[u64](bget(n.pkt, 55));
-  if kind == ICMP6_ECHO && plen >= 8 && v6_mine(n, be64(n.pkt, 38), be64(n.pkt, 46)) {
-    net_copy(&mut n, 54 + plen);
-    bset(&mut n.out, 54, cast[u8](ICMP6_ECHO_REPLY));
-    v6_header(&mut n, smac, NH_ICMP6, plen, be64(n.pkt, 38), n.iid, shi, slo, 64);
-    net_send(&mut n, 54 + plen);
-  } else if kind == ICMP6_NS && plen >= 24 && hops == 255 && code == 0 {
-    let thi = be64(n.pkt, 62);
-    let tlo = be64(n.pkt, 70);
-    if v6_mine(n, thi, tlo) && shi != 0 {
-      if v6_onlink(n, shi) {
-        v6_token(&mut n, shi, slo, smac);   // it will want an answer back
-      }
-      na_send(&mut n, smac, shi, slo, thi, tlo, true);
-    } else if v6_mine(n, thi, tlo) && be64(n.pkt, 38) == MC_HI && be64(n.pkt, 46) == SNM_LO + n.iid % TWO24 && plen == 24 {
-      // Duplicate address detection by another node (RFC 4861 7.2.4): the
-      // solicitation has no source address and no source link-layer option.
-      // Say so to every node, with the Solicited flag clear.
-      na_send(&mut n, 0x333300000001, MC_HI, 1, thi, tlo, false);
+  if kind == ICMP6_RA {
+    if plen >= 16 && v6_ll(shi) {
+      ra_in(&mut n, plen, shi, slo, smac);
     }
-  } else if kind == ICMP6_NA && plen >= 24 && hops == 255 && code == 0 {
-    let thi = be64(n.pkt, 62);
-    let tlo = be64(n.pkt, 70);
-    let i = v6_find(n, thi, tlo);
-    if i < V6N {
-      v6_token(&mut n, thi, tlo, smac);
-      let tok = V6_BASE + i;
-      v6_release(&mut n, tok);
-    }
-  } else if kind == ICMP6_RA && plen >= 16 && hops == 255 && shi == LL_HI && code == 0 {
-    ra_in(&mut n, plen, smac, slo);
-  } else if (kind == ICMP6_ECHO_REPLY || (1 <= kind && kind <= 4)) && plen >= 8 && v6_mine(n, be64(n.pkt, 38), be64(n.pkt, 46))
-    && shi / TWO48 != 0xFF02 {
-    // An echo reply, or an error report: for the raw ICMPv6 sockets (ping6).
-    let tok = v6_token(&mut n, shi, slo, smac);
-    raw6_deliver(&mut n, smaller(plen, UDP_MAX), tok, hops);
+    return;
   }
-}
-
-/// A neighbor advertisement for our address thi:tlo, solicited by dhi:dlo.
-/// A neighbor advertisement gave token tok's MAC: the frames held for it
-/// go out, oldest first, and the others move down to stay in order (as
-/// held_release does for ARP).
-fn v6_release(n: &mut Net, tok: u64)
-  requires net_ok(n)
-  ensures net_ok(n)
-{
-  let mut kept = 0;
-  let mut i = 0;
-  let count = n.held_n;
-  while i < count && i < n.held_n
-    invariant kept <= i && i <= count && net_ok(n)
-  {
-    let l = get(n.held_len, i);
-    let hop = get(n.held_hop, i);
-    if l <= FRAME_MAX {
-      if hop == tok {
-        bcopy(&mut n.out, 0, n.held, i * RX_BUF, l);
-        v6_out(&mut n, l);
-      } else if kept < i {
-        bcopy(&mut n.out, 0, n.held, i * RX_BUF, l);
-        bcopy(&mut n.held, kept * RX_BUF, n.out, 0, l);
-        n.held_len = set(n.held_len, kept, l);
-        n.held_hop = set(n.held_hop, kept, hop);
-        kept = kept + 1;
+  if plen < 24 {
+    return;
+  }
+  let thi = be64(n.pkt, 62);
+  let tlo = be64(n.pkt, 70);
+  if kind == ICMP6_REDIRECT {
+    if plen >= 40 && v6_ll(shi) {
+      redirect_in(&mut n, plen, shi, slo, thi, tlo);
+    }
+    return;
+  }
+  if v6_mc(thi) {
+    return;
+  }
+  let v = v6_row(n, thi, tlo, v6_zone(thi, IF_ETH));
+  let mut own = A6N;
+  if v < V6N {
+    own = a6_find(n, IF_ETH, vw(n, v, V_TOK));
+  }
+  if own < A6N && aw(n, own, A_FLAGS) / A6_DUP % 2 == 1 {
+    return;                           // not ours after all
+  }
+  if kind == ICMP6_NS {
+    if own >= A6N {
+      return;
+    }
+    if shi == 0 && slo == 0 {
+      if aw(n, own, A_DAD) != 0 {
+        a6_dup(&mut n, own);          // both of us are just taking it: neither may
       } else {
-        kept = kept + 1;
+        // Duplicate address detection by another node (RFC 4861 7.2.4): say
+        // so to every node, with the Solicited flag clear.
+        na_send(&mut n, mc_mac(1), MC_HI, 1, thi, tlo, false);
       }
+      return;
     }
-    i = i + 1;
+    // It will want an answer back: learn where it is.
+    let mac = nd_mac(n, 78, plen, 1, smac);
+    neigh_heard(&mut n, shi, slo, mac);
+    na_send(&mut n, mac, shi, slo, thi, tlo, true);
+    return;
   }
-  if kept <= n.held_n {
-    n.held_n = kept;
+  // A neighbour advertisement.
+  if own < A6N {
+    if aw(n, own, A_DAD) != 0 {
+      a6_dup(&mut n, own);
+    }
+    return;
   }
+  if v >= V6N {
+    return;                           // nobody asked
+  }
+  let flags = cast[u64](bget(n.pkt, 58));
+  let mac = nd_mac(n, 78, plen, 2, smac);
+  let old = vw(n, v, V_MAC);
+  if old != 0 && old != mac && flags / 32 % 2 == 0 {
+    return;                           // another node answers, and does not claim to know better
+  }
+  if old == 0 && vw(n, v, V_ASKN) == 0 {
+    return;
+  }
+  vset(&mut n, v, V_MAC, mac);
+  if flags / 64 % 2 == 1 {
+    vset(&mut n, v, V_CONF, n.now);   // the answer to our question: it can hear us
+    vset(&mut n, v, V_ASKN, 0);
+  } else if old != mac {
+    vset(&mut n, v, V_CONF, 0);
+    vset(&mut n, v, V_ASKN, 0);
+  }
+  if flags / 128 == 0 {
+    routers_drop(&mut n, vw(n, v, V_TOK));   // it is no router any more (RFC 4861 7.2.5)
+  }
+  v6_release(&mut n, vw(n, v, V_TOK));
 }
 
-fn na_send(n: &mut Net, mac: u64, dhi: u64, dlo: u64, thi: u64, tlo: u64, solicited: bool)
+/// Neighbour hi:lo spoke to us from `mac`: that is where it is, though
+/// whether it hears us is not known.
+fn neigh_heard(n: &mut Net, hi: u64, lo: u64, mac: u64)
   requires net_ok(n) && mac < MAC_LIMIT
   ensures net_ok(n)
 {
-  bset(&mut n.out, 54, cast[u8](ICMP6_NA));
-  bset(&mut n.out, 55, 0);
-  put32(&mut n.out, 56, 0);
-  if solicited {
-    put32(&mut n.out, 58, 0x60000000);  // solicited, override
-  } else {
-    put32(&mut n.out, 58, 0x20000000);  // override
+  let tok = v6_token(&mut n, hi, lo, v6_zone(hi, IF_ETH));
+  let v = tok_row(n, tok);
+  if v >= V6N || mac == 0 {
+    return;
   }
-  put64(&mut n.out, 62, thi);
-  put64(&mut n.out, 70, tlo);
-  bset(&mut n.out, 78, 2);            // option: our link-layer address
-  bset(&mut n.out, 79, 1);
-  put48(&mut n.out, 80, card_mac(n.dev));
-  v6_header(&mut n, mac, NH_ICMP6, 32, thi, tlo, dhi, dlo, 255);
-  net_send(&mut n, 86);
+  if vw(n, v, V_MAC) != mac {
+    vset(&mut n, v, V_MAC, mac);
+    vset(&mut n, v, V_CONF, 0);
+    vset(&mut n, v, V_ASKN, 0);
+    v6_release(&mut n, tok);
+  }
 }
 
-/// A router advertisement (plen bytes at 54) from MAC smac: the router is
-/// where frames off the link go, and a prefix information option of
-/// length 64 with the autonomous flag gives our global address.
-fn ra_in(n: &mut Net, plen: u64, smac: u64, slo: u64)
+/// Another node has the address of row r: it is not used, and listeners are
+/// told.
+fn a6_dup(n: &mut Net, r: u64)
+  requires net_ok(n) && r < A6N
+  ensures net_ok(n)
+{
+  aset(&mut n, r, A_DAD, 0);
+  aset(&mut n, r, A_FLAGS, aw(n, r, A_FLAGS) / 2 * 2 + A6_DUP);
+  rt_event_x(&mut n, IF_ETH, RTNLGRP_IPV6_IFADDR_BIT, RTM_NEWADDR, 4, r, 0, 0);
+}
+
+/// The default routes a router's advertisements gave through token gw go.
+fn routers_drop(n: &mut Net, gw: u64)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  let mut r = 0;
+  while r < R6N && r < n.r6_n
+    invariant r <= R6N && net_ok(n)
+  {
+    if r6w(n, r, R_NS) != 0 && r6w(n, r, R_GW) == gw && r6w(n, r, R_PROTO) == RTPROT_RA {
+      r6_del(&mut n, r);
+    }
+    r = r + 1;
+  }
+}
+
+/// A router (shi:slo) says there is a better first hop to an address: the
+/// neighbour thi:tlo (the address itself, if it is on the link). Taken only
+/// from the router we do use for it (RFC 4861 8.1).
+fn redirect_in(n: &mut Net, plen: u64, shi: u64, slo: u64, thi: u64, tlo: u64)
+  requires net_ok(n) && 40 <= plen && 54 + plen <= FRAME_MAX
+  ensures net_ok(n)
+{
+  let dhi = be64(n.pkt, 78);
+  let dlo = be64(n.pkt, 86);
+  if v6_mc(dhi) || v6_ll(dhi) || (dhi == 0 && dlo <= 1) {
+    return;
+  }
+  let r = r6_sel(n, 0, dhi, dlo);
+  let from = v6_row(n, shi, slo, v6_zone(shi, IF_ETH));
+  if r >= R6N || from >= V6N || r6w(n, r, R_IF) != IF_ETH || r6w(n, r, R_GW) != vw(n, from, V_TOK) {
+    return;
+  }
+  let until = ticks_on(n.now, PMTU_TICKS);
+  if thi == dhi && tlo == dlo {
+    r6_add(&mut n, IF_ETH, dhi, dlo, 128, 0, R6_PRIO_LINK, RTPROT_REDIRECT, until);
+    return;
+  }
+  if !v6_ll(thi) {
+    return;
+  }
+  let gw = v6_token(&mut n, thi, tlo, IF_ETH + 1);
+  if gw != NO_SOCK && !v6_own(n, 0, gw) {
+    r6_add(&mut n, IF_ETH, dhi, dlo, 128, gw, R6_PRIO_LINK, RTPROT_REDIRECT, until);
+  }
+}
+
+/// A route through router gw as an advertisement gives it: until `secs`
+/// seconds from now, or with 0 no longer. pref: its two preference bits
+/// (RFC 4191 2.1).
+fn ra_route(n: &mut Net, hi: u64, lo: u64, plen: u64, gw: u64, secs: u64, pref: u64)
+  requires net_ok(n) && plen <= 128 && secs <= IP_MAX
+  ensures net_ok(n)
+{
+  let have = r6_find(n, IF_ETH, hi, lo, plen, gw, R6_PRIO_RA);
+  if secs == 0 {
+    if have < R6N && r6w(n, have, R_PROTO) == RTPROT_RA {
+      r6_del(&mut n, have);
+    }
+    return;
+  }
+  if pref == 2 {
+    return;                           // reserved
+  }
+  r6_add(&mut n, IF_ETH, hi, lo, plen, gw, R6_PRIO_RA, RTPROT_RA, dhcp_at(n.now, secs));
+  let r = r6_find(n, IF_ETH, hi, lo, plen, gw, R6_PRIO_RA);
+  if r < R6N {
+    let mut p = 1;
+    if pref == 1 {
+      p = 0;
+    } else if pref == 3 {
+      p = 2;
+    }
+    r6set(&mut n, r, R_PREF, p);
+  }
+}
+
+/// A router advertisement (plen bytes at 54) of router shi:slo at MAC smac.
+fn ra_in(n: &mut Net, plen: u64, shi: u64, slo: u64, smac: u64)
   requires net_ok(n) && 16 <= plen && 54 + plen <= FRAME_MAX && smac < MAC_LIMIT
   ensures net_ok(n)
 {
-  if be16(n.pkt, 60) != 0 {
-    n.rtr_mac = smac;                 // a router lifetime: a default router
-    n.rtr_lo = slo;
-  } else if n.rtr_mac == smac && n.rtr_lo == slo {
-    n.rtr_mac = 0;                    // lifetime 0: it is no default router any more (RFC 4861 6.3.4)
-    n.rtr_lo = 0;
+  let gw = v6_token(&mut n, shi, slo, IF_ETH + 1);
+  if gw == NO_SOCK || v6_own(n, 0, gw) {
+    return;
+  }
+  let mac = nd_mac(n, 70, plen, 1, smac);
+  neigh_heard(&mut n, shi, slo, mac);
+  let secs = be16(n.pkt, 60);
+  let pref = cast[u64](bget(n.pkt, 59)) / 8 % 4;
+  ra_route(&mut n, 0, 0, 0, gw, secs, pref);
+  if secs != 0 {
+    n.rs_n = RS_TRIES;                // a router is there: no more need to ask
   }
   let end = 54 + plen;
   let mut o = 70;
   while o + 8 <= end
-    invariant 70 <= o && o <= end && end <= FRAME_MAX && net_ok(n)
+    invariant 70 <= o && o <= end && end <= FRAME_MAX && net_ok(n) && gw <= IP_MAX
   {
     let kind = cast[u64](bget(n.pkt, o));
     let l = 8 * cast[u64](bget(n.pkt, o + 1));
     if l == 0 || o + l > end {
       return;
     }
-    if kind == 3 && l == 32 && cast[u64](bget(n.pkt, o + 2)) == 64 && (cast[u64](bget(n.pkt, o + 3)) / 64) % 2 == 1 {
-      let p = be64(n.pkt, o + 16);
-      if p / TWO48 / 64 != 0xFE80 / 64 && p / TWO48 / 256 != 0xFF {
-        n.pfx = p;
+    if kind == 3 && l == 32 {
+      ra_prefix(&mut n, o);
+    } else if kind == 5 {
+      let m = be32(n.pkt, o + 4);
+      if MTU6_MIN <= m && m <= 1500 {
+        n.mtu6 = m;
       }
-    }
-    if kind == 25 && l >= 24 && cast[u64](bget(n.pkt, o + 4)) + cast[u64](bget(n.pkt, o + 5)) + cast[u64](bget(n.pkt, o + 6)) + cast[u64](bget(n.pkt, o + 7)) != 0 {
-      // Recursive DNS server (RFC 8106): the first address, if its lifetime is not 0.
-      let dhi = be64(n.pkt, o + 8);
-      let dlo = be64(n.pkt, o + 16);
-      if (dhi != n.dns6_hi || dlo != n.dns6_lo) && (dhi != 0 || dlo != 0) {
-        n.dns6_hi = dhi;
-        n.dns6_lo = dlo;
-        n.dns_new = true;
+    } else if kind == 24 {
+      // A more specific route (RFC 4191 2.3).
+      let k = cast[u64](bget(n.pkt, o + 2));
+      if k <= 128 && 8 + (k + 63) / 64 * 8 <= l {
+        let mut hi = 0;
+        let mut lo = 0;
+        if l >= 16 {
+          hi = be64(n.pkt, o + 8);
+        }
+        if l >= 24 {
+          lo = be64(n.pkt, o + 16);
+        }
+        let life = be32(n.pkt, o + 4);
+        if !v6_ll(hi) && !v6_mc(hi) {
+          ra_route(&mut n, pfx_hi(hi, k), pfx_lo(lo, k), k, gw, life, cast[u64](bget(n.pkt, o + 3)) / 8 % 4);
+        }
+      }
+    } else if kind == 25 && l >= 24 {
+      // Recursive DNS server (RFC 8106): the first address, for its lifetime.
+      let hi = be64(n.pkt, o + 8);
+      let lo = be64(n.pkt, o + 16);
+      let life = be32(n.pkt, o + 4);
+      let same = hi == n.dns6_hi && lo == n.dns6_lo;
+      if life == 0 {
+        if same && (hi != 0 || lo != 0) {
+          dns6_set(&mut n, 0, 0, FOREVER_TICKS);
+        }
+      } else if (hi != 0 || lo != 0) && !v6_mc(hi) && (same || (n.dns6_hi == 0 && n.dns6_lo == 0) || n.now >= n.dns6_until) {
+        dns6_set(&mut n, hi, lo, dhcp_at(n.now, life));
       }
     }
     o = o + l;
   }
 }
 
-/// The timer side: router solicitations until a router answers.
+/// The name server routers give is hi:lo until a tick (0: none); if that is
+/// news, /etc/resolv.conf is due to be written.
+fn dns6_set(n: &mut Net, hi: u64, lo: u64, until: u64)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  if hi != n.dns6_hi || lo != n.dns6_lo {
+    n.dns6_hi = hi;
+    n.dns6_lo = lo;
+    n.dns_new = true;
+  }
+  n.dns6_until = until;
+  v6_wake(&mut n, until);
+}
+
+/// The prefix information option at o: whether its addresses are on the
+/// link, and whether to make one of our own from it (RFC 4862 5.5.3), for
+/// how long. An address is not cut to less than two hours by one message
+/// that anybody on the link may have sent.
+fn ra_prefix(n: &mut Net, o: u64)
+  requires net_ok(n) && o + 32 <= FRAME_MAX
+  ensures net_ok(n)
+{
+  let plen = cast[u64](bget(n.pkt, o + 2));
+  let flags = cast[u64](bget(n.pkt, o + 3));
+  let valid = be32(n.pkt, o + 4);
+  let pref = be32(n.pkt, o + 8);
+  let hi = be64(n.pkt, o + 16);
+  let lo = be64(n.pkt, o + 24);
+  if plen > 128 || v6_ll(hi) || v6_mc(hi) || pref > valid || (hi == 0 && plen < 128) {
+    return;
+  }
+  if flags / 128 == 1 {
+    let phi = pfx_hi(hi, plen);
+    let plo = pfx_lo(lo, plen);
+    if valid != 0 {
+      r6_add(&mut n, IF_ETH, phi, plo, plen, 0, R6_PRIO_LINK, RTPROT_KERNEL, dhcp_at(n.now, valid));
+    } else {
+      let w = r6_find(n, IF_ETH, phi, plo, plen, 0, R6_PRIO_LINK);
+      if w < R6N {
+        r6_del(&mut n, w);
+      }
+    }
+  }
+  if flags / 64 % 2 == 0 || plen != 64 {
+    return;
+  }
+  let v = v6_row(n, hi, n.iid, 0);
+  let mut r = A6N;
+  if v < V6N {
+    r = a6_find(n, IF_ETH, vw(n, v, V_TOK));
+  }
+  let until = dhcp_at(n.now, valid);
+  let fresh = dhcp_at(n.now, pref);
+  if r >= A6N {
+    if valid != 0 {
+      a6_add(&mut n, IF_ETH, hi, n.iid, 64, A6_NOPFX + A6_AUTO, until, fresh);
+    }
+    return;
+  }
+  if aw(n, r, A_FLAGS) / A6_AUTO % 2 == 0 {
+    return;                           // put in by hand: not the routers' to change
+  }
+  aset(&mut n, r, A_PREF, fresh);
+  let was = aw(n, r, A_VALID);
+  let two = ticks_on(n.now, TWO_HOURS);
+  if until > two || until > was {
+    aset(&mut n, r, A_VALID, until);
+    v6_wake(&mut n, until);
+  } else if was > two {
+    aset(&mut n, r, A_VALID, two);
+    v6_wake(&mut n, two);
+  }
+}
+
+// ---------------------------------------------------------------- timers
+
+/// The timer side, at n.now: solicits routers until one answers, asks
+/// neighbours again or gives them up, ends the search for another node with
+/// an address of ours, reports groups, and drops what has expired. n.v6_due
+/// says when there is something to do; it is worked out anew here.
 fn v6_tick(n: &mut Net, now: u64)
   requires net_ok(n)
   ensures net_ok(n)
 {
-  if n.pfx != 0 || n.rs_n >= RS_TRIES || now < n.rs_until || !card_live(n.dev) {
+  if now < n.v6_due || !card_live(n.dev) {
     return;
   }
-  n.rs_n = n.rs_n + 1;
-  n.rs_until = now;
-  if now <= 18446744073709551615 - RS_WAIT {
-    n.rs_until = now + RS_WAIT;
+  n.v6_due = FOREVER_TICKS;
+  if n.rs_n < RS_TRIES {
+    if now >= n.rs_until {
+      n.rs_n = n.rs_n + 1;
+      n.rs_until = ticks_on(now, RS_WAIT);
+      rs_send(&mut n);
+    }
+    v6_wake(&mut n, n.rs_until);
   }
-  rs_send(&mut n);
+  if n.mld_n > 0 {
+    if now >= n.mld_at {
+      n.mld_n = n.mld_n - 1;
+      n.mld_at = ticks_on(now, ND_WAIT);
+      mld_send(&mut n);
+    }
+    if n.mld_n > 0 {
+      v6_wake(&mut n, n.mld_at);
+    }
+  }
+  if n.dns6_hi != 0 || n.dns6_lo != 0 {
+    if now >= n.dns6_until {
+      dns6_set(&mut n, 0, 0, FOREVER_TICKS);
+    }
+    v6_wake(&mut n, n.dns6_until);
+  }
+  let mut r = 0;
+  while r < A6N && r < n.a6_n
+    invariant r <= A6N && net_ok(n)
+  {
+    if aw(n, r, A_IF) != 0 {
+      let dad = aw(n, r, A_DAD);
+      if dad != 0 && now >= dad {
+        aset(&mut n, r, A_DAD, 0);    // nobody spoke up: it is ours
+      } else if dad != 0 {
+        v6_wake(&mut n, dad);
+      }
+      if now >= aw(n, r, A_VALID) {
+        a6_del(&mut n, r);
+      } else {
+        v6_wake(&mut n, aw(n, r, A_VALID));
+      }
+    }
+    r = r + 1;
+  }
+  let mut w = 0;
+  while w < R6N && w < n.r6_n
+    invariant w <= R6N && net_ok(n)
+  {
+    if r6w(n, w, R_NS) != 0 {
+      if now >= r6w(n, w, R_UNTIL) {
+        if r6w(n, w, R_PLEN) == 0 {
+          n.rs_n = 0;                 // a router fell silent: ask for another
+          n.rs_until = now;
+          v6_wake(&mut n, now);
+        }
+        r6_del(&mut n, w);
+      } else {
+        v6_wake(&mut n, r6w(n, w, R_UNTIL));
+      }
+    }
+    w = w + 1;
+  }
+  let mut i = 0;
+  while i < V6N && i < v6_cap(n)
+    invariant i <= V6N && net_ok(n)
+  {
+    let asked = vw(n, i, V_ASKN);
+    if asked != 0 && asked != ND_LOST {
+      if now < vw(n, i, V_ASKAT) {
+        v6_wake(&mut n, vw(n, i, V_ASKAT));
+      } else if asked >= ND_TRIES {
+        neigh_lost(&mut n, i);
+      } else {
+        let at = ticks_on(now, ND_WAIT);
+        vset(&mut n, i, V_ASKN, asked + 1);
+        vset(&mut n, i, V_ASKAT, at);
+        v6_wake(&mut n, at);
+        // The last question of a neighbour we knew goes to its group again:
+        // it may have a new MAC.
+        let mut mac = vw(n, i, V_MAC) % MAC_LIMIT;
+        if asked + 1 >= ND_TRIES {
+          mac = 0;
+        }
+        ns_send(&mut n, vw(n, i, V_HI), vw(n, i, V_LO), mac, false);
+      }
+    }
+    i = i + 1;
+  }
+}
+
+// ---------------------------------------------------------------- ICMPv6 of the network layer
+
+/// An ICMPv6 message for us in the frame in pkt (total: the length from its
+/// IP header on), between tokens.
+fn icmp6_in(n: &mut Net, total: u64)
+  requires net_ok(n) && 28 <= total && total <= FRAME_MAX - 14
+  ensures net_ok(n)
+{
+  let kind = cast[u64](bget(n.pkt, 34));
+  let src = be32(n.pkt, 26);
+  if !is_v6tok(src) {
+    return;
+  }
+  if kind == ICMP6_ECHO {
+    let me = reply_ip(n);
+    if me != 0 {
+      net_copy(&mut n, 14 + total);
+      eth_header(&mut n, 0, ETH_IP);
+      ip_header_from(&mut n, total, IP_ICMP6, me, src);
+      bset(&mut n.out, 34, cast[u8](ICMP6_ECHO_REPLY));
+      put16(&mut n.out, 36, 0);
+      reply_send(&mut n, src, 14 + total);
+    }
+  } else if 1 <= kind && kind <= 4 {
+    err6_in(&mut n, total, kind, cast[u64](bget(n.pkt, 35)));
+  }
+  raw6_deliver(&mut n, total);
+}
+
+/// The errno (101, 111, 113 or 13) for ICMPv6 error kind, code (RFC 4443 3;
+/// what Linux gives).
+fn err6_no(kind: u64, code: u64) -> u64 {
+  if kind == ICMP6_UNREACH {
+    if code == 0 {
+      return 101;                     // no route: ENETUNREACH
+    }
+    if code == 4 {
+      return 111;                     // the port: ECONNREFUSED
+    }
+    if code == 1 || code == 5 || code == 6 {
+      return 13;                      // a policy: EACCES
+    }
+  }
+  return 113;                         // EHOSTUNREACH
+}
+
+/// An ICMPv6 error (1 to 4) about a packet of ours, which it quotes from 42
+/// on. It must be one we could have sent: from an address of ours, on a TCP
+/// connection with the sequence number of data that is out, or from a UDP
+/// socket that is there (RFC 5927).
+fn err6_in(n: &mut Net, total: u64, kind: u64, code: u64)
+  requires net_ok(n) && 28 <= total && total <= FRAME_MAX - 14 && code <= 255
+  ensures net_ok(n)
+{
+  let end = 14 + total;
+  if end < 90 || n.in_if >= IFN {
+    return;
+  }
+  let mut nh = cast[u64](bget(n.pkt, 48));
+  let mut l4 = 82;
+  if nh == NH_FRAG {
+    nh = cast[u64](bget(n.pkt, 82));
+    if end < 98 || be16(n.pkt, 84) / 8 != 0 {
+      return;                         // only the first fragment has the ports
+    }
+    l4 = 90;
+  }
+  let shi = be64(n.pkt, 50);
+  let dhi = be64(n.pkt, 66);
+  let s = v6_row(n, shi, be64(n.pkt, 58), v6_zone(shi, n.in_if));
+  let d = v6_row(n, dhi, be64(n.pkt, 74), v6_zone(dhi, n.in_if));
+  if s >= V6N || d >= V6N {
+    return;
+  }
+  let me = vw(n, s, V_TOK);
+  let to = vw(n, d, V_TOK);
+  if !is_v6tok(to) || !v6_own(n, n.ns, me) {
+    return;
+  }
+  let sport = be16(n.pkt, l4);
+  let dport = be16(n.pkt, l4 + 2);
+  let mtu = be32(n.pkt, 38);
+  if nh == NH_TCP {
+    let t = tcb_find(n, sport, me, to, dport);
+    if t >= TCBS {
+      return;
+    }
+    let seq = be32(n.pkt, l4 + 4);
+    if tw(n, t, W_STATE) == T_SYN_SENT {
+      if kind != ICMP6_TOO_BIG && seq == twb(n, t, W_ISS, SEQ_MOD) {
+        tcb_fail(&mut n, t, err6_no(kind, code));
+      }
+    } else if kind == ICMP6_TOO_BIG && tcp_is_out(n, t, seq) && pmtu_note(&mut n, d, mtu) {
+      tcp_shrink(&mut n, t, path_mtu6(n, to) - IP6_HDR - 20);
+    }
+    return;
+  }
+  if nh == NH_UDP {
+    let k = sock_for(n, me, sport, to, dport);
+    if k >= SOCKS {
+      return;
+    }
+    if kind == ICMP6_TOO_BIG {
+      pmtu_note(&mut n, d, mtu);
+    } else if kind == ICMP6_UNREACH && (code == 1 || code >= 4) {
+      let mut c = 13;                 // as the ICMP code: prohibited ...
+      if code == 4 {
+        c = 3;                        // ... or the port
+      }
+      sk_set(&mut n, k, S_ERR, 1 + 16 * (to * 65536 + dport) + c);
+      sk_bump(&mut n, k);
+    }
+    return;
+  }
+  if nh == NH_ICMP6 && kind == ICMP6_TOO_BIG && raw6_any(n) {
+    pmtu_note(&mut n, d, mtu);
+  }
+}
+
+/// A router says that packets to the address of row i may have at most mtu
+/// bytes: noted for a while, if it is less than what was thought (and at
+/// least the least there is). False if it is no news.
+fn pmtu_note(n: &mut Net, i: u64, mtu: u64) -> bool
+  requires net_ok(n) && i < V6N
+  ensures net_ok(n)
+{
+  let mut m = mtu;
+  if m < MTU6_MIN {
+    m = MTU6_MIN;
+  }
+  if m >= path_mtu6(n, vw(n, i, V_TOK)) || n.now > 1099511627776 {
+    return false;
+  }
+  vset(&mut n, i, V_MTU, m % 65536 + 65536 * (n.now + PMTU_TICKS));
+  return true;
+}
+
+/// Tells the sender of the packet in pkt (between tokens) that it could not
+/// be delivered: ICMPv6 error kind, code with parameter arg (the MTU), and as
+/// much of the packet as fits in the least MTU. None is sent about an error,
+/// or about a packet to a group (but too big), and only ICMP_RATE a second.
+fn icmp6_error(n: &mut Net, kind: u64, code: u64, arg: u64)
+  requires net_ok(n) && kind <= 255 && code <= 255 && arg <= IP_MAX
+  ensures net_ok(n)
+{
+  let src = be32(n.pkt, 26);
+  let dst = be32(n.pkt, 30);
+  let total = be16(n.pkt, 16);
+  let nh = cast[u64](bget(n.pkt, 23));
+  if tok_row(n, src) >= V6N || tok_row(n, dst) >= V6N || total < 28 || 14 + total > FRAME_MAX {
+    return;
+  }
+  if (nh == NH_ICMP6 && bget(n.pkt, 34) < 128) || (v6_mc(tok_half(n, dst, 0)) && kind != ICMP6_TOO_BIG) {
+    return;
+  }
+  let me = reply_ip(n);
+  if me == 0 || !icmp_may(&mut n) {
+    return;
+  }
+  let plen = total - 20;
+  let l = smaller(plen, MTU6_MIN - 2 * IP6_HDR - 8);
+  eth_header(&mut n, 0, ETH_IP);
+  ip_header_from(&mut n, 20 + 8 + IP6_HDR + l, IP_ICMP6, me, src);
+  bset(&mut n.out, 34, cast[u8](kind));
+  bset(&mut n.out, 35, cast[u8](code));
+  put16(&mut n.out, 36, 0);
+  put32(&mut n.out, 38, arg);
+  put32(&mut n.out, 42, 0x60000000);
+  put16(&mut n.out, 46, plen);
+  bset(&mut n.out, 48, cast[u8](nh));
+  bset(&mut n.out, 49, bget(n.pkt, 22));
+  put64(&mut n.out, 50, tok_half(n, src, 0));
+  put64(&mut n.out, 58, tok_half(n, src, 1));
+  put64(&mut n.out, 66, tok_half(n, dst, 0));
+  put64(&mut n.out, 74, tok_half(n, dst, 1));
+  bcopy(&mut n.out, 82, n.pkt, 34, l);
+  reply_send(&mut n, src, 82 + l);
+}
+
+// ---------------------------------------------------------------- raw sockets
+
+/// Does raw ICMPv6 socket s want messages of type kind (ICMP6_FILTER)? The
+/// types nothing is said about are wanted.
+fn raw6_wants(n: &Net, s: u64, kind: u64) -> bool
+  requires net_ok(n) && s < SOCKS
+{
+  if kind < 64 {
+    return (sk_get(n, s, S_F6A) >> kind) % 2 == 0;
+  }
+  if 128 <= kind && kind < 192 {
+    return (sk_get(n, s, S_F6B) >> (kind - 128)) % 2 == 0;
+  }
+  return true;
+}
+
+/// Queues the ICMPv6 message in pkt (total: the length from the IP header
+/// on) on every raw ICMPv6 socket of namespace n.ns that wants it, without
+/// the IP header (as Linux does).
+fn raw6_deliver(n: &mut Net, total: u64)
+  requires net_ok(n) && 28 <= total && total <= FRAME_MAX - 14
+  ensures net_ok(n)
+{
+  let plen = smaller(total - 20, UDP_MAX);
+  let kind = cast[u64](bget(n.pkt, 34));
+  let hops = cast[u64](bget(n.pkt, 22));
+  let src = be32(n.pkt, 26);
+  let mut s = 0;
+  while s < SOCKS
+    invariant s <= SOCKS && net_ok(n) && plen <= UDP_MAX
+  {
+    let count = sk_get(n, s, S_COUNT);
+    if sk_get(n, s, S_OPEN) == 1 && sk_get(n, s, S_PORT) == RAW_ICMP6 && sk_get(n, s, S_NS) == n.ns && count < RXQ && udp_slot_ok(n, s)
+      && (sk_get(n, s, S_LIP) == 0 || sk_get(n, s, S_LIP) == be32(n.pkt, 30)) && raw6_wants(n, s, kind) {
+      let slot = (sk_get(n, s, S_HEAD) % RXQ + count) % RXQ;
+      bcopy(&mut n.dq, (s * RXQ + slot) * UDP_MAX, n.pkt, 34, plen);
+      dm_set(&mut n, s, slot, 0, plen);
+      dm_set(&mut n, s, slot, 1, src);
+      dm_set(&mut n, s, slot, 2, hops);   // the "port" of a raw message: its hop limit
+      sk_set(&mut n, s, S_COUNT, count + 1);
+      sk_bump(&mut n, s);
+    }
+    s = s + 1;
+  }
 }
 
 // ---------------------------------------------------------------- for sockets
 
-/// The token standing for IPv6 address hi:lo: our own addresses are our
-/// IPv4 address, others get a slot. NO_SOCK if there is no network.
-fn nic_v6_token(c: &mut Nic, hi: u64, lo: u64) -> u64
+/// The interface (slot) a link-scope address without a scope id means in
+/// namespace ns: the card, or the first one that is up. NO_IF if none.
+fn if_default(n: &Net, ns: u64) -> u64
+  requires net_ok(n)
+  ensures result == NO_IF || result < IFN
+{
+  let mut i = 1;
+  while i < IFN
+    invariant 1 <= i && i <= IFN
+  {
+    if iw(n, i, IF_NS) == ns && iw(n, i, IF_KIND) != IFK_LO && if_up(n, i) {
+      return i;
+    }
+    i = i + 1;
+  }
+  return NO_IF;
+}
+
+/// The token standing for IPv6 address hi:lo in namespace ns; scope is the
+/// index of the interface a link-scope address is on (0: unsaid). NO_SOCK
+/// if there is no network or no such interface.
+fn nic_v6_token(c: &mut Nic, ns: u64, hi: u64, lo: u64, scope: u64) -> u64
   requires nic_ok(c)
-  ensures nic_ok(c) && (result == NO_SOCK || result <= IP_MAX)
+  ensures nic_ok(c) && (result == NO_SOCK || (V6_BASE <= result && result < V6_BASE + V6_TOKS))
 {
   let mut r = NO_SOCK;
   match c {
     Nic::None => { c = Nic::None; },
     Nic::Up(mut n) => {
-      if v6_mine(n, hi, lo) {
-        if n.ip <= IP_MAX {
-          r = n.ip;
+      let mut zone = 0;
+      let mut ok = true;
+      if v6_ll(hi) || v6_mc(hi) {
+        let mut i = NO_IF;
+        if scope == 0 {
+          i = if_default(n, ns);
+        } else {
+          i = if_of_index(n, ns, scope);
         }
-      } else {
-        r = v6_token(&mut n, hi, lo, 0);
+        if i < IFN {
+          zone = i + 1;
+        } else {
+          ok = false;
+        }
+      }
+      if ok {
+        r = v6_token(&mut n, hi, lo, zone);
       }
       c = Nic::Up(n);
     },
@@ -708,61 +1541,177 @@ fn nic_v6_token(c: &mut Nic, hi: u64, lo: u64) -> u64
   return r;
 }
 
-/// Our IPv6 state, for /proc and netlink: `what` 0 is the advertised
-/// prefix (0: none yet), 1 our interface id, 2 the default router's
-/// interface id (0: no router), 3 whether there is an IPv6 interface (the
-/// card is up).
-fn nic_v6_state(c: &Nic, what: u64) -> u64
-  requires nic_ok(c)
-{
-  match c {
-    Nic::None => { return 0; },
-    Nic::Up(n) => {
-      if what == 0 {
-        return n.pfx;
-      }
-      if what == 1 {
-        return n.iid;
-      }
-      if what == 2 {
-        if n.rtr_mac != 0 {
-          return n.rtr_lo;
-        }
-        return 0;
-      }
-      if what == 5 {
-        return n.dns6_hi;
-      }
-      if what == 6 {
-        return n.dns6_lo;
-      }
-      if card_live(n.dev) {
-        return 1;
-      }
-      return 0;
-    },
-  }
-}
-
-/// Half `half` (0 high, 1 low) of the IPv6 address token `ip` stands for,
-/// or of our own address when `ip` is our IPv4 address and `half` is 2 or
-/// 3 (global if we have one, else link-local). 0 if none.
+/// Half `half` (0 high, 1 low) of the IPv6 address token `ip` stands for; 0
+/// if it stands for none.
 fn nic_v6_addr(c: &Nic, ip: u64, half: u64) -> u64
   requires nic_ok(c)
 {
   match c {
     Nic::None => { return 0; },
+    Nic::Up(n) => { return tok_half(n, ip, half); },
+  }
+}
+
+/// The index of the interface token ip's address is on, if it is a
+/// link-scope one, else 0.
+fn nic_v6_scope(c: &Nic, ip: u64) -> u64
+  requires nic_ok(c)
+  ensures result <= IFN
+{
+  match c {
+    Nic::None => { return 0; },
     Nic::Up(n) => {
-      if half >= 2 {
-        if half == 2 {
-          return v6_src_hi(n, 0);
-        }
-        return n.iid;
-      }
-      if !is_v6tok(ip) {
+      let z = tok_zone(n, ip);
+      if z == 0 || z > IFN {
         return 0;
       }
-      return get(n.v6, (ip - V6_BASE) * V6W + half % 2);
+      return if_index(n, z - 1);
+    },
+  }
+}
+
+/// The name server routers advertise: half `half` of its address (0: none).
+fn nic_dns6(c: &Nic, half: u64) -> u64
+  requires nic_ok(c)
+{
+  match c {
+    Nic::None => { return 0; },
+    Nic::Up(n) => {
+      if half == 0 {
+        return n.dns6_hi;
+      }
+      return n.dns6_lo;
+    },
+  }
+}
+
+/// Sets raw ICMPv6 socket s's ICMP6_FILTER: the types it does not want of 0
+/// to 63 (a) and of 128 to 191 (b).
+fn sock_filter6(c: &mut Nic, s: u64, a: u64, b: u64)
+  requires nic_ok(c)
+  ensures nic_ok(c)
+{
+  match c {
+    Nic::None => { c = Nic::None; },
+    Nic::Up(mut n) => {
+      if udp_is_open(n, s) {
+        sk_set(&mut n, s, S_F6A, a);
+        sk_set(&mut n, s, S_F6B, b);
+      }
+      c = Nic::Up(n);
+    },
+  }
+}
+
+/// Row r of our IPv6 addresses as /proc/net/if_inet6 shows it in namespace
+/// ns: field 0 is its interface's index (0: no such row there), 1 its prefix
+/// length, 2 its scope as Linux writes it (0x20 link, 0 global), 3 its
+/// flags, 4 and 5 the halves of the address, 6 the interface's slot.
+fn nic_a6_row(c: &Nic, ns: u64, r: u64, f: u64) -> u64
+  requires nic_ok(c)
+{
+  match c {
+    Nic::None => { return 0; },
+    Nic::Up(n) => {
+      if r >= A6N {
+        return 0;
+      }
+      let i = a6_if(n, r);
+      if i >= IFN || iw(n, i, IF_NS) != ns {
+        return 0;
+      }
+      let tok = aw(n, r, A_TOK);
+      if f == 0 {
+        return if_index(n, i);
+      }
+      if f == 1 {
+        return aw(n, r, A_PLEN) % 256;
+      }
+      if f == 2 {
+        if v6_ll(tok_half(n, tok, 0)) {
+          return 0x20;
+        }
+        return 0;
+      }
+      if f == 3 {
+        return a6_ifa_flags(n, r);
+      }
+      if f == 4 {
+        return tok_half(n, tok, 0);
+      }
+      if f == 5 {
+        return tok_half(n, tok, 1);
+      }
+      return i;
+    },
+  }
+}
+
+/// Linux's IFA_F_* flags for row r of our addresses.
+fn a6_ifa_flags(n: &Net, r: u64) -> u64
+  requires net_ok(n) && r < A6N
+  ensures result <= 255
+{
+  let mut f = 0;
+  if aw(n, r, A_FLAGS) / A6_DUP % 2 == 1 {
+    f = 0x08 + 0x40;                  // DADFAILED, TENTATIVE
+  } else if aw(n, r, A_DAD) != 0 {
+    f = 0x04;                         // OPTIMISTIC
+  }
+  if n.now >= aw(n, r, A_PREF) {
+    f = f + 0x20;                     // DEPRECATED
+  }
+  if aw(n, r, A_VALID) == FOREVER_TICKS {
+    f = f + 0x80;                     // PERMANENT
+  }
+  return f;
+}
+
+/// Row r of the IPv6 routes as /proc/net/ipv6_route shows it in namespace
+/// ns: field 0 is its interface's index (0: no such row there), 1 and 2 the
+/// halves of the prefix, 3 its length, 4 and 5 the halves of the gateway, 6
+/// the metric, 7 the interface's slot, 8 whether it is a router's.
+fn nic_r6_row(c: &Nic, ns: u64, r: u64, f: u64) -> u64
+  requires nic_ok(c)
+{
+  match c {
+    Nic::None => { return 0; },
+    Nic::Up(n) => {
+      if r >= R6N || r6w(n, r, R_NS) != ns % NNET + 1 {
+        return 0;
+      }
+      let i = r6w(n, r, R_IF);
+      if i >= IFN {
+        return 0;
+      }
+      if f == 0 {
+        return if_index(n, i);
+      }
+      if f == 1 {
+        return r6w(n, r, R_HI);
+      }
+      if f == 2 {
+        return r6w(n, r, R_LO);
+      }
+      if f == 3 {
+        return r6w(n, r, R_PLEN) % 256;
+      }
+      if f == 4 {
+        return tok_half(n, r6w(n, r, R_GW), 0);
+      }
+      if f == 5 {
+        return tok_half(n, r6w(n, r, R_GW), 1);
+      }
+      if f == 6 {
+        return r6w(n, r, R_PRIO) % 4294967296;
+      }
+      if f == 7 {
+        return i;
+      }
+      if r6w(n, r, R_PROTO) == RTPROT_RA {
+        return 1;
+      }
+      return 0;
     },
   }
 }

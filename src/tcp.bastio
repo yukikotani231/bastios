@@ -23,7 +23,6 @@ import "net.bastio";
 // TCBS and TCB_W are in net.bastio, which sizes the table; the buffers
 // (TCP_RING bytes each way) are rings of pages, in src/tcpbuf.bastio.
 
-const TCP_MSS_V6: u64 = 1440;         // ... and to an IPv6 peer, whose headers are 20 bytes longer
 const TCP_MSS_WG: u64 = 1380;         // through a WireGuard device (MTU 1420)
 const TCP_MSS: u64 = 1460;            // the largest segment we send to or ask of another machine
 const TCP_MSS_LO: u64 = 14946;        // ... and to an address of this one: a frame of NET_BUF bytes
@@ -75,7 +74,7 @@ const W_TXLEN: u64 = 12;              // bytes in the send buffer, from W_UNA on
 const W_RXLEN: u64 = 13;              // bytes in the receive buffer
 const W_FIN: u64 = 14;                // our FIN: 0 none, 1 to send after the data, 2 sent
 const W_PEERFIN: u64 = 15;            // 1 once the peer's FIN arrived
-const W_RESET: u64 = 16;              // 1 if the connection was reset or timed out
+const W_RESET: u64 = 16;              // 1 if the connection was reset, or the errno it ended with (tcb_fail); 0: neither
 const W_ISS: u64 = 17;                // our initial sequence number
 const W_MAX: u64 = 18;                // the furthest W_NXT has been (it goes back on a resend)
 const W_HLO: u64 = 19;                // data that came early, held in the receive buffer
@@ -87,13 +86,15 @@ const W_RXHEAD: u64 = 24;             // where the next byte to read is in the r
 const W_WS: u64 = 25;                 // the peer's window scale + 1, once both sides scale; 0: neither does
 const W_SACK: u64 = 26;               // 1 if the peer takes SACK blocks (it sent SACK-permitted)
 const W_NS: u64 = 27;                 // its network namespace (src/netns.bastio)
-const W_FAM: u64 = 28;                // a listener's FAM_* (net.bastio) plus FAM_REUSE if it set SO_REUSEPORT; a connection's: FAM_V4 if its peer is an IPv4 socket (FAM_BOTH: an IPv6 one)
+const W_FAM: u64 = 28;                // a listener's FAM_* (net.bastio) plus FAM_REUSE if it set SO_REUSEPORT
 const W_CWND: u64 = 29;               // congestion window in bytes; 0: not set yet (ten segments)
 const W_SSTH: u64 = 30;               // slow start threshold; 0: none yet
 const W_RTTV: u64 = 31;               // round trip measurements, in ticks: smoothed time | variation << 16 | resend timeout << 32; 0: no sample yet
 const W_RTTT: u64 = 32;               // the segment being timed: the sequence number whose ACK ends the sample << 32 | the tick it was sent at (low 32 bits, never 0); 0: none timed
 const W_DUPS: u64 = 33;               // duplicate ACKs in a row (3 start a fast retransmit)
+const W_LIP: u64 = 34;                // our address: the one the connection is with, or a listener is bound to (0: every one)
 const FAM_REUSE: u64 = 16;
+const TCP_INUSE: u64 = 18446744073709551614;   // tcp_open: the connection asked for exists already
 const TCP_CORK_TICKS: u64 = 20;       // 200 ms, as Linux
 
 // Connection t's rings (src/tcpbuf.bastio).
@@ -363,7 +364,7 @@ fn mss_for(n: &Net, ip: u64) -> u64
     return if_tun_mtu(n, o) - 40;
   }
   if is_v6tok(ip) {
-    return TCP_MSS_V6;
+    return path_mtu6(n, ip) - 60;     // headers of 40 and 20 bytes
   }
   return TCP_MSS;
 }
@@ -381,7 +382,8 @@ fn tcp_emit(n: &mut Net, t: u64, flags: u64, seq: u64, off: u64, dl: u64)
   let rip = tw(n, t, W_RIP);
   let lport = tw(n, t, W_LPORT);
   let rport = tw(n, t, W_RPORT);
-  if rip > IP_MAX || lport > 65535 || rport > 65535 {
+  let lip = tw(n, t, W_LIP);
+  if rip > IP_MAX || lport > 65535 || rport > 65535 || lip > IP_MAX {
     return;
   }
   let syn = flags % 4 >= TF_SYN;
@@ -418,7 +420,7 @@ fn tcp_emit(n: &mut Net, t: u64, flags: u64, seq: u64, off: u64, dl: u64)
     win = 65535;
   }
   eth_header(&mut n, 0, ETH_IP);
-  ip_header(&mut n, 20 + tlen, IP_TCP, rip);
+  ip_header_from(&mut n, 20 + tlen, IP_TCP, lip, rip);
   put16(&mut n.out, 34, lport);
   put16(&mut n.out, 36, rport);
   put32(&mut n.out, 38, seq);
@@ -460,9 +462,10 @@ fn tcp_emit(n: &mut Net, t: u64, flags: u64, seq: u64, off: u64, dl: u64)
   }
   rb_get(&mut n.rb, tx_ring(t), (head + off) % TCP_RING, &mut n.out, 34 + hl, dl);
   // Round the loopback queue the frame never meets a wire, so it has no
-  // checksum (tcp_in does not look for one there).
-  if !is_local(n, rip) {
-    put16(&mut n.out, 50, 65535 - l4_sum(n.out, src_ip(n, rip), rip, IP_TCP, tlen));
+  // checksum (tcp_in does not look for one there); one for an IPv6 address
+  // gets it when it becomes an IPv6 packet (v6_put).
+  if !is_v6tok(rip) && !is_local(n, rip) {
+    put16(&mut n.out, 50, 65535 - l4_sum(n.out, lip, rip, IP_TCP, tlen));
   }
   send_via(&mut n, hop, 34 + tlen);
 }
@@ -617,7 +620,8 @@ fn tcp_refuse_frame(n: &mut Net, flags: u64, dlen: u64) -> u64
     used = used + 1;
   }
   eth_header(&mut n, smac, ETH_IP);
-  ip_header(&mut n, 40, IP_TCP, src);
+  let me = reply_ip(n);
+  ip_header_from(&mut n, 40, IP_TCP, me, src);
   put16(&mut n.out, 34, dport);
   put16(&mut n.out, 36, sport);
   if flags % 32 >= TF_ACK {
@@ -632,7 +636,9 @@ fn tcp_refuse_frame(n: &mut Net, flags: u64, dlen: u64) -> u64
   bset(&mut n.out, 46, 0x50);
   put16(&mut n.out, 48, 0);
   put32(&mut n.out, 50, 0);
-  put16(&mut n.out, 50, 65535 - l4_sum(n.out, src_ip(n, src), src, IP_TCP, 20));
+  if !is_v6tok(src) {
+    put16(&mut n.out, 50, 65535 - l4_sum(n.out, me, src, IP_TCP, 20));
+  }
   return src;
 }
 
@@ -670,8 +676,9 @@ fn tcb_free_slot(n: &mut Net) -> u64
   return TCBS;
 }
 
-/// Sets every word of slot t for a new connection.
-fn tcb_init(n: &mut Net, t: u64, st: u64, lport: u64, rip: u64, rport: u64, parent: u64, held: u64)
+/// Sets every word of slot t for a new connection (or listener) of our
+/// lip:lport with rip:rport.
+fn tcb_init(n: &mut Net, t: u64, st: u64, lip: u64, lport: u64, rip: u64, rport: u64, parent: u64, held: u64)
   requires net_ok(n) && t < TCBS
   ensures net_ok(n)
 {
@@ -687,12 +694,13 @@ fn tcb_init(n: &mut Net, t: u64, st: u64, lport: u64, rip: u64, rport: u64, pare
   // RFC 6528: a clock that ticks every 4 microseconds (a tick here is 10 ms)
   // plus a keyed function of the four-tuple, so a peer that cannot see the
   // connection cannot guess where its numbers start.
-  n.iss = (n.now % 1000000 * 2500 + net_keyed(n, lport, rip, rport) % SEQ_MOD) % SEQ_MOD;
+  n.iss = (n.now % 1000000 * 2500 + net_keyed(n, lport % 65536 * 4294967296 + lip % 4294967296, rip, rport) % SEQ_MOD) % SEQ_MOD;
   tset(&mut n, t, W_ISS, n.iss);
   tset(&mut n, t, W_UNA, n.iss);
   tset(&mut n, t, W_NXT, n.iss);
   tset(&mut n, t, W_MAX, n.iss);
   tset(&mut n, t, W_STATE, st);
+  tset(&mut n, t, W_LIP, lip);
   tset(&mut n, t, W_LPORT, lport);
   tset(&mut n, t, W_RIP, rip);
   tset(&mut n, t, W_RPORT, rport);
@@ -702,57 +710,41 @@ fn tcb_init(n: &mut Net, t: u64, st: u64, lport: u64, rip: u64, rport: u64, pare
   tset(&mut n, t, W_FAM, FAM_V4);
 }
 
-/// The connection a segment from rip:rport to our lport belongs to: an
-/// exact match first, else a listener on lport; TCBS if neither. A peer on
-/// loopback is also taken by an IPv6-only listener if no listener of its
-/// own family has the port: ::1 stands for 127.0.0.1 in this stack, so an
-/// IPv6 client of ::1 reaches it as an IPv4 peer.
-fn tcb_find(n: &Net, lport: u64, rip: u64, rport: u64) -> u64
+/// The connection a segment from rip:rport to our lip:lport belongs to: an
+/// exact match first, else a listener on lport, one bound to lip before one
+/// for every address; TCBS if there is none.
+fn tcb_find(n: &Net, lport: u64, lip: u64, rip: u64, rport: u64) -> u64
   requires net_ok(n)
   ensures result <= TCBS
 {
+  let v6 = is_v6tok(rip);
   let mut lis = TCBS;
-  let mut lo6 = TCBS;
+  let mut any = TCBS;
   let mut t = 0;
   while t < TCBS
-    invariant t <= TCBS && lis <= TCBS && lo6 <= TCBS
+    invariant t <= TCBS && lis <= TCBS && any <= TCBS
   {
     let st = tw(n, t, W_STATE);
     if st != T_CLOSED && tw(n, t, W_LPORT) == lport && tw(n, t, W_NS) == n.ns {
+      let me = tw(n, t, W_LIP);
       if st == T_LISTEN {
-        if fam_takes(tw(n, t, W_FAM) % FAM_REUSE, is_v6tok(rip)) {
-          lis = t;
-        } else if tw(n, t, W_FAM) % FAM_REUSE == FAM_V6 && rip / 16777216 == LO_NET {
-          lo6 = t;
+        if fam_takes(tw(n, t, W_FAM) % FAM_REUSE, v6) {
+          if me == 0 {
+            any = t;
+          } else if me == lip {
+            lis = t;
+          }
         }
-      } else if tw(n, t, W_RIP) == rip && tw(n, t, W_RPORT) == rport {
+      } else if tw(n, t, W_RIP) == rip && tw(n, t, W_RPORT) == rport && me == lip {
         return t;
       }
     }
     t = t + 1;
   }
   if lis == TCBS {
-    return lo6;
+    return any;
   }
   return lis;
-}
-
-/// The family of the socket that is connecting from sport to dport on this
-/// machine (loopback carries no family): FAM_V4 for an IPv4 socket, or none
-/// found.
-fn tcb_syn_sent_fam(n: &Net, sport: u64, dport: u64) -> u64
-  requires net_ok(n)
-{
-  let mut t = 0;
-  while t < TCBS
-    invariant t <= TCBS
-  {
-    if tw(n, t, W_STATE) == T_SYN_SENT && tw(n, t, W_LPORT) == sport && tw(n, t, W_RPORT) == dport && tw(n, t, W_NS) == n.ns {
-      return tw(n, t, W_FAM);
-    }
-    t = t + 1;
-  }
-  return FAM_V4;
 }
 
 /// Is a port in use by any connection or listener?
@@ -771,12 +763,13 @@ fn tcp_port_used(n: &Net, port: u64) -> bool
   return false;
 }
 
-/// Does a listener, or a connection a program still holds, use port?
+/// Does a listener, or a connection a program still holds, use port of our
+/// address lip (0: every one)?
 /// A connection its program has let go of (closing, or in TIME_WAIT)
 /// does not keep a new listener off its port: segments go to the
 /// connection whose addresses they carry first (tcb_find), so the two
 /// never mix. This is Linux with SO_REUSEADDR, which servers set.
-fn tcp_port_taken(n: &Net, port: u64, fam: u64, reuse: bool) -> bool
+fn tcp_port_taken(n: &Net, lip: u64, port: u64, fam: u64, reuse: bool) -> bool
   requires net_ok(n)
 {
   let mut t = 0;
@@ -786,7 +779,7 @@ fn tcp_port_taken(n: &Net, port: u64, fam: u64, reuse: bool) -> bool
     let st = tw(n, t, W_STATE);
     let wf = tw(n, t, W_FAM);
     if (st == T_LISTEN || tw(n, t, W_HELD) == 1) && tw(n, t, W_LPORT) == port && tw(n, t, W_NS) == n.ns
-      && !(st == T_LISTEN && fam_apart(wf % FAM_REUSE, fam))
+      && bound_clash(wf % FAM_REUSE, tw(n, t, W_LIP), fam, lip)
       && !(reuse && (st != T_LISTEN || wf / FAM_REUSE % 2 == 1)) {
       return true;
     }
@@ -805,6 +798,45 @@ fn tcb_close(n: &mut Net, t: u64, reset: bool)
   if reset {
     tset(&mut n, t, W_RESET, 1);
   }
+}
+
+/// Ends connection t with errno e, for its program to be told.
+fn tcb_fail(n: &mut Net, t: u64, e: u64)
+  requires net_ok(n) && t < TCBS
+  ensures net_ok(n)
+{
+  tcb_close(&mut n, t, true);
+  if e != 0 {
+    tset(&mut n, t, W_RESET, e);
+  }
+}
+
+/// Is sequence number seq one of data connection t has sent and not had
+/// acknowledged? An ICMP error that quotes such a segment is believed (RFC
+/// 5927 4.2).
+fn tcp_is_out(n: &Net, t: u64, seq: u64) -> bool
+  requires net_ok(n) && t < TCBS
+{
+  let st = tw(n, t, W_STATE);
+  return (st == T_ESTABLISHED || st == T_CLOSE_WAIT)
+    && seq_diff(seq, tw(n, t, W_UNA)) < TCP_RING && seq_diff(seq, tw(n, t, W_NXT)) >= TCP_RING;
+}
+
+/// The way to connection t's peer takes segments of at most mss bytes: what
+/// is unacknowledged goes out again in such.
+fn tcp_shrink(n: &mut Net, t: u64, mss: u64)
+  requires net_ok(n) && t < TCBS
+  ensures net_ok(n)
+{
+  if mss < tw(n, t, W_MSS) {
+    tset(&mut n, t, W_MSS, mss);
+  }
+  tset(&mut n, t, W_NXT, tw(n, t, W_UNA));
+  tset(&mut n, t, W_CWND, 0);
+  tset(&mut n, t, W_RTTT, 0);
+  tset(&mut n, t, W_DUPS, 0);
+  tset(&mut n, t, W_TIMER, 0);
+  tcp_output(&mut n, t, true);
 }
 
 // ---------------------------------------------------------------- segments in
@@ -966,10 +998,7 @@ fn tcp_accept_syn(n: &mut Net, lis: u64, seq: u64, hl: u64)
   if t >= TCBS {
     return;
   }
-  tcb_init(&mut n, t, T_SYN_RCVD, be16(n.pkt, 36), be32(n.pkt, 26), be16(n.pkt, 34), lis, 0);
-  if n.lo_in {
-    tset(&mut n, t, W_FAM, tcb_syn_sent_fam(n, be16(n.pkt, 34), be16(n.pkt, 36)));
-  }
+  tcb_init(&mut n, t, T_SYN_RCVD, be32(n.pkt, 30), be16(n.pkt, 36), be32(n.pkt, 26), be16(n.pkt, 34), lis, 0);
   tset(&mut n, t, W_RCV, seq_add(seq, 1));
   tset(&mut n, t, W_WND, be16(n.pkt, 48));
   tset(&mut n, t, W_MSS, tcp_mss_opt(n, hl));
@@ -1004,7 +1033,7 @@ fn tcp_icmp_error(n: &mut Net, total: u64)
   if cast[u64](bget(n.pkt, 42)) != 69 || cast[u64](bget(n.pkt, 51)) != IP_TCP {
     return;
   }
-  let t = tcb_find(n, be16(n.pkt, 62), be32(n.pkt, 58), be16(n.pkt, 64));
+  let t = tcb_find(n, be16(n.pkt, 62), be32(n.pkt, 54), be32(n.pkt, 58), be16(n.pkt, 64));
   if t >= TCBS {
     return;
   }
@@ -1020,16 +1049,8 @@ fn tcp_icmp_error(n: &mut Net, total: u64)
   // shrink to fit the next hop's MTU (never under 68 bytes, so a segment
   // of 28 bytes of data) and what is unacknowledged goes out again.
   let mtu = be16(n.pkt, 40);
-  let st = tw(n, t, W_STATE);
-  if (st == T_ESTABLISHED || st == T_CLOSE_WAIT) && mtu >= 68 && mtu - 40 < tw(n, t, W_MSS)
-    && seq_diff(seq, tw(n, t, W_UNA)) < TCP_RING && seq_diff(seq, tw(n, t, W_NXT)) >= TCP_RING {
-    tset(&mut n, t, W_MSS, mtu - 40);
-    tset(&mut n, t, W_NXT, tw(n, t, W_UNA));
-    tset(&mut n, t, W_CWND, 0);
-    tset(&mut n, t, W_RTTT, 0);
-    tset(&mut n, t, W_DUPS, 0);
-    tset(&mut n, t, W_TIMER, 0);
-    tcp_output(&mut n, t, true);
+  if mtu >= 68 && mtu - 40 < tw(n, t, W_MSS) && tcp_is_out(n, t, seq) {
+    tcp_shrink(&mut n, t, mtu - 40);
   }
 }
 
@@ -1046,7 +1067,7 @@ fn tcp_in(n: &mut Net, total: u64)
     return;
   }
   let src = be32(n.pkt, 26);
-  if !n.lo_in && l4_sum(n.pkt, src, be32(n.pkt, 30), IP_TCP, total - 20) != 65535 {
+  if !n.lo_in && !n.v6_wire && l4_sum(n.pkt, src, be32(n.pkt, 30), IP_TCP, total - 20) != 65535 {
     return;
   }
   let dlen = total - 20 - hl;
@@ -1060,7 +1081,7 @@ fn tcp_in(n: &mut Net, total: u64)
   let is_ack = flags % 32 >= TF_ACK;
   let is_rst = flags % 8 >= TF_RST;
   let is_fin = flags % 2 == TF_FIN;
-  let t = tcb_find(n, dport, src, sport);
+  let t = tcb_find(n, dport, be32(n.pkt, 30), src, sport);
   if t >= TCBS {
     tcp_refuse(&mut n, flags, dlen);
     return;
@@ -1328,7 +1349,7 @@ fn tcp_tick(n: &mut Net, now: u64)
       if st == T_TIME_WAIT {
         tcb_close(&mut n, t, false);
       } else if tw(n, t, W_TRIES) >= TCP_TRIES && !persist {
-        tcb_close(&mut n, t, true);
+        tcb_fail(&mut n, t, 110);     // ETIMEDOUT
       } else {
         if tw(n, t, W_TRIES) < TCP_TRIES {
           tset(&mut n, t, W_TRIES, tw(n, t, W_TRIES) + 1);
@@ -1420,9 +1441,9 @@ fn tcb_held(n: &Net, t: u64) -> bool
   return t < TCBS && tw(n, t, W_HELD) == 1;
 }
 
-/// Listens on `port` (0: an ephemeral one): the listener's number, or
-/// NO_SOCK.
-fn tcp_listen_on(n: &mut Net, want: u64, fam: u64, reuse: bool) -> u64
+/// Listens on `port` (0: an ephemeral one) of our address lip (0: every
+/// one): the listener's number, or NO_SOCK.
+fn tcp_listen_on(n: &mut Net, lip: u64, want: u64, fam: u64, reuse: bool) -> u64
   requires net_ok(n) && fam <= 6
   ensures net_ok(n) && (result < TCBS || result == NO_SOCK)
 {
@@ -1430,14 +1451,14 @@ fn tcp_listen_on(n: &mut Net, want: u64, fam: u64, reuse: bool) -> u64
   if port == 0 {
     port = tcp_eph_port(&mut n);
   }
-  if port == 0 || port > 65535 || (n.ns == 0 && n.ip == 0) || tcp_port_taken(n, port, fam, reuse) {
+  if port == 0 || port > 65535 || tcp_port_taken(n, lip, port, fam, reuse) {
     return NO_SOCK;
   }
   let t = tcb_free_slot(&mut n);
   if t >= TCBS {
     return NO_SOCK;
   }
-  tcb_init(&mut n, t, T_LISTEN, port, 0, 0, TCBS, 1);
+  tcb_init(&mut n, t, T_LISTEN, lip, port, 0, 0, TCBS, 1);
   let mut wfam = fam;
   if reuse {
     wfam = fam + FAM_REUSE;
@@ -1489,26 +1510,42 @@ fn tcp_eph_port(n: &mut Net) -> u64
   return lport;
 }
 
-/// Opens a connection to to:port (0.0.0.0: this machine) from an ephemeral port: its number (it is
-/// SYN_SENT; poll tcp_status), or NO_SOCK.
-fn tcp_open(n: &mut Net, to: u64, port: u64, fam: u64) -> u64
-  requires net_ok(n)
-  ensures net_ok(n) && (result < TCBS || result == NO_SOCK)
+/// Opens a connection to to:port (0.0.0.0: this machine) from our address
+/// lip (0: the one the way there has) and port lport (0: an ephemeral one):
+/// its number (it is SYN_SENT; poll tcp_status), TCP_INUSE, or NO_SOCK.
+fn tcp_open(n: &mut Net, lip: u64, want: u64, to: u64, port: u64) -> u64
+  requires net_ok(n) && lip <= IP_MAX && want <= 65535
+  ensures net_ok(n) && (result < TCBS || result == NO_SOCK || result == TCP_INUSE)
 {
   let ip = dst_ip(to);
   if ip > IP_MAX || port == 0 || port > 65535 || !can_reach(n, ip) {
     return NO_SOCK;
   }
+  let mut me = lip;
+  if me == 0 {
+    me = src_ip(n, ip);
+  }
+  if me > IP_MAX || is_v6tok(me) != is_v6tok(ip) || ((me / 16777216 == LO_NET || me == V6_LO) && !is_local(n, ip)) {
+    return NO_SOCK;                   // no address of ours to come from, or one that cannot go there
+  }
+  if want != 0 {
+    let have = tcb_find(n, want, me, ip, port);
+    if have < TCBS && tw(n, have, W_STATE) != T_LISTEN {
+      return TCP_INUSE;
+    }
+  }
   let t = tcb_free_slot(&mut n);
   if t >= TCBS {
     return NO_SOCK;
   }
-  let lport = tcp_eph_port(&mut n);
+  let mut lport = want;
+  if want == 0 {
+    lport = tcp_eph_port(&mut n);
+  }
   if lport == 0 {
     return NO_SOCK;
   }
-  tcb_init(&mut n, t, T_SYN_SENT, lport, ip, port, TCBS, 1);
-  tset(&mut n, t, W_FAM, fam);
+  tcb_init(&mut n, t, T_SYN_SENT, me, lport, ip, port, TCBS, 1);
   let iss = twb(n, t, W_ISS, SEQ_MOD);
   tcp_emit(&mut n, t, TF_SYN, iss, 0, 0);
   tnxt(&mut n, t, seq_add(iss, 1));
@@ -1586,7 +1623,7 @@ fn tcp_read(n: &mut Net, t: u64, buf: &mut Bytes, max: u64, peek: bool) -> u64
     if tw(n, t, W_PEERFIN) == 1 {
       return 0;
     }
-    if tw(n, t, W_RESET) == 1 || tw(n, t, W_STATE) == T_CLOSED {
+    if tw(n, t, W_RESET) != 0 || tw(n, t, W_STATE) == T_CLOSED {
       return NO_SOCK;
     }
     return TCP_AGAIN;
@@ -1731,7 +1768,7 @@ fn tcp_shut(n: &mut Net, t: u64) -> bool
 // Each takes the card or none; with none, every call fails.
 
 /// tcp_listen and tcp_connect make the connection in namespace ns.
-fn tcp_listen(c: &mut Nic, ns: u64, port: u64, fam: u64, reuse: bool) -> u64
+fn tcp_listen(c: &mut Nic, ns: u64, lip: u64, port: u64, fam: u64, reuse: bool) -> u64
   requires nic_ok(c) && fam <= 6
   ensures nic_ok(c)
 {
@@ -1743,7 +1780,7 @@ fn tcp_listen(c: &mut Nic, ns: u64, port: u64, fam: u64, reuse: bool) -> u64
         return NO_SOCK;
       }
       n.ns = ns;
-      let r = tcp_listen_on(&mut n, port, fam, reuse);
+      let r = tcp_listen_on(&mut n, lip, port, fam, reuse);
       c = Nic::Up(n);
       return r;
     },
@@ -1764,8 +1801,8 @@ fn tcp_accept(c: &mut Nic, lis: u64) -> u64
   }
 }
 
-fn tcp_connect(c: &mut Nic, ns: u64, ip: u64, port: u64, fam: u64) -> u64
-  requires nic_ok(c)
+fn tcp_connect(c: &mut Nic, ns: u64, lip: u64, lport: u64, ip: u64, port: u64) -> u64
+  requires nic_ok(c) && lip <= IP_MAX && lport <= 65535
   ensures nic_ok(c)
 {
   match c {
@@ -1776,7 +1813,7 @@ fn tcp_connect(c: &mut Nic, ns: u64, ip: u64, port: u64, fam: u64) -> u64
         return NO_SOCK;
       }
       n.ns = ns;
-      let r = tcp_open(&mut n, ip, port, fam);
+      let r = tcp_open(&mut n, lip, lport, ip, port);
       c = Nic::Up(n);
       return r;
     },
@@ -1796,7 +1833,7 @@ fn tcp_status(c: &Nic, t: u64) -> u64
 /// What /proc/net/tcp shows of connection t in network namespace ns: field
 /// 0 is Linux's state code (0: not shown, as for a closed slot or one of
 /// another namespace), 1 our port, 2 the peer's address, 3 its port, 4 our
-/// address (0 for a listener, which is bound to every address).
+/// address (0 for a listener bound to every one), 5 a listener's FAM_*.
 fn tcp_row(c: &Nic, t: u64, ns: u64, f: u64) -> u64
   requires nic_ok(c)
 {
@@ -1820,10 +1857,10 @@ fn tcp_row(c: &Nic, t: u64, ns: u64, f: u64) -> u64
         return tw(n, t, W_RPORT);
       }
       if f == 4 {
-        if st == T_LISTEN {
-          return 0;
-        }
-        return n.ip;
+        return tw(n, t, W_LIP);
+      }
+      if f == 5 {
+        return tw(n, t, W_FAM) % FAM_REUSE;
       }
       if st == T_ESTABLISHED {
         return 1;
@@ -1974,17 +2011,36 @@ fn tcp_peer_ip(c: &Nic, t: u64) -> u64
   }
 }
 
-/// Whether connection t came from an IPv4 socket (or went to one): FAM_V4.
-fn tcp_peer_fam(c: &Nic, t: u64) -> u64
+/// Our address on connection t, or the one listener t is bound to (0: every
+/// one).
+fn tcp_local_ip(c: &Nic, t: u64) -> u64
   requires nic_ok(c)
+  ensures result <= IP_MAX
 {
   match c {
-    Nic::None => { return FAM_V4; },
+    Nic::None => { return 0; },
     Nic::Up(n) => {
-      if tcb_held(n, t) {
-        return tw(n, t, W_FAM);
+      if tcb_held(n, t) && tw(n, t, W_LIP) <= IP_MAX {
+        return tw(n, t, W_LIP);
       }
-      return FAM_V4;
+      return 0;
+    },
+  }
+}
+
+/// The errno connection t ended with, 0 if a reset ended it (or nothing
+/// yet).
+fn tcp_errno(c: &Nic, t: u64) -> u64
+  requires nic_ok(c)
+  ensures result <= 255
+{
+  match c {
+    Nic::None => { return 0; },
+    Nic::Up(n) => {
+      if tcb_held(n, t) && 1 < tw(n, t, W_RESET) && tw(n, t, W_RESET) <= 255 {
+        return tw(n, t, W_RESET);
+      }
+      return 0;
     },
   }
 }
