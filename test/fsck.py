@@ -25,10 +25,11 @@ keeps, without changing anything:
     the last block past the end all zero;
   - hard links: naming a file entry under another name.
 
-Two states are what a power cut leaves and the next mount clears, so they
-are reported but are not errors: an orphan (a file removed while open)
-and a hard link whose file is gone or has taken its name
-(disk_take_name). Prints "fsck: clean ..." and exits 0, or prints each
+Three states are what a power cut leaves and the next mount clears, so they
+are reported but are not errors: an orphan (a file removed while open),
+a hard link whose file is gone or has taken its name
+(disk_take_name), and a file that another was renamed over (disk_move),
+which still has the name beside the one that replaced it. Prints "fsck: clean ..." and exits 0, or prints each
 error and exits 1.
 """
 import struct, sys
@@ -69,6 +70,12 @@ def used(img, b):
 
 def u64(b, at):
     return struct.unpack_from("<Q", b, at)[0]
+
+
+def replaced(ents, i, j):
+    """Was entry j renamed over file i, of the same name, which the power
+    cut left there?"""
+    return ents[j]["over"] == i + 1 and all(ents[x]["kind"] in (FILE, LINK) for x in (i, j))
 
 
 def entries(img):
@@ -120,6 +127,7 @@ def _entry(e):
     return {
         "kind": e[0], "nlen": e[1], "parent": u64(e, 8), "size": u64(e, 16),
         "root": u64(e, 24), "mode": u64(e, 32), "link": u64(e, 48),
+        "over": int.from_bytes(e[4:7], "little"),
         "name": bytes(e[E_NAME:E_NAME + min(e[1], DNAME_HEAD)]),
         "tail": bytes(e[E_NAME + e[1]:]) if e[1] <= DNAME_HEAD else b"",
         "raw": bytes(e),
@@ -194,6 +202,9 @@ def check(img):
             link, file = (i, j) if ents[i]["kind"] == LINK else (j, i)
             if pair == {LINK, FILE} and ents[link]["link"] == file:
                 pass                    # reported with the links below
+            elif replaced(ents, i, j) or replaced(ents, j, i):
+                old = i if replaced(ents, i, j) else j
+                notes.append(f"{where(old)}: replaced by a rename (the mount drops it)")
             else:
                 errors.append(f"{where(i)} and entry {j} have the same name")
         else:

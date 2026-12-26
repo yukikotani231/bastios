@@ -156,7 +156,7 @@ $(B)/kernel.o: $(B)/kernel.s
 	$(CROSS)as -o $@ $<
 else
 $(B)/kernel.c: $(KSRCS) $(UBINS) $(LXELFS) $(B)/user/vdso.so $(BASTIOC) $(B)/user.backend | $(B)
-	$(BASTIOC) --lib $(BASTIOLIB) --lib src/aarch64 --lib src --target kernel --arch aarch64 -o $@ src/aarch64/main.bastio
+	$(BASTIOC) --lib $(BASTIOLIB) --lib src/aarch64 --lib src --target kernel --ref-params --arch aarch64 -o $@ src/aarch64/main.bastio
 
 $(B)/kernel.o: $(B)/kernel.c
 	$(ACC) $(GCFLAGS) -c -o $@ $<
