@@ -246,6 +246,128 @@ fn rb_get(rb: &mut Rings, r: u64, at: u64, dst: &mut Bytes, d: u64, len: u64)
   }
 }
 
+/// Copies `len` bytes of ring a from ring offset `from` on into ring b from
+/// `at` on, but where a whole page of one is a whole page of the other, and
+/// b has none there, the page itself changes rings: a no longer has the
+/// bytes. Pieces go through tmp. Returns how many bytes b got: fewer than
+/// len when a lacks a page or the spare pages ran out.
+fn rb_move(rb: &mut Rings, a: u64, b: u64, from: u64, at: u64, len: u64, tmp: &mut Bytes) -> u64
+  requires rings_ok(rb) && a < RINGS && b < RINGS && from < TCP_RING && at < TCP_RING && len <= TCP_RING && blen(tmp) >= 4096
+  ensures rings_ok(rb) && result <= len && blen(tmp) == old(blen(tmp))
+{
+  if len == 0 || a == b {
+    return 0;
+  }
+  let ga = a / GROUP;
+  let gb = b / GROUP;
+  let ia = a % GROUP;
+  let ib = b % GROUP;
+  let mut done = 0;
+  match rb.tab {
+    RingTab::None => {
+      rb.tab = RingTab::None;
+    },
+    RingTab::Top(t) => {
+      let mut l3 = t;
+      match rb.sp {
+        SpareTab::None => {
+          rb.sp = SpareTab::None;
+        },
+        SpareTab::Table(st) => {
+          let mut sp = st;
+          if !pt_has(l3, gb) && spare_table2(&mut sp, rb.spare, &mut l3, gb) {
+            rb.spare = rb.spare - 1;
+            if rb.pages < NPAGES {
+              rb.pages = rb.pages + 1;
+            }
+          }
+          if pt_has(l3, gb) {
+            let mut b2 = pt_take(&mut l3, gb);
+            if !pt_has(b2, ib) && spare_table1(&mut sp, rb.spare, &mut b2, ib) {
+              rb.spare = rb.spare - 1;
+              if rb.pages < NPAGES {
+                rb.pages = rb.pages + 1;
+              }
+            }
+            if ga == gb {
+              if ia != ib && pt_has(b2, ia) && pt_has(b2, ib) {
+                let mut a1 = pt_take(&mut b2, ia);
+                let mut b1 = pt_take(&mut b2, ib);
+                done = move_l1(&mut sp, &mut rb.spare, &mut rb.pages, &mut a1, &mut b1, from, at, len, &mut tmp);
+                pt_put(&mut b2, ib, b1);
+                pt_put(&mut b2, ia, a1);
+              }
+            } else if pt_has(l3, ga) {
+              let mut a2 = pt_take(&mut l3, ga);
+              if pt_has(a2, ia) && pt_has(b2, ib) {
+                let mut a1 = pt_take(&mut a2, ia);
+                let mut b1 = pt_take(&mut b2, ib);
+                done = move_l1(&mut sp, &mut rb.spare, &mut rb.pages, &mut a1, &mut b1, from, at, len, &mut tmp);
+                pt_put(&mut b2, ib, b1);
+                pt_put(&mut a2, ia, a1);
+              }
+              pt_put(&mut l3, ga, a2);
+            }
+            pt_put(&mut l3, gb, b2);
+          }
+          rb.sp = SpareTab::Table(sp);
+        },
+      }
+      rb.tab = RingTab::Top(l3);
+    },
+  }
+  return done;
+}
+
+/// rb_move between the tables of the two rings' pages.
+fn move_l1(sp: &mut PageTable, spare: &mut u64, pages: &mut u64, a: &mut PageTable, b: &mut PageTable, from: u64, at: u64, len: u64, tmp: &mut Bytes) -> u64
+  requires pt_level(sp) == 1 && pt_leases(sp) == 0 && pt_level(a) == 1 && pt_leases(a) == 0 && pt_level(b) == 1 && pt_leases(b) == 0
+  requires spare <= SPARE_CAP && pages <= NPAGES && from < TCP_RING && at < TCP_RING && len <= TCP_RING && blen(tmp) >= 4096
+  ensures pt_level(sp) == 1 && pt_leases(sp) == 0 && pt_level(a) == 1 && pt_leases(a) == 0 && pt_level(b) == 1 && pt_leases(b) == 0
+  ensures spare <= SPARE_CAP && pages <= NPAGES && result <= len && blen(tmp) == old(blen(tmp))
+{
+  let tl = blen(tmp);
+  let mut done = 0;
+  while done < len
+    invariant done <= len && spare <= SPARE_CAP && pages <= NPAGES && blen(tmp) == tl
+    invariant pt_level(a) == 1 && pt_leases(a) == 0 && pt_level(b) == 1 && pt_leases(b) == 0 && pt_level(sp) == 1 && pt_leases(sp) == 0
+  {
+    let pa = (from + done) % TCP_RING;
+    let pb = (at + done) % TCP_RING;
+    let ka = pa / 4096;
+    let kb = pb / 4096;
+    let oa = pa % 4096;
+    let ob = pb % 4096;
+    let mut c = 4096 - oa;
+    if c > 4096 - ob {
+      c = 4096 - ob;
+    }
+    if c > len - done {
+      c = len - done;
+    }
+    if !pt_has(a, ka) || pt_shared(a, ka) {
+      return done;
+    }
+    if c == 4096 && !pt_has(b, kb) {
+      pt_put_frame(&mut b, kb, pt_take_frame(&mut a, ka), true);
+    } else {
+      if !pt_has(b, kb) && spare_out(&mut sp, spare, &mut b, kb) {
+        spare = spare - 1;
+        if pages < NPAGES {
+          pages = pages + 1;
+        }
+      }
+      if !pt_has(b, kb) {
+        return done;
+      }
+      pt_borrow_frame(&mut a, ka, bytes_out, oa, &mut tmp, 0, c);
+      pt_borrow_frame(&mut b, kb, bytes_in, ob, tmp, 0, c);
+    }
+    done = done + c;
+  }
+  return done;
+}
+
 /// Is page pg of a ring free of the `live` bytes from ring offset `head`
 /// on? The page head is in counts as live even when nothing is, unless
 /// head is at its start: the next bytes go there, so a connection that

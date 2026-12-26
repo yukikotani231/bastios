@@ -317,8 +317,14 @@ steps = [
     # src/tcpbuf.bastio), so the later page counts may be lower than the
     # first by that much.
     ("mtcp loop 3000000", b"mtcp: loop 3000000 bytes, 0 wrong", b"\n# "),
+    # Writes and reads of any size: whole pages change hands and pieces are
+    # copied (rb_move, src/tcpbuf.bastio), and connections closed with data
+    # on its way leave their slots to the next ones.
+    ("mtcp mix 1; mtcp mix 2", b"mtcp: mix 2: 0 wrong, 0 short", b"\n# "),
     # 450 connections to ourselves at once is 900 in the kernel's table (it
-    # held 32, then 240), and 250 UDP sockets at once (32 before).
+    # held 32, then 240), and 250 UDP sockets at once (32 before). It expects
+    # accept in the order of the connects, whichever slots of the table the
+    # connections of `mtcp mix` still hold.
     ("mtcp many 450", b"mtcp: 450 connections and 250 udp sockets, 64 queued", b"\n# "),
     ("sleep 1; echo slept$((1+1))", b"\r\nslept2\r\n", b"\n# "),
     # More processes at once than the 32 rows the process table starts with:
@@ -550,8 +556,8 @@ steps = [
     # A file removed and one made in its place, in a directory as new.
     ("mkdir disk/nd; echo a > disk/nd/a; rm disk/nd/a; echo b > disk/nd/b; echo c > disk/nd/c; sleep 1; cat disk/nd/b disk/nd/c; ls disk/nd | wc -l; rm -r disk/nd", b"\r\nb\r\nc\r\n2\r\n", b"\n# "),
     # How git puts an object in place: a file under a temporary name, a
-    # link to its own, and the first name removed. Checked again at the
-    # virtio boot.
+    # link to its own, and the first name removed. The disk sees only the
+    # result, unless a commit comes between (the sleep). Checked again at the virtio boot.
     ("mkdir disk/ob; i=0; while [ $i -lt 24 ]; do echo obj$i > disk/ob/t$i; ln disk/ob/t$i disk/ob/o$i; [ $i = 11 ] && sleep 1; rm disk/ob/t$i; i=$((i+1)); done; cat disk/ob/o7 disk/ob/o9; stat -c %h disk/ob/o9 disk/ob/o23; ls disk/ob | wc -l", b"\r\nobj7\r\nobj9\r\n1\r\n1\r\n24\r\n", b"\n# "),
     # A file removed while its last writes are still in a batch that was
     # never queued (the disk never sees them), and one removed after a
@@ -2235,6 +2241,35 @@ with open(disk, "rb") as f:
     ok = f.read(8) == b"BSTDISK3"
 print(("ok  " if ok else "FAIL"), "a BSTDISK2 disk is upgraded to BSTDISK3 at mount")
 fails += not ok
+# What a power cut inside a rename over a file leaves (disk_move): the new
+# file under the name (n1) with a note of the entry it replaces, and the old
+# one still under it too. The mount drops the old one; where a hard link
+# names it (l2), it takes that name.
+for name, data in (("n1", b"old1\n"), ("t1", b"new1\n"), ("n2", b"old2\n"), ("t2", b"new2\n")):
+    with open(os.path.join(disk_dir.name, name), "wb") as f:
+        f.write(data)
+subprocess.run([sys.executable, "test/compat/mkdisk.py", disk] + [os.path.join(disk_dir.name, n) for n in ("n1", "t1", "n2", "t2")], check=True)
+with open(disk, "r+b") as f:
+    for slot, over, name in ((1, 1, b"n1"), (3, 3, b"n2")):
+        f.seek(4096 + slot * 256 + 4)
+        f.write(over.to_bytes(3, "little"))
+        f.seek(4096 + slot * 256 + 56)
+        f.write(name)
+    e = bytearray(256)
+    e[0], e[1], e[48], e[56:58] = 4, 2, 2, b"l2"
+    e[8:16] = (64).to_bytes(8, "little")
+    f.seek(4096 + 5 * 256)
+    f.write(e)
+fsck("of the cut-off rename image")
+qemu = boot(1, with_disk=True)
+session("cut-off rename", False, [
+    ("cat disk/n1", b"new1\r\n"),
+    ("cat disk/n2", b"new2\r\n"),
+    ("cat disk/l2", b"old2\r\n"),
+    ("rm disk/n1", b""),
+    ("cat disk/n1", b"no such file"),
+], halt=True)
+fsck("after mounting it", clean=True)
 # A program on the disk shares its read-only pages through the page cache
 # (share_text, src/elf.bastio): the second run maps the pages the first
 # read in. mmisc mprotects a page of its constants writable in a child and
