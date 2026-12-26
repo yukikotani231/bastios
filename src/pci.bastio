@@ -214,6 +214,7 @@ fn pci_bar_size_at(p: &mut Pci, dev: u64, reg: u64) -> u64
 // bit 4) chains its capabilities from register 0x34; each starts with its
 // id (byte 0) and the offset of the next one (byte 1).
 const PCI_CAPS: u64 = 0x34;
+const CAP_PM: u64 = 0x01;
 const CAP_MSI: u64 = 0x05;
 const CAP_MSIX: u64 = 0x11;
 const PCI_CMD_NOINTX: u64 = 0x400;    // command bit 10: do not assert the INTx pin
@@ -249,6 +250,29 @@ fn pci_irq_line(p: &mut Pci, dev: u64) -> u64
   ensures result < 256
 {
   return pci_read(&mut p, dev, 0x3C) % 256;
+}
+
+/// Puts a device that sleeps (its power management capability says D1 to D3)
+/// back to D0, and gives it the 10 ms it may take, in configuration reads
+/// (at least half a microsecond each). A device without the capability is
+/// always on.
+fn pci_wake(p: &mut Pci, dev: u64)
+  requires pci_ok(p) && dev < PCI_NONE
+{
+  let cap = pci_cap(&mut p, dev, CAP_PM);
+  if cap == 0 || cap >= 252 {
+    return;
+  }
+  let v = pci_read(&mut p, dev, cap + 4) % 32768;    // not the status bit 15, which a one clears
+  if v % 4 == 0 {
+    return;
+  }
+  pci_write(&mut p, dev, cap + 4, v - v % 4);
+  let mut i = 0;
+  while i < 20000 {
+    pci_read(&mut p, dev, PCI_ID);
+    i = i + 1;
+  }
 }
 
 /// Stops the device from asserting its INTx pin (it signals by message
