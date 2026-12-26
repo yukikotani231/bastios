@@ -15,7 +15,7 @@ Still, BastiOS is young software with drivers that have only met QEMU's devices.
 
 ## What you need
 
-- An x86-64 PC. It boots under BIOS (legacy/CSM) or UEFI. **Turn Secure Boot off**: the Limine on the image is not signed.
+- An x86-64 PC. It boots under BIOS (legacy/CSM) or UEFI, including the 32-bit UEFI firmware of many Atom tablets and small boards (the first LattePanda): the image carries Limine's `BOOTIA32.EFI` next to `BOOTX64.EFI`, and the 64-bit kernel starts from either. `test/iso_test.sh` boots it under QEMU with 32-bit OVMF (`ovmf-ia32` in Debian and Ubuntu); real 32-bit firmware has not been tried. **Turn Secure Boot off**: the Limine on the image is not signed.
 - A USB stick you can erase.
 - A camera (a phone is fine) for the screen.
 - Optional, and the best record if you have it: a serial port (COM1) and a null-modem or USB-serial cable to another computer. Set it to 115200 baud, 8N1, and capture everything.
