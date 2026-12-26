@@ -1,15 +1,117 @@
-// The network card under the IPv4 stack: virtio, e1000, RTL8168 or ENA. The stack sees
-// only these calls.
+// The network card under the IPv4 stack: virtio, e1000, RTL8168, ENA or a USB
+// adapter. The stack sees only these calls.
 
 import "virtio_net.bastio";
 import "e1000.bastio";
 import "ena.bastio";
 import "rtl8169.bastio";
+import "xhci.bastio";
+import "smaller.bastio";
 
-enum Card { Virtio(VNet), E1000(E1k), Rtl(Rtl), Ena(Ena) }
+/// A USB network adapter as the stack sees it: queues of frames. The
+/// adapter itself belongs to the xHCI controller (which also has the keyboard
+/// and perhaps the disk, so it is polled with them, under their lock);
+/// `unet_exchange` moves the frames between the two. The queues are UNQ
+/// slots each way in one buffer (the received ones first), a slot being
+/// the frame's length in two bytes, six bytes of room, and the frame. The
+/// counters need no invariant: the slot is always taken modulo UNQ.
+const UNQ: u64 = 4;                   // frames kept each way
+const UNS: u64 = 2056;                // the size of a slot
+struct UNet { mac: u64, q: Bytes, rh: u64, rn: u64, th: u64, tn: u64 }
+
+spec fn unet_ok(u: &UNet) -> bool {
+  blen(u.q) == 2 * UNQ * UNS
+}
+
+fn unet_new(mac: u64) -> UNet
+  ensures unet_ok(result)
+{
+  return UNet { mac: mac, q: balloc(2 * UNQ * UNS), rh: 0, rn: 0, th: 0, tn: 0 };
+}
+
+/// The start of received slot i (modulo UNQ).
+fn unet_rx_at(i: u64) -> u64
+  ensures result + UNS <= 2 * UNQ * UNS
+{
+  return (i % UNQ) * UNS;
+}
+
+/// The start of send slot i (modulo UNQ).
+fn unet_tx_at(i: u64) -> u64
+  ensures result + UNS <= 2 * UNQ * UNS
+{
+  return (UNQ + i % UNQ) * UNS;
+}
+
+/// The length kept in the slot at byte o.
+fn unet_len(u: &UNet, o: u64) -> u64
+  requires o + UNS <= blen(u.q)
+  ensures result <= 65535
+{
+  return cast[u64](bget(u.q, o)) + cast[u64](bget(u.q, o + 1)) * 256;
+}
+
+fn unet_set_len(u: &mut UNet, o: u64, n: u64)
+  requires unet_ok(u) && o + UNS <= blen(u.q) && n <= 65535
+  ensures unet_ok(u)
+{
+  bset(&mut u.q, o, cast[u8](n % 256));
+  bset(&mut u.q, o + 1, cast[u8](n / 256));
+}
+
+/// Moves frames between the adapter on controller `x` and the queues: the
+/// events waiting are taken first, then a frame that arrived is queued for
+/// the stack and a frame the stack queued is sent, if there is room.
+fn unet_exchange(u: &mut UNet, x: &mut Xhci)
+  requires unet_ok(u) && xhci_ok(x)
+  ensures unet_ok(u) && xhci_ok(x)
+{
+  xhci_net_step(&mut x);
+  if u.rn < UNQ {
+    let o = unet_rx_at(wrap_add(u.rh, u.rn));
+    let n = xhci_net_take(&mut x, &mut u.q, o + 8);
+    if n > 0 {
+      unet_set_len(&mut u, o, n);
+      u.rn = u.rn + 1;
+    }
+  }
+  if u.tn > 0 {
+    let o = unet_tx_at(u.th);
+    let n = smaller(unet_len(u, o), NET_MAX);
+    if xhci_net_put(&mut x, u.q, o + 8, n) {
+      u.th = wrap_add(u.th, 1) % UNQ;
+      u.tn = u.tn - 1;
+    }
+  }
+}
+
+enum Card { Virtio(VNet), E1000(E1k), Rtl(Rtl), Ena(Ena), Usb(UNet) }
 
 spec fn card_ok(d: &Card) -> bool {
   (d is Card::Virtio ==> vnet_ok(d.Virtio)) && (d is Card::E1000 ==> e1k_ok(d.E1000)) && (d is Card::Rtl ==> rtl_ok(d.Rtl)) && (d is Card::Ena ==> ena_ok(d.Ena))
+  && (d is Card::Usb ==> unet_ok(d.Usb))
+}
+
+/// The stack's view of the USB adapter on controller `x`, if the card is
+/// one: see `unet_exchange`.
+fn card_net_exchange(d: &mut Card, x: &mut Xhci)
+  requires card_ok(d) && xhci_ok(x)
+  ensures card_ok(d) && xhci_ok(x)
+{
+  match d {
+    Card::Usb(mut u) => {
+      unet_exchange(&mut u, &mut x);
+      d = Card::Usb(u);
+    },
+    Card::Virtio(v) => { d = Card::Virtio(v); },
+    Card::E1000(e) => { d = Card::E1000(e); },
+    Card::Rtl(t) => { d = Card::Rtl(t); },
+    Card::Ena(a) => { d = Card::Ena(a); },
+  }
+}
+
+fn card_is_usb(d: &Card) -> bool {
+  return d is Card::Usb;
 }
 
 fn card_mac(d: &Card) -> u64
@@ -20,6 +122,7 @@ fn card_mac(d: &Card) -> u64
     Card::E1000(e) => { return e.mac % 281474976710656; },
     Card::Rtl(t) => { return t.mac % 281474976710656; },
     Card::Ena(a) => { return a.mac % 281474976710656; },
+    Card::Usb(u) => { return u.mac % 281474976710656; },
   }
 }
 
@@ -29,6 +132,7 @@ fn card_live(d: &Card) -> bool {
     Card::E1000(e) => { return e.live; },
     Card::Rtl(t) => { return t.live; },
     Card::Ena(a) => { return a.live; },
+    Card::Usb(u) => { return true; },
   }
 }
 
@@ -53,6 +157,7 @@ fn card_why(d: &Card) -> u64 {
     Card::Virtio(v) => { return 0; },
     Card::E1000(e) => { return 0; },
     Card::Rtl(t) => { return 0; },
+    Card::Usb(u) => { return 0; },
   }
 }
 
@@ -63,6 +168,7 @@ fn card_irq(d: &Card) -> bool {
     Card::E1000(e) => { return e.irq; },
     Card::Rtl(t) => { return t.irq; },
     Card::Ena(a) => { return false; },
+    Card::Usb(u) => { return false; },
   }
 }
 
@@ -82,6 +188,7 @@ fn card_irq_on(d: &mut Card)
       d = Card::Rtl(t);
     },
     Card::Ena(a) => { d = Card::Ena(a); },
+    Card::Usb(u) => { d = Card::Usb(u); },
   }
 }
 
@@ -104,6 +211,7 @@ fn card_irq_set(d: &mut Card, on: bool)
       d = Card::Rtl(t);
     },
     Card::Ena(a) => { d = Card::Ena(a); },
+    Card::Usb(u) => { d = Card::Usb(u); },
   }
 }
 
@@ -123,6 +231,7 @@ fn card_ack(d: &mut Card)
       d = Card::Rtl(t);
     },
     Card::Ena(a) => { d = Card::Ena(a); },
+    Card::Usb(u) => { d = Card::Usb(u); },
   }
 }
 
@@ -151,6 +260,19 @@ fn card_recv(d: &mut Card, pkt: &mut Bytes) -> u64
       d = Card::Ena(a);
       return n;
     },
+    Card::Usb(mut u) => {
+      if u.rn == 0 {
+        d = Card::Usb(u);
+        return 0;
+      }
+      let o = unet_rx_at(u.rh);
+      let n = smaller(unet_len(u, o), RX_BUF - NET_HDR);
+      bcopy(&mut pkt, 0, u.q, o + 8, n);
+      u.rh = wrap_add(u.rh, 1) % UNQ;
+      u.rn = u.rn - 1;
+      d = Card::Usb(u);
+      return n;
+    },
   }
 }
 
@@ -170,6 +292,7 @@ fn card_rx_flush(d: &mut Card)
       ena_rx_flush(&mut a);
       d = Card::Ena(a);
     },
+    Card::Usb(u) => { d = Card::Usb(u); },
   }
 }
 
@@ -198,6 +321,18 @@ fn card_send(d: &mut Card, pkt: &Bytes, n: u64) -> bool
       d = Card::Ena(a);
       return ok;
     },
+    Card::Usb(mut u) => {
+      if u.tn >= UNQ || n > UNS - 8 {
+        d = Card::Usb(u);
+        return false;
+      }
+      let o = unet_tx_at(wrap_add(u.th, u.tn));
+      bcopy(&mut u.q, o + 8, pkt, 0, n);
+      unet_set_len(&mut u, o, n);
+      u.tn = u.tn + 1;
+      d = Card::Usb(u);
+      return true;
+    },
   }
 }
 
@@ -212,5 +347,8 @@ fn card_free(ports: &mut Ports, win: &mut MmioSpace, d: Card, m: &mut Mem)
     Card::E1000(e) => { mmio_release(&mut win, e1k_free(e, &mut m)); },
     Card::Rtl(t) => { mmio_release(&mut win, rtl_free(t, &mut m)); },
     Card::Ena(a) => { mmio_release(&mut win, ena_free(a, &mut m)); },
+    Card::Usb(u) => {
+      bfree(u.q);
+    },
   }
 }
