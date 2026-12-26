@@ -1,0 +1,1090 @@
+// An eMMC chip or an SD card on an SDHCI controller (SD Host Controller
+// Simplified Specification 2.00 and later; QEMU's -device sdhci-pci). Small
+// PCs and tablets keep their disk on one: the eMMC soldered to the board.
+//
+// The driver polls: one command at a time, data by ADMA2 (a table of page
+// addresses the controller walks), 512-byte sectors. The card is first
+// identified at 400 kHz on one data line, then switched to high speed (up
+// to 52 MHz for eMMC, 50 MHz for SD) on as many lines as controller and card
+// share (8, 4 or 1). The faster modes, which need 1.8 V signalling
+// and tuning (HS200, HS400, UHS-I, DDR), are not used.
+//
+// A write is on the medium when it is reported done: the card's own write
+// cache is off (its state after a reset; a card that has it on gets it
+// turned off), and a write ends only once the card, asked with
+// SEND_STATUS, has left its programming state without an error. So there is
+// nothing for a flush to do.
+//
+// The registers are a block of the device window claimed as an `Mmio`; the
+// controller reaches only the pages lent to it (`Dma`), which come back
+// after it is reset at power off:
+//
+//   tab   the ADMA2 table: 8 bytes per block of a command
+//   buf   identification data, then the data of a command's first block
+//
+// The table's addresses are 32 bits wide, so every page must lie below
+// 4 GiB. Where the controller is: src/x86_64/arch/blk.bastio (sdhci_find).
+
+import "pages.bastio";
+import "bio.bastio";
+import "blkconst.bastio";
+
+const SDHCI_CLASS: u64 = 0x080500;    // a system peripheral, SD host controller; + 1: with DMA
+const SDH_PAGES: u64 = 2;
+const SDH_LEN: u64 = 0x100;            // the standard registers
+const SDH_LOW: u64 = 0x100000000;      // ADMA2's 32-bit addresses end here
+const SDH_SPINS: u64 = 20000000;
+const SDH_IO_SPINS: u64 = 500000000;   // polls a data command may take, as ATA's
+// Register reads that take a millisecond or more (each at least 50 ns, as
+// src/ahci.bastio assumes for RESET_HOLD).
+const SDH_MS: u64 = 20000;
+const SDH_POWER_TRIES: u64 = 1000;     // the card may take a second to power up
+
+const SDH_BLK: u64 = 0x04;             // block size, then (high half) block count
+const SDH_ARG: u64 = 0x08;
+const SDH_CMD: u64 = 0x0C;             // transfer mode, then (high half) the command
+const SDH_RESP: u64 = 0x10;            // four words
+const SDH_STATE: u64 = 0x24;
+const ST_NOCMD: u64 = 1;               // the command line is in use
+const ST_NODAT: u64 = 2;               // the data lines are (also while the card is busy)
+const SDH_HOST: u64 = 0x28;            // host control
+const HC_4BIT: u64 = 2;
+const HC_FAST: u64 = 4;
+const HC_ADMA2: u64 = 0x10;            // DMA select: 32-bit ADMA2
+const HC_8BIT: u64 = 0x20;
+const SDH_POWER: u64 = 0x29;
+const SDH_CLOCK: u64 = 0x2C;
+const SDH_TIMEOUT: u64 = 0x2E;
+const SDH_RESET: u64 = 0x2F;
+const RST_ALL: u64 = 1;
+const RST_LINES: u64 = 6;              // the command and the data circuits
+const SDH_INT: u64 = 0x30;             // status: normal (low half), errors (high half)
+const SDH_INT_EN: u64 = 0x34;          // which bits the status shows
+const SDH_INT_SIG: u64 = 0x38;         // which of them interrupt
+const INT_CMD: u64 = 1;
+const INT_DATA: u64 = 2;               // transfer complete
+const INT_ERR: u64 = 0xFFFF8000;       // the summary bit and every error bit
+const SDH_CAPS: u64 = 0x40;
+const SDH_ADMA: u64 = 0x58;
+const SDH_VERSION: u64 = 0xFE;
+
+// The command register's low byte: what response to expect, and checks.
+const RSP_NONE: u64 = 0;
+const RSP_R1: u64 = 0x1A;              // 48 bits, CRC and index checked (also R6, R7)
+const RSP_R1B: u64 = 0x1B;             // the same, and the card may hold DAT0 busy
+const RSP_R2: u64 = 0x09;              // 136 bits, CRC checked
+const RSP_R3: u64 = 0x02;              // 48 bits, unchecked
+const RSP_DATA: u64 = 0x3A;            // R1, and data moves
+// The transfer mode register.
+const TM_DMA: u64 = 1;
+const TM_COUNT: u64 = 2;
+const TM_STOP: u64 = 4;                // STOP_TRANSMISSION sent by the controller at the end
+const TM_READ: u64 = 0x10;
+const TM_MULTI: u64 = 0x20;
+
+// Card status (an R1 response).
+const CS_ERRORS: u64 = 0xFDF98000;     // every error bit but SWITCH_ERROR (bit 25 only says "locked")
+const CS_SWITCH: u64 = 0x80;           // the last SWITCH failed
+const CS_READY: u64 = 0x100;
+const CARD_TRAN: u64 = 4;              // states: ready for a command,
+const CARD_DIS: u64 = 8;               // and the last of data 5, rcv 6, prg 7, dis 8
+
+// EXT_CSD bytes of an eMMC chip.
+const XC_CACHE: u64 = 33;
+const XC_PART: u64 = 179;              // low 3 bits: which partition is accessed (0: the user area)
+const XC_WIDTH: u64 = 183;
+const XC_TIMING: u64 = 185;
+const XC_TYPE: u64 = 196;              // bit 1: 52 MHz high speed
+const XC_SECTORS: u64 = 212;
+
+// What a command started in the background is waiting for.
+const SDP_IDLE: u64 = 0;
+const SDP_DATA: u64 = 1;               // its data
+const SDP_STATUS: u64 = 2;             // a write: the card's status, until it is programmed
+const SDP_NOTHING: u64 = 3;            // a flush: done already
+
+// Why a controller was not used (the boot log's "reason"; docs/real-hardware.md).
+const SDW_RESET: u64 = 1;              // the controller did not finish its reset
+const SDW_ADMA: u64 = 2;               // it has no ADMA2
+const SDW_CLOCK: u64 = 3;              // its clock did not start
+const SDW_CARD: u64 = 4;               // no card or chip answered
+const SDW_IDENT: u64 = 5;              // identification stopped half-way
+const SDW_SIZE: u64 = 6;               // its size could not be read
+const SDW_PAGES: u64 = 7;              // no free pages below 4 GiB
+const SDW_BAR: u64 = 8;                // its registers are out of reach
+
+struct Sdhci {
+  regs: Mmio,
+  tab: Dma, buf: Dma,
+  sectors: u64,        // 0 when no card could be started
+  mmc: bool,           // eMMC, not an SD card
+  high: bool,          // addressed by sector (larger than 2 GB), not by byte
+  rca: u64,            // the card's address
+  caps: u64,
+  v3: bool,            // the controller follows version 3.00 of the specification or later
+  width: u64,          // data lines in use
+  khz: u64,            // the clock now
+  phase: u64,          // SDP_*
+  wr: bool,            // the command running is a write
+  extra: Vec[Extra],   // empty, or VIO_BATCH - 1 pages (sdh_install): the data pages of blocks 1 on of a batch
+  pages: u64,          // the first `pages` of them are there
+}
+
+spec fn sdh_ok(h: &Sdhci) -> bool {
+  mmio_base(h.regs) % 256 == 0 && mmio_len(h.regs) == SDH_LEN && h.sectors <= 4294967296 && h.rca < 65536
+  && h.caps <= 4294967295 && h.pages < VIO_BATCH && h.phase <= SDP_NOTHING
+}
+
+fn sdr(h: &mut Sdhci, off: u64) -> u64
+  requires sdh_ok(h) && off % 4 == 0 && off + 4 <= SDH_LEN
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase) && result <= 4294967295
+{
+  return cast[u64](mmio_read32(&mut h.regs, off));
+}
+
+fn sdw(h: &mut Sdhci, off: u64, v: u64)
+  requires sdh_ok(h) && off % 4 == 0 && off + 4 <= SDH_LEN && v <= 4294967295
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  mmio_write32(&mut h.regs, off, cast[u32](v));
+}
+
+fn sdw16(h: &mut Sdhci, off: u64, v: u64)
+  requires sdh_ok(h) && off % 2 == 0 && off + 2 <= SDH_LEN && v <= 65535
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  mmio_write16(&mut h.regs, off, cast[u16](v));
+}
+
+fn sdw8(h: &mut Sdhci, off: u64, v: u64)
+  requires sdh_ok(h) && off < SDH_LEN && v <= 255
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  mmio_write8(&mut h.regs, off, cast[u8](v));
+}
+
+/// At least `ms` milliseconds, in register reads.
+fn sdh_pause(h: &mut Sdhci, ms: u64)
+  requires sdh_ok(h) && ms <= 1000
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  let mut i = 0;
+  while i < ms * SDH_MS
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase) && ms <= 1000
+  {
+    sdr(&mut h, SDH_STATE);
+    i = i + 1;
+  }
+}
+
+/// Resets the circuits `what` (RST_*); false if that never ends.
+fn sdh_reset(h: &mut Sdhci, what: u64) -> bool
+  requires sdh_ok(h) && what <= 7
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  sdw8(&mut h, SDH_RESET, what);
+  let mut i = 0;
+  while i < SDH_SPINS
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+  {
+    if cast[u64](mmio_read8(&mut h.regs, SDH_RESET)) & what == 0 {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Waits until none of the state bits `mask` is set.
+fn sdh_quiet(h: &mut Sdhci, mask: u64) -> bool
+  requires sdh_ok(h)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  let mut i = 0;
+  while i < SDH_SPINS
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+  {
+    if sdr(&mut h, SDH_STATE) & mask == 0 {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Issues command `idx` with `arg`, expecting response `rsp`, in transfer
+/// mode `mode` (0 without data). The lines it needs are known to be free.
+fn sdh_issue(h: &mut Sdhci, idx: u64, arg: u64, rsp: u64, mode: u64)
+  requires sdh_ok(h) && idx < 64 && arg <= 4294967295 && rsp < 256 && mode < 65536
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  sdw(&mut h, SDH_INT, 4294967295);
+  sdw(&mut h, SDH_ARG, arg);
+  sdw(&mut h, SDH_CMD, (idx * 256 + rsp) * 65536 + mode);
+}
+
+/// Waits for one of the status bits `want`; false on an error (or if
+/// nothing happens), after resetting the command and data circuits.
+fn sdh_wait(h: &mut Sdhci, want: u64) -> bool
+  requires sdh_ok(h)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  let mut i = 0;
+  while i < SDH_SPINS
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+  {
+    let s = sdr(&mut h, SDH_INT);
+    if s & INT_ERR != 0 {
+      i = SDH_SPINS;
+    } else if s & want != 0 {
+      return true;
+    } else {
+      i = i + 1;
+    }
+  }
+  sdh_reset(&mut h, RST_LINES);
+  return false;
+}
+
+/// Runs a command without data to its end, the card's busy time included.
+/// The response is then in the response registers.
+fn sdh_cmd(h: &mut Sdhci, idx: u64, arg: u64, rsp: u64) -> bool
+  requires sdh_ok(h) && idx < 64 && arg <= 4294967295 && rsp < 256
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  if !sdh_quiet(&mut h, ST_NOCMD | ST_NODAT) {
+    return false;
+  }
+  sdh_issue(&mut h, idx, arg, rsp, 0);
+  if !sdh_wait(&mut h, INT_CMD) {
+    return false;
+  }
+  if rsp == RSP_R1B {
+    return sdh_quiet(&mut h, ST_NODAT);
+  }
+  return true;
+}
+
+/// An SD application command: APP_CMD, then the command.
+fn sdh_acmd(h: &mut Sdhci, idx: u64, arg: u64, rsp: u64) -> bool
+  requires sdh_ok(h) && idx < 64 && arg <= 4294967295 && rsp < 256
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  return sdh_cmd(&mut h, 55, h.rca * 65536, RSP_R1) && sdh_cmd(&mut h, idx, arg, rsp);
+}
+
+/// Entry i of the ADMA2 table: `n` bytes (up to 4096) at `phys`; `last`
+/// ends the table.
+fn sdh_desc(h: &mut Sdhci, i: u64, phys: u64, n: u64, last: bool)
+  requires sdh_ok(h) && i < VIO_BATCH && n <= 4096
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  let mut attr = 0x21;                 // valid, transfer data
+  if last {
+    attr = 0x23;
+  }
+  dma_write32(&mut h.tab, i * 8, cast[u32](n * 65536 + attr));
+  dma_write32(&mut h.tab, i * 8 + 4, cast[u32](phys % SDH_LOW));
+}
+
+/// Issues data command `idx` for `cnt` blocks of `size` bytes, through the
+/// pages the table names.
+fn sdh_fire(h: &mut Sdhci, idx: u64, arg: u64, size: u64, cnt: u64, mode: u64)
+  requires sdh_ok(h) && idx < 64 && arg <= 4294967295 && size <= 512 && cnt < 65536 && mode < 65536
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  sdw(&mut h, SDH_BLK, cnt * 65536 + size);
+  let t = dma_phys(h.tab);
+  sdw(&mut h, SDH_ADMA, t % SDH_LOW);
+  sdh_issue(&mut h, idx, arg, RSP_DATA, mode);
+}
+
+/// Reads the `size` bytes (64 or 512) that command `idx` answers with into
+/// the data page.
+fn sdh_get(h: &mut Sdhci, idx: u64, arg: u64, size: u64) -> bool
+  requires sdh_ok(h) && idx < 64 && arg <= 4294967295 && size <= 512
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  if !sdh_quiet(&mut h, ST_NOCMD | ST_NODAT) {
+    return false;
+  }
+  let p = dma_phys(h.buf);
+  sdh_desc(&mut h, 0, p, size, true);
+  sdh_fire(&mut h, idx, arg, size, 1, TM_DMA + TM_READ);
+  return sdh_wait(&mut h, INT_DATA);
+}
+
+/// The card's status is asked until it is ready for the next command. The
+/// last status, or 4294967295 (every error bit) if it did not answer or
+/// never became ready.
+fn sdh_status(h: &mut Sdhci) -> u64
+  requires sdh_ok(h)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase) && result <= 4294967295
+{
+  let mut i = 0;
+  while i < SDH_SPINS / 16
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+  {
+    if !sdh_cmd(&mut h, 13, h.rca * 65536, RSP_R1) {
+      return 4294967295;
+    }
+    let r = sdr(&mut h, SDH_RESP);
+    if r / 512 % 16 == CARD_TRAN && r & CS_READY != 0 {
+      return r;
+    }
+    i = i + 1;
+  }
+  return 4294967295;
+}
+
+/// Sets byte `idx` of an eMMC chip's EXT_CSD to `v`.
+fn sdh_switch(h: &mut Sdhci, idx: u64, v: u64) -> bool
+  requires sdh_ok(h) && idx < 256 && v < 256
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  if !sdh_cmd(&mut h, 6, 0x3000000 + idx * 65536 + v * 256, RSP_R1B) {
+    return false;
+  }
+  return sdh_status(&mut h) & (CS_ERRORS | CS_SWITCH) == 0;
+}
+
+/// Runs the card's clock at `khz` or the next slower rate the controller
+/// has. An unstated base clock counts as the fastest there can be, so the
+/// clock only comes out slower.
+fn sdh_clock(h: &mut Sdhci, khz: u64) -> bool
+  requires sdh_ok(h) && 1 <= khz && khz <= 100000
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  let mut base = h.caps / 256 % 64 * 1000;
+  if h.v3 {
+    base = h.caps / 256 % 256 * 1000;
+  }
+  if base == 0 {
+    base = 255000;
+  }
+  // The clock is base / (2 * n), or base itself for n = 0. Version 2 takes
+  // only powers of two up to 128, version 3 any n up to 1023.
+  let mut n = 0;
+  if base > khz {
+    if h.v3 {
+      n = (base + 2 * khz - 1) / (2 * khz);
+      if n > 1023 {
+        n = 1023;
+      }
+    } else {
+      n = 1;
+      while n < 128 && base > khz * 2 * n
+        invariant sdh_ok(h) && 1 <= n && n <= 128 && khz <= 100000 && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+      {
+        if n <= 64 {
+          n = n * 2;
+        } else {
+          n = 128;
+        }
+      }
+    }
+  }
+  sdw16(&mut h, SDH_CLOCK, 0);
+  let div = n % 256 * 256 + n / 256 % 4 * 64;
+  sdw16(&mut h, SDH_CLOCK, div + 1);         // the controller's own clock first
+  let mut i = 0;
+  let mut on = false;
+  while i < SDH_SPINS && !on
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+  {
+    on = cast[u64](mmio_read16(&mut h.regs, SDH_CLOCK)) / 2 % 2 == 1;
+    i = i + 1;
+  }
+  if !on {
+    return false;
+  }
+  sdw16(&mut h, SDH_CLOCK, div + 5);         // then the card's
+  if n == 0 {
+    h.khz = base;
+  } else {
+    h.khz = base / (2 * n);
+  }
+  return true;
+}
+
+/// Host control for `width` data lines, at high speed or not, with ADMA2.
+fn sdh_lines(h: &mut Sdhci, width: u64, fast: bool)
+  requires sdh_ok(h)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  let mut v = HC_ADMA2;
+  if width == 8 {
+    v = v + HC_8BIT;
+  } else if width == 4 {
+    v = v + HC_4BIT;
+  }
+  if fast {
+    v = v + HC_FAST;
+  }
+  sdw8(&mut h, SDH_HOST, v);
+  h.width = width;
+}
+
+/// Wakes the card: an SD card if one answers SEND_OP_COND as such, else an
+/// eMMC chip. True once it says it has powered up.
+fn sdh_wake(h: &mut Sdhci) -> bool
+  requires sdh_ok(h) && h.phase == SDP_IDLE
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == SDP_IDLE
+{
+  h.rca = 0;
+  sdh_cmd(&mut h, 0, 0, RSP_NONE);
+  // SEND_IF_COND (2.7-3.6 V, check pattern AA): cards from version 2.00 on
+  // echo it, and only they may be told that the host knows large cards.
+  let mut arg = 0xFF8000;
+  if sdh_cmd(&mut h, 8, 0x1AA, RSP_R1) && sdr(&mut h, SDH_RESP) % 4096 == 0x1AA {
+    arg = 0x40FF8000;
+  }
+  let mut i = 0;
+  let mut sd = true;
+  while i < SDH_POWER_TRIES && sd
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == SDP_IDLE && arg <= 0x40FF8000
+  {
+    if sdh_acmd(&mut h, 41, arg, RSP_R3) {
+      let r = sdr(&mut h, SDH_RESP);
+      if r / 0x80000000 == 1 {
+        h.mmc = false;
+        h.high = r / 0x40000000 % 2 == 1;
+        return true;
+      }
+      sdh_pause(&mut h, 1);
+    } else {
+      sd = false;
+    }
+    i = i + 1;
+  }
+  if sd {
+    return false;                      // an SD card that never got ready
+  }
+  sdh_cmd(&mut h, 0, 0, RSP_NONE);
+  sdh_pause(&mut h, 1);
+  i = 0;
+  while i < SDH_POWER_TRIES
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == SDP_IDLE
+  {
+    // SEND_OP_COND: both voltage ranges, and the host addresses sectors.
+    if !sdh_cmd(&mut h, 1, 0x40FF8080, RSP_R3) {
+      return false;
+    }
+    let r = sdr(&mut h, SDH_RESP);
+    if r / 0x80000000 == 1 {
+      h.mmc = true;
+      h.high = r / 0x20000000 % 4 == 2;
+      return true;
+    }
+    sdh_pause(&mut h, 1);
+    i = i + 1;
+  }
+  return false;
+}
+
+/// The size in sectors that a version 1 CSD states, from words 1 and 2 of
+/// the response (which leaves out the CSD's lowest 8 bits).
+fn csd_sectors(w1: u64, w2: u64) -> u64
+  requires w1 <= 4294967295 && w2 <= 4294967295
+  ensures result <= 4294967296
+{
+  let size = w2 % 4 * 1024 + w1 / 4194304;     // C_SIZE, 12 bits
+  let mult = w1 / 128 % 8;                     // C_SIZE_MULT
+  let len = w2 / 256 % 16;                     // READ_BL_LEN: 9, 10 or 11
+  if len < 9 || len > 11 {
+    return 0;
+  }
+  let mut n = (size + 1) * 4;
+  let mut i = 0;
+  while i < mult + (len - 9)
+    invariant n <= 4294967296
+  {
+    if n > 2147483648 {
+      return 0;
+    }
+    n = n * 2;
+    i = i + 1;
+  }
+  return n;
+}
+
+/// Switches a selected eMMC chip (version 4 or later) to its user area, no
+/// cache, high speed and as many data lines as work, and reads its size.
+/// Returns that, or 0 where EXT_CSD does not say.
+fn mmc_setup(h: &mut Sdhci) -> u64
+  requires sdh_ok(h) && h.phase == SDP_IDLE
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == SDP_IDLE && result <= 4294967295
+{
+  if !sdh_get(&mut h, 8, 0, 512) {
+    return 0;
+  }
+  let sectors = cast[u64](dma_read32(&mut h.buf, XC_SECTORS));
+  let part = cast[u64](dma_read8(&mut h.buf, XC_PART));
+  let cache = cast[u64](dma_read8(&mut h.buf, XC_CACHE));
+  let kind = cast[u64](dma_read8(&mut h.buf, XC_TYPE));
+  if part % 8 != 0 && !sdh_switch(&mut h, XC_PART, part - part % 8) {
+    return 0;
+  }
+  if cache % 2 == 1 && !sdh_switch(&mut h, XC_CACHE, 0) {
+    return 0;
+  }
+  let mut fast = false;
+  if kind / 2 % 2 == 1 && h.caps / 0x200000 % 2 == 1 && sdh_switch(&mut h, XC_TIMING, 1) {
+    fast = true;
+  }
+  sdh_lines(&mut h, 1, fast);
+  if fast && !sdh_clock(&mut h, 52000) {
+    return 0;
+  }
+  if !fast && !sdh_clock(&mut h, 25000) {
+    return 0;
+  }
+  // The widest bus over which the chip's own description still reads the
+  // same: how many lines the board wired is written nowhere.
+  let mut w = 4;
+  if h.v3 && h.caps / 0x40000 % 2 == 1 {
+    w = 8;
+  }
+  while w >= 4
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == SDP_IDLE && w <= 8 && sectors <= 4294967295
+  {
+    if sdh_switch(&mut h, XC_WIDTH, w / 4) {
+      sdh_lines(&mut h, w, fast);
+      dma_write32(&mut h.buf, XC_SECTORS, 0);
+      if sdh_get(&mut h, 8, 0, 512) && cast[u64](dma_read32(&mut h.buf, XC_SECTORS)) == sectors
+        && cast[u64](dma_read8(&mut h.buf, XC_TYPE)) == kind {
+        return sectors;
+      }
+      sdh_status(&mut h);
+    }
+    w = w / 2;
+    if w < 4 {
+      w = 0;
+    }
+  }
+  sdh_switch(&mut h, XC_WIDTH, 0);
+  sdh_lines(&mut h, 1, fast);
+  return sectors;
+}
+
+/// Switches a selected SD card to four data lines and, where controller and
+/// card have it (`classes`: the CSD's command classes), to high speed.
+fn sd_setup(h: &mut Sdhci, classes: u64) -> bool
+  requires sdh_ok(h) && h.phase == SDP_IDLE
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == SDP_IDLE
+{
+  if !sdh_clock(&mut h, 25000) {
+    return false;
+  }
+  if sdh_acmd(&mut h, 6, 2, RSP_R1) {
+    sdh_lines(&mut h, 4, false);
+  }
+  // SWITCH_FUNC: function group 1 to 1 (high speed). The answer's byte 16
+  // says in its low half which function was chosen.
+  if classes / 1024 % 2 == 1 && h.caps / 0x200000 % 2 == 1 && sdh_get(&mut h, 6, 0x80FFFFF1, 64)
+    && cast[u64](dma_read8(&mut h.buf, 16)) % 16 == 1 {
+    let w = h.width;
+    sdh_lines(&mut h, w, true);
+    return sdh_clock(&mut h, 50000);
+  }
+  return true;
+}
+
+/// Brings up the controller and the card on it: 0, with the card's size in
+/// h.sectors, or the reason it failed (SDW_*).
+fn sdh_start(h: &mut Sdhci) -> u64
+  requires sdh_ok(h) && h.phase == SDP_IDLE && h.sectors == 0
+  ensures sdh_ok(h) && h.phase == SDP_IDLE && (result != 0 ==> h.sectors == 0)
+{
+  if !sdh_reset(&mut h, RST_ALL) {
+    return SDW_RESET;
+  }
+  let caps = sdr(&mut h, SDH_CAPS);
+  h.caps = caps;
+  let ver = cast[u64](mmio_read16(&mut h.regs, SDH_VERSION)) % 256;
+  h.v3 = ver >= 2;
+  if ver == 0 || caps / 0x80000 % 2 == 0 {
+    return SDW_ADMA;
+  }
+  if dma_phys(h.tab) > SDH_LOW - 4096 || dma_phys(h.buf) > SDH_LOW - 4096 {
+    return SDW_PAGES;
+  }
+  sdw(&mut h, SDH_INT_SIG, 0);
+  sdw(&mut h, SDH_INT_EN, 4294967295);
+  // The highest voltage it has (3.3, 3.0 or 1.8 V), then the power.
+  let mut volt = 0xA;
+  if caps / 0x1000000 % 2 == 1 {
+    volt = 0xE;
+  } else if caps / 0x2000000 % 2 == 1 {
+    volt = 0xC;
+  }
+  sdw8(&mut h, SDH_POWER, volt);
+  sdw8(&mut h, SDH_POWER, volt + 1);
+  sdw8(&mut h, SDH_TIMEOUT, 0xE);            // the longest data timeout
+  sdh_lines(&mut h, 1, false);
+  if !sdh_clock(&mut h, 400) {
+    return SDW_CLOCK;
+  }
+  sdh_pause(&mut h, 2);                      // 74 clocks and more
+  if !sdh_wake(&mut h) {
+    return SDW_CARD;
+  }
+  // ALL_SEND_CID, then the card's address (an SD card chooses it, an eMMC
+  // chip is given it), its CSD, and SELECT_CARD.
+  if !sdh_cmd(&mut h, 2, 0, RSP_R2) {
+    return SDW_IDENT;
+  }
+  if h.mmc {
+    h.rca = 1;
+    if !sdh_cmd(&mut h, 3, 65536, RSP_R1) {
+      return SDW_IDENT;
+    }
+  } else {
+    if !sdh_cmd(&mut h, 3, 0, RSP_R1) {
+      return SDW_IDENT;
+    }
+    h.rca = sdr(&mut h, SDH_RESP) / 65536;
+  }
+  if !sdh_cmd(&mut h, 9, h.rca * 65536, RSP_R2) {
+    return SDW_IDENT;
+  }
+  // The CSD, less its lowest 8 bits.
+  let w1 = sdr(&mut h, SDH_RESP + 4);
+  let w2 = sdr(&mut h, SDH_RESP + 8);
+  let w3 = sdr(&mut h, SDH_RESP + 12);
+  if !sdh_cmd(&mut h, 7, h.rca * 65536, RSP_R1B) || sdh_status(&mut h) & CS_ERRORS != 0 {
+    return SDW_IDENT;
+  }
+  let mut n = 0;
+  if h.mmc {
+    if w3 / 262144 % 16 >= 4 {
+      n = mmc_setup(&mut h);
+    }
+    if n == 0 && !h.high {
+      n = csd_sectors(w1, w2);
+    }
+  } else {
+    if w3 / 4194304 % 4 == 1 {
+      n = (w1 / 256 % 4194304 + 1) * 1024;
+    } else if w3 / 4194304 % 4 == 0 {
+      n = csd_sectors(w1, w2);
+    }
+    if n != 0 && !sd_setup(&mut h, w2 / 4096) {
+      return SDW_CLOCK;
+    }
+  }
+  // Sectors are 512 bytes; a byte-addressed card is told so, and reaches
+  // no further than 4 GiB.
+  if n == 0 || (!h.high && (n > 8388608 || !sdh_cmd(&mut h, 16, 512, RSP_R1))) {
+    return SDW_SIZE;
+  }
+  if n > 4294967296 {
+    n = 4294967296;
+  }
+  h.sectors = n;
+  return 0;
+}
+
+/// Starts the card on the controller whose registers are `regs`, lending
+/// it two pages. Without one, `sectors` stays 0 and `why` says why.
+fn sdh_new(regs: Mmio, f0: Frame, f1: Frame, why: &mut u64) -> Sdhci
+  requires mmio_base(regs) % 256 == 0 && mmio_len(regs) == SDH_LEN
+  ensures sdh_ok(result) && mmio_base(result.regs) == mmio_base(regs) && vlen(result.extra) == 0
+{
+  let mut h = Sdhci { regs: regs, tab: dma_lend(f0), buf: dma_lend(f1), sectors: 0, mmc: false, high: false, rca: 0,
+    caps: 0, v3: false, width: 1, khz: 0, phase: SDP_IDLE, wr: false, extra: vec_new[Extra](), pages: 0 };
+  why = sdh_start(&mut h);
+  return h;
+}
+
+/// Resets the controller (so it lets go of the pages) and takes the pages
+/// back. Returns the registers.
+fn sdh_free(h: Sdhci, m: &mut Mem) -> Mmio
+  requires sdh_ok(h) && mem_ok(m)
+  ensures mem_ok(m) && mmio_base(result) == mmio_base(h.regs) && mmio_len(result) == mmio_len(h.regs)
+{
+  let mut d = h;
+  sdh_reset(&mut d, RST_ALL);
+  give_page(&mut m, dma_take(d.tab));
+  give_page(&mut m, dma_take(d.buf));
+  while vec_len(d.extra) > 0
+    invariant mem_ok(m)
+  {
+    match vec_pop(&mut d.extra) {
+      Extra::None => {},
+      Extra::Page(x) => { give_page(&mut m, dma_take(x)); },
+    }
+  }
+  vec_free(d.extra);
+  return d.regs;
+}
+
+/// After an error in a data command: resets the lines, ends the transfer in
+/// the card, and waits for it to be ready again.
+fn sdh_recover(h: &mut Sdhci)
+  requires sdh_ok(h)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == SDP_IDLE
+{
+  sdh_reset(&mut h, RST_LINES);
+  sdh_cmd(&mut h, 12, 0, RSP_R1B);
+  sdh_status(&mut h);
+  h.phase = SDP_IDLE;
+}
+
+/// Issues the read or write of `cnt` sectors from `lba`, whose pages are in
+/// the table. False if they are not all on the card or it stays busy.
+fn sdh_go(h: &mut Sdhci, lba: u64, cnt: u64, wr: bool) -> bool
+  requires sdh_ok(h) && 1 <= cnt && cnt <= 8 * VIO_BATCH && h.phase == SDP_IDLE
+  ensures sdh_ok(h) && h.sectors == old(h.sectors)
+  ensures (result ==> h.phase == SDP_DATA) && (!result ==> h.phase == SDP_IDLE)
+{
+  if lba >= h.sectors || h.sectors - lba < cnt {
+    return false;
+  }
+  let mut arg = lba;
+  if !h.high {
+    if lba >= 8388608 {
+      return false;
+    }
+    arg = lba * 512;
+  }
+  if !sdh_quiet(&mut h, ST_NOCMD | ST_NODAT) {
+    return false;
+  }
+  let mut idx = 17;                          // READ_SINGLE_BLOCK
+  let mut mode = TM_DMA + TM_READ;
+  if wr {
+    idx = 24;                                // WRITE_BLOCK
+    mode = TM_DMA;
+  }
+  if cnt > 1 {
+    idx = idx + 1;                           // the _MULTIPLE_ commands
+    mode = mode + TM_COUNT + TM_STOP + TM_MULTI;
+  }
+  h.wr = wr;
+  sdh_fire(&mut h, idx, arg, 512, cnt, mode);
+  h.phase = SDP_DATA;
+  return true;
+}
+
+/// Looks at the running command once: BIO_RUNNING, BIO_OK or BIO_FAILED
+/// (it is then over), or BIO_IDLE if there is none.
+fn sdh_step(h: &mut Sdhci) -> u64
+  requires sdh_ok(h)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && result <= BIO_IDLE
+  ensures (result == BIO_RUNNING) == (h.phase != SDP_IDLE)
+{
+  if h.phase == SDP_IDLE {
+    return BIO_IDLE;
+  }
+  if h.phase == SDP_NOTHING {
+    h.phase = SDP_IDLE;
+    return BIO_OK;
+  }
+  let s = sdr(&mut h, SDH_INT);
+  if s & INT_ERR != 0 {
+    sdh_recover(&mut h);
+    return BIO_FAILED;
+  }
+  if h.phase == SDP_DATA {
+    if s & INT_DATA == 0 {
+      return BIO_RUNNING;
+    }
+    if !h.wr {
+      h.phase = SDP_IDLE;
+      return BIO_OK;
+    }
+    h.phase = SDP_STATUS;
+  } else {
+    if s & INT_CMD == 0 {
+      return BIO_RUNNING;
+    }
+    let r = sdr(&mut h, SDH_RESP);
+    let st = r / 512 % 16;
+    if r & CS_ERRORS != 0 || st < CARD_TRAN || st > CARD_DIS {
+      sdh_recover(&mut h);
+      return BIO_FAILED;
+    }
+    if st == CARD_TRAN && r & CS_READY != 0 {
+      h.phase = SDP_IDLE;
+      return BIO_OK;
+    }
+  }
+  // Written, but maybe still being programmed: ask the card (again). A
+  // status needs only the command line, which the last command has left.
+  if sdr(&mut h, SDH_STATE) & ST_NOCMD != 0 && !sdh_quiet(&mut h, ST_NOCMD) {
+    sdh_recover(&mut h);
+    return BIO_FAILED;
+  }
+  sdh_issue(&mut h, 13, h.rca * 65536, RSP_R1, 0);
+  return BIO_RUNNING;
+}
+
+/// Waits for the command sdh_go issued; true if it went well.
+fn sdh_finish(h: &mut Sdhci) -> bool
+  requires sdh_ok(h) && h.phase != SDP_IDLE
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == SDP_IDLE
+{
+  let mut i = 0;
+  while i < SDH_IO_SPINS
+    invariant sdh_ok(h) && h.sectors == old(h.sectors) && h.phase != SDP_IDLE
+  {
+    let st = sdh_step(&mut h);
+    if st != BIO_RUNNING {
+      return st == BIO_OK;
+    }
+    i = i + 1;
+  }
+  sdh_recover(&mut h);
+  return false;
+}
+
+/// Reads or writes the `cnt` sectors (1 to 8) from `lba` through the data
+/// page, to the end. Fails while a command started by sdh_begin runs.
+fn sdh_io(h: &mut Sdhci, lba: u64, cnt: u64, wr: bool) -> bool
+  requires sdh_ok(h) && 1 <= cnt && cnt <= 8
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  if h.phase != SDP_IDLE {
+    return false;
+  }
+  let p = dma_phys(h.buf);
+  sdh_desc(&mut h, 0, p, cnt * 512, true);
+  return sdh_go(&mut h, lba, cnt, wr) && sdh_finish(&mut h);
+}
+
+/// Reads sector `lba` into buf[0..512]. Returns false if the card fails or
+/// the sector is past its end.
+fn sdh_read(h: &mut Sdhci, lba: u64, buf: &mut Bytes) -> bool
+  requires sdh_ok(h) && blen(buf) >= 512
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && blen(buf) == old(blen(buf))
+{
+  if !sdh_io(&mut h, lba, 1, false) {
+    return false;
+  }
+  dma_to_bytes(&mut buf, 0, &mut h.buf, 0, 512);
+  return true;
+}
+
+/// Writes buf[0..512] to sector `lba`; it is on the medium afterwards.
+fn sdh_write(h: &mut Sdhci, lba: u64, buf: &Bytes) -> bool
+  requires sdh_ok(h) && blen(buf) >= 512
+  ensures sdh_ok(h) && h.sectors == old(h.sectors)
+{
+  if h.phase != SDP_IDLE {
+    return false;
+  }
+  bytes_to_dma(&mut h.buf, 0, buf, 0, 512);
+  return sdh_io(&mut h, lba, 1, true);
+}
+
+/// Reads the 4 KiB block at sector `lba` into out[at..at + 4096].
+fn sdh_read_block(h: &mut Sdhci, lba: u64, out: &mut Bytes, at: u64) -> bool
+  requires sdh_ok(h) && at + 4096 <= blen(out)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && blen(out) == old(blen(out))
+{
+  if !sdh_io(&mut h, lba, 8, false) {
+    return false;
+  }
+  dma_to_bytes(&mut out, at, &mut h.buf, 0, 4096);
+  return true;
+}
+
+/// Writes src[at..at + 4096] to the 4 KiB block at sector `lba`; it is on
+/// the medium afterwards.
+fn sdh_write_block(h: &mut Sdhci, lba: u64, src: &Bytes, at: u64) -> bool
+  requires sdh_ok(h) && at + 4096 <= blen(src)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors)
+{
+  if h.phase != SDP_IDLE {
+    return false;
+  }
+  bytes_to_dma(&mut h.buf, 0, src, at, 4096);
+  return sdh_io(&mut h, lba, 8, true);
+}
+
+// Commands that run while the kernel does something else (see
+// src/bio.bastio): one at a time.
+
+/// Starts reading or writing (from src[at..at + 4096]) the block at sector
+/// `lba`. A flush has nothing to do: a finished write is on the medium.
+/// False if a command is already running or the block is not whole on the card.
+fn sdh_begin(h: &mut Sdhci, op: u64, lba: u64, src: &Bytes, at: u64) -> bool
+  requires sdh_ok(h) && op <= BIO_FLUSH && at + 4096 <= blen(src)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors)
+{
+  if h.phase != SDP_IDLE {
+    return false;
+  }
+  if op == BIO_FLUSH {
+    h.phase = SDP_NOTHING;
+    return true;
+  }
+  if op == BIO_WRITE {
+    bytes_to_dma(&mut h.buf, 0, src, at, 4096);
+  }
+  let p = dma_phys(h.buf);
+  sdh_desc(&mut h, 0, p, 4096, true);
+  return sdh_go(&mut h, lba, 8, op == BIO_WRITE);
+}
+
+/// Copies the data page (a finished read's block) to out[at..at + 4096].
+fn sdh_fetch(h: &mut Sdhci, out: &mut Bytes, at: u64)
+  requires sdh_ok(h) && at + 4096 <= blen(out)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && blen(out) == old(blen(out))
+{
+  dma_to_bytes(&mut out, at, &mut h.buf, 0, 4096);
+}
+
+/// Gives the driver the pages of batched commands: `extra` holds
+/// VIO_BATCH - 1 entries, data pages for blocks 1 on; `pages` of them (from
+/// the first) are there, all below 4 GiB (sdh_extra).
+fn sdh_install(h: &mut Sdhci, extra: Vec[Extra], pages: u64)
+  requires sdh_ok(h) && vlen(extra) == VIO_BATCH - 1 && pages < VIO_BATCH && vlen(h.extra) == 0
+  ensures sdh_ok(h) && mmio_base(h.regs) == old(mmio_base(h.regs)) && mmio_len(h.regs) == old(mmio_len(h.regs))
+{
+  vec_free(h.extra);
+  h.extra = extra;
+  h.pages = pages;
+}
+
+/// Lends a page for batched commands, or gives it back if the table's
+/// 32-bit addresses do not reach it.
+fn sdh_extra(m: &mut Mem, f: Frame) -> Extra
+  requires mem_ok(m)
+  ensures mem_ok(m)
+{
+  let d = dma_lend(f);
+  if dma_phys(d) > SDH_LOW - 4096 {
+    give_page(&mut m, dma_take(d));
+    return Extra::None;
+  }
+  return Extra::Page(d);
+}
+
+/// The address of extra data page i, or 0 if it is not there.
+fn sdh_extra_addr(h: &mut Sdhci, i: u64) -> u64
+  requires sdh_ok(h)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == old(h.phase)
+{
+  if i >= vec_len(h.extra) {
+    return 0;
+  }
+  match vec_swap(&mut h.extra, i, Extra::None) {
+    Extra::None => { return 0; },
+    Extra::Page(x) => {
+      let a = dma_phys(x);
+      match vec_swap(&mut h.extra, i, Extra::Page(x)) {
+        Extra::None => {},
+        Extra::Page(_y) => { unreachable; },
+      }
+      return a;
+    },
+  }
+}
+
+/// How many consecutive blocks from sector `lba` one command can take (up
+/// to `want`): the pages there are, and the end of the card.
+fn sdh_room(h: &Sdhci, lba: u64, want: u64) -> u64
+  requires sdh_ok(h)
+  ensures result >= 1 && result <= VIO_BATCH
+{
+  if want <= 1 || lba >= h.sectors {
+    return 1;
+  }
+  let mut c = want;
+  if c > h.pages + 1 {
+    c = h.pages + 1;
+  }
+  let left = (h.sectors - lba) / 8;
+  if c > left {
+    c = left;
+  }
+  if c < 1 {
+    return 1;
+  }
+  return c;
+}
+
+/// Starts reading `cnt` (from sdh_room) consecutive blocks from sector
+/// `lba` in one command: the first into the data page, the rest into the
+/// extra pages. With `wr`, writes the blocks sdh_stage put in place instead.
+/// False if a command is running or a page is missing.
+fn sdh_begin_n(h: &mut Sdhci, lba: u64, cnt: u64, wr: bool) -> bool
+  requires sdh_ok(h) && cnt >= 1 && cnt <= VIO_BATCH
+  ensures sdh_ok(h) && h.sectors == old(h.sectors)
+{
+  if h.phase != SDP_IDLE || cnt > h.pages + 1 {
+    return false;
+  }
+  let p = dma_phys(h.buf);
+  sdh_desc(&mut h, 0, p, 4096, cnt == 1);
+  let mut k = 1;
+  while k < cnt
+    invariant k >= 1 && k <= cnt && cnt <= VIO_BATCH && sdh_ok(h) && h.sectors == old(h.sectors) && h.phase == SDP_IDLE
+  {
+    let a = sdh_extra_addr(&mut h, k - 1);
+    if a == 0 {
+      return false;
+    }
+    sdh_desc(&mut h, k, a, 4096, k + 1 == cnt);
+    k = k + 1;
+  }
+  return sdh_go(&mut h, lba, cnt * 8, wr);
+}
+
+/// Puts src[at ..] where block j of the next sdh_begin_n write is taken
+/// from. False where there is no such page.
+fn sdh_stage(h: &mut Sdhci, j: u64, src: &Bytes, at: u64) -> bool
+  requires sdh_ok(h)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors)
+{
+  if h.phase != SDP_IDLE || at > blen(src) || blen(src) - at < 4096 {
+    return false;
+  }
+  if j == 0 {
+    bytes_to_dma(&mut h.buf, 0, src, at, 4096);
+    return true;
+  }
+  if j > h.pages || j > vec_len(h.extra) {
+    return false;
+  }
+  match vec_swap(&mut h.extra, j - 1, Extra::None) {
+    Extra::None => { return false; },
+    Extra::Page(x) => {
+      let mut d = x;
+      bytes_to_dma(&mut d, 0, src, at, 4096);
+      match vec_swap(&mut h.extra, j - 1, Extra::Page(d)) {
+        Extra::None => {},
+        Extra::Page(_y) => { unreachable; },
+      }
+      return true;
+    },
+  }
+}
+
+/// After a read started by sdh_begin_n has finished well: block j of it
+/// into out[at .. at + 4096].
+fn sdh_fetch_n(h: &mut Sdhci, j: u64, out: &mut Bytes, at: u64)
+  requires sdh_ok(h) && at + 4096 <= blen(out)
+  ensures sdh_ok(h) && h.sectors == old(h.sectors) && blen(out) == old(blen(out))
+{
+  if j == 0 {
+    dma_to_bytes(&mut out, at, &mut h.buf, 0, 4096);
+    return;
+  }
+  if j > h.pages || j > vec_len(h.extra) {
+    return;
+  }
+  match vec_swap(&mut h.extra, j - 1, Extra::None) {
+    Extra::None => {},
+    Extra::Page(x) => {
+      let mut d = x;
+      dma_to_bytes(&mut out, at, &mut d, 0, 4096);
+      match vec_swap(&mut h.extra, j - 1, Extra::Page(d)) {
+        Extra::None => {},
+        Extra::Page(_y) => { unreachable; },
+      }
+    },
+  }
+}
