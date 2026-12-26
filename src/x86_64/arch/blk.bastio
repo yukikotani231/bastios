@@ -328,18 +328,35 @@ fn sdhci_find(pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64,
   ensures mem_ok(m) && pci_ok(pci) && (result is Drive::Sd ==> sdh_ok(result.Sd)) && !(result is Drive::Nvme) && !(result is Drive::Ahci)
   ensures forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) && !drive_claims(result, a) ==> mmio_free(win, a)
 {
+  let mut dev = PCI_NONE;
   if at != 0 {
+    // If PCI does show it, it may still have to be turned on there.
+    dev = sdhci_next(&mut pci, 0);
+    while dev < PCI_NONE
+      invariant pci_ok(pci)
+    {
+      if pci_mem_bar64(&mut pci, dev) == at {
+        pci_enable(&mut pci, dev);
+        pci_wake(&mut pci, dev);
+      }
+      dev = sdhci_next(&mut pci, dev + 1);
+    }
     return sdhci_at(&mut m, &mut win, lo, hi, lo2, hi2, at, &mut why);
   }
   scc_unhide(&mut pci);
-  let mut dev = sdhci_next(&mut pci, 0);
+  dev = sdhci_next(&mut pci, 0);
   while dev < PCI_NONE
     invariant pci_ok(pci) && mem_ok(m)
     invariant forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) ==> mmio_free(win, a)
   {
-    pci_enable(&mut pci, dev);
-    pci_wake(&mut pci, dev);
-    let bar = pci_mem_bar64(&mut pci, dev);
+    let mut bar = pci_mem_bar64(&mut pci, dev);
+    let size = pci_bar_size(&mut pci, dev);
+    if size < SDH_LEN || size > 65536 {
+      bar = 0;                          // no SDHCI register block, whatever the class says
+    } else {
+      pci_enable(&mut pci, dev);
+      pci_wake(&mut pci, dev);
+    }
     match sdhci_at(&mut m, &mut win, lo, hi, lo2, hi2, bar, &mut why) {
       Drive::Sd(h) => { return Drive::Sd(h); },
       Drive::Nvme(n) => { unreachable; },
