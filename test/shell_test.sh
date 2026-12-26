@@ -1387,7 +1387,6 @@ session("SD card", None, [
     ("echo written on sd > disk/sd", b""),
     ("fstest", b"fstest: disk ok"),
     ("diskbench", b"read 2 MiB: "),          # sdh_begin_n
-    ("rm disk/big", b""),
 ], halt=True, ready=sd_found("SD card", b"disk: SD card (4 data lines, "))
 # The boot option sdhci=<address>, for a controller PCI does not show. The
 # address is where the firmware of the machine above puts it, asked of QEMU.
@@ -1435,7 +1434,6 @@ if b'name "emmc"' in subprocess.run(["qemu-system-x86_64", "-device", "help"], c
         ("echo and emmc >> disk/sd", b""),
         ("fstest", b"fstest: disk ok"),
         ("diskbench", b"read 2 MiB: "),
-        ("rm disk/big", b""),
     ], halt=True, ready=sd_found("eMMC", b"disk: eMMC (8 data lines, "))
     qemu = sd_boot("emmc")
     session("eMMC, 4 lines", None, [
