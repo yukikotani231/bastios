@@ -91,5 +91,13 @@ int main(void) {
         end(h);
         if (r == -1 && e == EFAULT) pass(); else fail("getrandom %ld, errno %d", r, e);
     }
+    if (begin("so is a futex wait on one, which does not begin to wait")) {
+        pid_t h = hog();
+        errno = 0;
+        long r = h < 0 ? -2 : syscall(SYS_futex, 16ul, 0, 0, 0, 0, 0);
+        int e = errno;
+        end(h);
+        if (r == -1 && e == EFAULT) pass(); else fail("futex %ld, errno %d", r, e);
+    }
     return done();
 }

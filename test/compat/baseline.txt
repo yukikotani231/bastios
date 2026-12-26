@@ -1420,6 +1420,7 @@ t_nsioctl: an inner user namespace's parent is the outer one, seen from outside 
 t_oomcall: read into a page that was not written yet
 t_oomcall: getrandom into a page shared with a child
 t_oomcall: a bad address is still EFAULT
+t_oomcall: so is a futex wait on one, which does not begin to wait
 t_pidapi: clone with CLONE_VM|CLONE_VFORK|CLONE_PIDFD stores a pidfd
 t_pidapi: waitid(P_PIDFD) on it reports the child's status
 t_pidapi: clone3 CLONE_PIDFD and CLONE_PARENT_SETTID at one address is EINVAL
