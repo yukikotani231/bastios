@@ -439,6 +439,12 @@ t_etsock: a thread asleep in epoll_wait is woken by data and a close (edge-trigg
 t_etsock: the same when the interest was changed with EPOLL_CTL_MOD
 t_etsock: data written before shutdown(SHUT_WR) arrives, then the end of file
 t_etsock: an edge-triggered TCP socket is reported once per edge, not on every wait
+t_etsock: an idle edge-triggered UDP socket is reported once per datagram
+t_etsock: an idle edge-triggered unix stream socket is reported once per write
+t_etsock: an idle edge-triggered unix datagram socket is reported once per message
+t_etsock: a unix peer that closes is an edge
+t_etsock: room in a full unix stream socket is an edge
+t_etsock: an idle edge-triggered netlink socket is reported once per answer
 t_etsock: FIONREAD on a TCP connection counts the bytes waiting
 t_etsock: FIONREAD on a unix stream socket counts the bytes waiting
 t_etsock: FIONREAD on a listening socket fails with EINVAL
