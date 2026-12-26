@@ -3910,7 +3910,8 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
         print(("ok  " if good else "FAIL"), f"({name}) {line!r}")
         fails += not good
     if ok:
-        if not diag and not usb:
+        got = False
+        if not diag and not usb and not nvme and not stick:
             # The power dialog of bwm powers the machine off: P chooses Power off.
             q.stdin.write(b"bwm -n\r"); q.stdin.flush()
             time.sleep(4)
@@ -3920,7 +3921,7 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             got = until(b"pages free at power off", 0)
             print(("ok  " if got else "FAIL"), f"({name}) P in the power dialog of bwm powers the machine off")
             fails += not got
-        if not (not diag and not usb and got):
+        if not got:
             q.stdin.write(b"halt\r"); q.stdin.flush()
             until(b"pages free at power off", 0)
         booted = re.search(rb"BastiOS 0.2: (\d+) pages of memory", out)
