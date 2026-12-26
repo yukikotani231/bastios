@@ -4,7 +4,7 @@ toolchain of the official golang:alpine image, as a root file system under
 /disk/g, next to a BusyBox at /disk/busybox. The checks make the device
 nodes, chroot into it and build and run Go programs.
 
-    godisk.py OUT.img IMAGE BUSYBOX --cache DIR [--gopls FILE]
+    godisk.py OUT.img IMAGE BUSYBOX --cache DIR [--gopls FILE] [--tailscale DIR]
 
 IMAGE is a Docker Hub image, NAME@sha256:DIGEST (the Makefile pins
 golang:1.24-alpine). Its layers are fetched and cached as alpinedisk.py does
@@ -12,7 +12,9 @@ it (in DIR, checked against their digests each time they are used). The Go
 tools are static programs, so the root holds only /usr/local/go (and gopls, in
 /usr/local/bin, when --gopls names a build of it); what a
 build never reads (the tests, the documentation, the test data of the
-standard library) is left out to keep the disk small.
+standard library) is left out to keep the disk small. --tailscale names the
+directory with tailscaled, tailscale and tsctl, which go to /disk/ts next to
+the script that runs them (tailscale/tun.sh).
 """
 import os, shutil, sys
 
@@ -42,6 +44,10 @@ def main():
     if "--gopls" in args:
         gopls = args[args.index("--gopls") + 1]
         del args[args.index("--gopls"):args.index("--gopls") + 2]
+    tailscale = None
+    if "--tailscale" in args:
+        tailscale = args[args.index("--tailscale") + 1]
+        del args[args.index("--tailscale"):args.index("--tailscale") + 2]
     out, image, busybox = args
     work = os.path.join(os.path.dirname(os.path.abspath(out)), "go")
     cache = cache or work
@@ -74,9 +80,13 @@ def main():
     for d in ("dev", "proc", "tmp", "etc"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
     open(os.path.join(root, "etc", "hosts"), "w").write("127.0.0.1 localhost\n")
+    ts = []
+    if tailscale:
+        ts = [f"ts/{n}={os.path.join(tailscale, n)}" for n in ("tailscaled", "tailscale", "tsctl")]
+        ts.append(f"ts/tun.sh={os.path.join(HERE, 'tailscale', 'tun.sh')}")
     env = dict(os.environ, MKDISK_FREE_MB="256")
     os.execve(sys.executable, [sys.executable, os.path.join(HERE, "mkdisk.py"), out,
-                               f"busybox={busybox}", f"g={root}"], env)
+                               f"busybox={busybox}", f"g={root}"] + ts, env)
 
 if __name__ == "__main__":
     main()
