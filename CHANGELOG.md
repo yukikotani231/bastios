@@ -15,6 +15,8 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- AVX. The kernel enables XSAVE (CR4.OSXSAVE, XCR0 = x87, SSE and AVX) where the processor has it and saves the upper halves of the YMM registers with each process, thread and signal frame (the frame grew from 952 to 1272 bytes, with the XSAVE area where Linux puts it). Programs built for AVX, such as MongoDB 8, no longer die with an invalid opcode. `noavx` on the kernel command line turns it off. AVX2 and AVX-512 programs still need the matching state components.
+- An edge-triggered epoll entry on a UDP, raw, netlink or connected unix socket is reported once per edge (something arrived, or for a unix socket the peer read, wrote or closed), not on every `epoll_wait` because the socket can be written to. Go's runtime watches every descriptor for both directions this way, so an idle Go program with such a socket (`tailscaled`) kept a processor busy (`test/compat/progs/t_etsock.c`).
 - bwm: four desktops. Ctrl-Alt-1 to 4 (or a click on the number in the task bar) show one, Ctrl-Alt-Shift-1 to 4 send the focused window to one.
 - `pread64` on a `/proc` file reads its text from the offset and keeps the descriptor's position (it was `EBADF`; `maps` and `smaps`, read from a cursor, still are). The .NET runtime reads `/proc/PID/stat` this way, and `dotnet` stopped in `Process.StartTime`.
 - bterm: clipboard history. The four selections before the current one are kept in `/tmp/bwm.clip.1` to `.4`, and Alt-Shift-1 to Alt-Shift-4 paste them.
@@ -257,6 +259,7 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 
 ### Fixed
+- A file could vanish from the disk: in a directory made less than about 0.1 s earlier, a file made in the slot of one just removed (`mkdir d; echo a > d/a; rm d/a; echo b > d/b`) was gone after the next commit. The commit holds back the entries of a new directory until the directory itself is on the disk, and it noted such a slot twice and restored it as free. `test/compat/progs/t_fsmodel.c` checks random file operations against a model and finds it.
 - An RTC alarm (`RTC_WKALM_RD`, `RTC_ALM_READ`, `/sys/class/rtc/rtc0/wakealarm`) reads back the time it was set for. It was stored as a kernel wall-clock second and turned back into clock time on each read; the CMOS clock and the kernel's wall clock turn their seconds at different moments, so a read in part of a second gave a time 1 s off.
 - The real-time share (95%) counts its period in the processor's own ticks, not the bootstrap processor's: under an emulator on a busy host a processor's ticks lag, and its non-real-time threads then got no turn at all while a `SCHED_FIFO` thread spun.
 
