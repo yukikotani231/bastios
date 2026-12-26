@@ -29,6 +29,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/reboot.h>
@@ -81,7 +83,8 @@ struct fix_info {
 #define WS_N 4                           /* desktops (Ctrl-Alt-1 to 4) */
 #define WS_BOX 16                        /* each one's box in the task bar, left of the date */
 #define WS_W (WS_N * WS_BOX)
-#define CLOCK_W (96 + WS_W)              /* the desktops, the date and the clock left of it */
+#define NET_W 40                         /* the network indicator, left of the desktops */
+#define CLOCK_W (96 + WS_W + NET_W)      /* the network, the desktops, the date and the clock left of it */
 #define TIME_W 48                        /* the clock itself, at the right end of that */
 #define MENU_W 52                        /* the Menu button at the right end of the task bar */
 #define MENU_ITEM_W 140                  /* the launcher menu it opens above itself */
@@ -526,6 +529,32 @@ static int ime_nc;
 static char ime_cand[IME_CANDS][IME_PRE];
 static int ime_w(void) { return ime_on == 3 ? IME_W_KANJI : IME_W; }
 
+static int net_up;                       /* an interface other than lo has an IPv4 address */
+static void net_poll(void)
+{
+    int up = 0;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    DIR *d = s >= 0 ? opendir("/sys/class/net") : NULL;
+    struct dirent *e;
+    while (d && !up && (e = readdir(d))) {
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "lo"))
+            continue;
+        struct ifreq ifr;
+        memset(&ifr, 0, sizeof ifr);
+        snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", e->d_name);
+        if (ioctl(s, SIOCGIFADDR, &ifr) == 0 && ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr)
+            up = 1;
+    }
+    if (d)
+        closedir(d);
+    if (s >= 0)
+        close(s);
+    if (up != net_up) {
+        net_up = up;
+        touch_bar();
+    }
+}
+
 /* The task bar: a button that starts a terminal, then one for each window
  * in the order they were opened, the top one lit. */
 static void draw_bar(void)
@@ -600,9 +629,14 @@ static void draw_bar(void)
     int mo, dd;
     clock_md(&mo, &dd);
     snprintf(ck, sizeof ck, "%02d-%02d", mo, dd);
-    text(scene, (int)W - MENU_W - 12 - (CLOCK_W - WS_W) + 4, y0 + 4, ck, rgb(190, 190, 205));
+    text(scene, (int)W - MENU_W - 12 - 96 + 4, y0 + 4, ck, rgb(190, 190, 205));
+    {                                                     /* the network: green when an interface other than lo has an IPv4 address */
+        int nx = (int)W - MENU_W - 12 - CLOCK_W;
+        fill(scene, nx + 1, y0 + 3, nx + NET_W - 3, H - 3, net_up ? rgb(40, 140, 70) : rgb(45, 45, 60));
+        text(scene, nx + 6, y0 + 4, "Net", net_up ? rgb(255, 255, 255) : rgb(110, 110, 125));
+    }
     for (int d = 0; d < WS_N; d++) {                      /* the desktops: the one on screen lit, the ones with windows marked */
-        int bx = (int)W - MENU_W - 12 - CLOCK_W + d * WS_BOX;
+        int bx = (int)W - MENU_W - 12 - CLOCK_W + NET_W + d * WS_BOX;
         fill(scene, bx + 1, y0 + 3, bx + WS_BOX - 1, H - 3, d == cur_ws ? rgb(40, 90, 200) : rgb(45, 45, 60));
         char dn[2] = { (char)('1' + d), 0 };
         text(scene, bx + 4, y0 + 4, dn, nzs[d] > 0 || (d == cur_ws && nz > 0) ? rgb(255, 255, 255) : rgb(110, 110, 125));
@@ -2698,6 +2732,11 @@ int main(int argc, char **argv)
         {                                                     /* a program posts a notice by writing a line to /tmp/bwm.notice (echo TEXT > /tmp/bwm.notice) */
             static long long notice_chk;
             long long now = now_ms();
+            static long long net_chk;
+            if (now >= net_chk + 2000) {
+                net_chk = now;
+                net_poll();
+            }
             if (now >= notice_chk + 500) {
                 notice_chk = now;
                 FILE *af = lock_on ? NULL : fopen("/etc/bwm.autolock", "r");   /* the seconds without input after which the screen locks by itself */
@@ -3214,8 +3253,8 @@ int main(int argc, char **argv)
                     buttons = m[0];
                     continue;
                 }
-                if (down && !(buttons & 1) && !menu_open && in_bar && mx >= (int)W - MENU_W - 12 - CLOCK_W && mx < (int)W - MENU_W - 12 - CLOCK_W + WS_W) {
-                    ws_switch((mx - ((int)W - MENU_W - 12 - CLOCK_W)) / WS_BOX);     /* a click on a desktop's box shows it */
+                if (down && !(buttons & 1) && !menu_open && in_bar && mx >= (int)W - MENU_W - 12 - CLOCK_W + NET_W && mx < (int)W - MENU_W - 12 - CLOCK_W + NET_W + WS_W) {
+                    ws_switch((mx - ((int)W - MENU_W - 12 - CLOCK_W + NET_W)) / WS_BOX);     /* a click on a desktop's box shows it */
                     buttons = m[0];
                     continue;
                 }

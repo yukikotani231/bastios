@@ -2822,6 +2822,17 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             good = dlg == "Power off or restart" and gone != dlg
             print(("ok  " if good else "FAIL"), f"({name}) Ctrl-Alt-End opens the power dialog and Escape closes it ({dlg!r}, {gone!r})")
             fails += not good
+            # The task bar's network box turns green once an interface other than lo has an address (the DHCP lease).
+            nxy = ((h - 24 + 8) * w + (w - 52 - 12 - 200 + 2)) * 3
+            end = time.time() + 20
+            netpx = tuple(px[nxy:nxy + 3])
+            while netpx != (40, 140, 70) and time.time() < end:
+                time.sleep(1)
+                w, h, px = screendump()
+                netpx = tuple(px[nxy:nxy + 3])
+            good = netpx == (40, 140, 70)
+            print(("ok  " if good else "FAIL"), f"({name}) the task bar's network box is green once the machine has an address ({netpx})")
+            fails += not good
             monitor("sendkey ctrl-alt-shift-2")
             time.sleep(1.0)
             w, h, px = screendump()
@@ -3551,7 +3562,7 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             # The letters typed that make no kana yet show in the task bar next to the mark; Backspace takes them back.
             def bar_white():
                 w, h, px = screendump()
-                return sum(1 for y in range(744, 768) for x in range(w - 52 - 12 - 160 - 76 + 48, w - 52 - 12 - 160) if tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) == (255, 255, 255))
+                return sum(1 for y in range(744, 768) for x in range(w - 52 - 12 - 200 - 76 + 48, w - 52 - 12 - 200) if tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) == (255, 255, 255))
             time.sleep(1)
             n0 = bar_white()
             monitor("sendkey k")
