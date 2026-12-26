@@ -261,6 +261,7 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 
 ### Fixed
+- The out-of-memory killer no longer ends a small program, such as the shell, because the one that took the memory was running on another processor and could not be counted: it waits up to 0.2 s for every such process to be counted, and a single-threaded process that runs elsewhere stands with its last count instead of 0.
 - `clone`'s exit signal is for the parent that chose it: a sibling (`CLONE_PARENT`) has its maker's, and a new program in the child or the parent, or a new parent, makes it `SIGCHLD`. A program could end the one that started it, whoever that ran as.
 - A system call that finds no page for the caller's buffer while memory is full waits for the out-of-memory killer, as a fault does, and goes on. It answered `EFAULT`, which ended a shell when another program filled the memory.
 - `read` of 0 bytes from an empty pipe returns 0 at once.

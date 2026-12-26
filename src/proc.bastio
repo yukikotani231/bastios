@@ -135,6 +135,7 @@ const F_RSSM: u64 = 80 + REGS_EXT;
 const F_RTSEQ: u64 = 81 + REGS_EXT;
 const F_FXSEQ: u64 = 82 + REGS_EXT;    // the last count of the pages its address space has mapped that could be taken (cg_resident)
 const F_PROGN: u64 = 83 + REGS_EXT;   // the directory entry exec named the program file by, plus 1 (0: none): /proc/PID/exe says the path it was run by, not the first name of a hard-linked file
+const F_RSST: u64 = 84 + REGS_EXT;    // when F_RSSM was counted (k.ns + 1); row 0: when the memory shortage being dealt with began (src/oom.bastio), 0 for none
 const F_XSIG: u64 = 70;              // Linux: the signal its parent gets when it ends, plus 1 (clone's exit_signal); 0 is SIGCHLD
 const F_NETNS: u64 = 64;             // network (src/netns.bastio, src/lxnetlink.bastio)
 // File permission bits (src/lxperm.bastio).

@@ -1076,7 +1076,10 @@ fn cg_resident(k: &mut Kernel, q: u64) -> u64
   let mut r = q;
   if !has_space(&mut k.spaces, q) {
     if pget(k.procs, q, F_TGID) == 0 {
-      return 0;
+      if state(k.procs, q) == RUNNING {
+        return smaller(pget(k.procs, q, F_RSSM), WPAGES);
+      }
+      return 0;                              // lent to a vfork child, which it is counted for
     }
     r = holder(&mut k, tgid(k.procs, q));
     if r == 0 {
@@ -1095,6 +1098,7 @@ fn cg_resident(k: &mut Kernel, q: u64) -> u64
     n = c - out;
   }
   pset(&mut k.procs, q, F_RSSM, n);
+  pset(&mut k.procs, q, F_RSST, sat_add(k.ns, 1));
   return n;
 }
 
