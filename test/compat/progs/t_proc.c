@@ -116,6 +116,11 @@ static int put(const char *path, const char *s) {
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "child") == 0)
         return 7;                                   /* run by the execve check */
+    if (argc > 2 && strcmp(argv[1], "exe") == 0) {  /* run by the exe checks: exits 0 if /proc/self/exe is argv[2] */
+        char b[256]; ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+        if (n > 0) b[n] = 0;
+        return n > 0 && strcmp(b, argv[2]) == 0 ? 0 : 1;
+    }
     if (argc > 1 && strcmp(argv[1], "env") == 0) {  /* run by the environ check */
         char b[64]; int n = slurp("/proc/self/environ", b, sizeof b);
         return n == 11 && memcmp(b, "A=1\0BB=two\0", 11) == 0 ? 0 : 1;
@@ -452,5 +457,30 @@ int main(int argc, char **argv) {
                   close(f);
               }
               ok; }));
+    if (begin("the auxiliary vector names the program file (AT_EXECFN)")) {
+        /* Rust's standard library reads it at start-up (getauxval(AT_EXECFN) = 31) and takes its length. */
+        const char *fn = (const char *)getauxval(AT_EXECFN);
+        if (!fn) fail("AT_EXECFN is missing");
+        else if (strlen(fn) < 5 || strstr(fn, "t_proc") == NULL) fail("AT_EXECFN is \"%s\"", fn);
+        else pass();
+    }
+    if (begin("/proc/self/exe of a program run through a hard link names that link")) {
+        char me[256]; ssize_t n = readlink("/proc/self/exe", me, sizeof me - 1);
+        int st = -1, ok = 0;
+        if (n > 0) {
+            me[n] = 0;
+            char hl[300];
+            snprintf(hl, sizeof hl, "%s_hl", me);       /* next to the program: the same file system */
+            unlink(hl);
+            ok = link(me, hl) == 0;
+            if (ok) {
+                pid_t c = fork();
+                if (c == 0) { execl(hl, "t_proc_hl", "exe", hl, (char *)0); _exit(91); }
+                waitpid(c, &st, 0);
+                unlink(hl);
+            }
+        }
+        if (ok && WIFEXITED(st) && WEXITSTATUS(st) == 0) pass(); else fail("link %d, status %d", ok, st);
+    }
     return done();
 }

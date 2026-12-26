@@ -27,6 +27,14 @@ test/fsck.py checks every one of those images. A sample of them (BOOTS,
 with the reordered and torn ones first) is then booted in QEMU on virtio,
 and crashme checks what it finds there: the records, the in-place
 rewrites, the renames and links (see the top of user/crashme.bastio).
+With --workload sync, `mpc sync` (user/mpc.c) says each time an fsync, an
+fdatasync or a sync has returned, and waits; the length of the log then
+says which cuts came later, and in each of those everything promised by
+then must be on the disk whole: a new file, a file replaced by writing
+another, fsync, rename and an fsync of the directory (before that fsync the
+old one or the new one), a log's records, and a file made under one name,
+linked to another and the first removed.
+
 Images with no BSTDISK magic are not errors: the cut came before the
 format finished, and the next mount formats the disk again.
 
@@ -95,7 +103,8 @@ def record(kernel, runs, dirname, timeout, workload="crashme", secs=6, hog=False
     its workers on a disk holding it); returns (base, log path)."""
     disk = os.path.join(dirname, "rec.img")
     log = os.path.join(dirname, "log.img")
-    if workload == "mpc":
+    marks = []                          # sync: (log entries by then, what, step)
+    if workload != "crashme":
         mpc_disk(disk)
         with open(disk, "rb") as f:
             base = f.read()
@@ -112,10 +121,25 @@ def record(kernel, runs, dirname, timeout, workload="crashme", secs=6, hog=False
         "-blockdev", "driver=blklogwrites,file=d,log=l,log-sector-size=512,node-name=w",
         "-device", "nvme,serial=bastios,drive=w,bus=rp1"], timeout)
     ok = g.until(b"bastios> ")
-    if workload == "mpc":
-        if ok:
-            mark = g.send("ash")
-            ok = g.until(b"\n# ", start=mark)
+    if workload != "crashme" and ok:
+        mark = g.send("ash")
+        ok = g.until(b"\n# ", start=mark)
+    if workload == "sync":
+        size, count = SECTOR, 0
+        mark = g.send(f"/disk/mpc sync /disk/pc {secs}") if ok else 0
+        while ok:
+            ok = g.until(b"mpc: at ", b"mpc: sync ", start=mark)
+            at = g.out.find(b"mpc: at ", mark)
+            if not ok or at < 0:
+                ok = ok and g.until(b"mpc: sync done", start=mark)
+                break
+            ok = g.until(b"\n", start=at)
+            _, _, what, step = g.out[at:].split(b"\n")[0].split()
+            size, count = entries_from(log, size, count)
+            marks.append((count, what.decode(), int(step)))
+            mark = at + 8
+            g.send("")
+    elif workload == "mpc":
         if ok:
             mark = g.send(("MPC_HOG=1 " if hog else "") + "/disk/mpc run /disk/pc 4")
             ok = g.until(b"mpc: running", start=mark)
@@ -131,12 +155,27 @@ def record(kernel, runs, dirname, timeout, workload="crashme", secs=6, hog=False
     if not ok:
         sys.stdout.write(g.out[-2000:].decode(errors="replace"))
         sys.exit("crashsim: the recording run did not finish")
-    return base, log
+    return base, log, marks
 
 
-def parse(log):
-    """The log as epochs: the writes (sector, data) between two flushes."""
-    epochs = [[]]
+def entries_from(log, at, count):
+    """The offset past the log's last entry and how many there are, given
+    those of an earlier entry's end."""
+    with open(log, "rb") as f:
+        while True:
+            f.seek(at)
+            sector, nr, flags, _ = struct.unpack_from("<QQQQ", f.read(SECTOR))
+            if not (sector or nr or flags):
+                return at, count
+            at += (1 + nr) * SECTOR
+            count += 1
+
+
+def parse(log, marks=()):
+    """The log as epochs: the writes (sector, data) between two flushes.
+    Also, for each mark, the epoch it fell in: a cut then may keep all of
+    the epochs before it and any subset of that one's writes."""
+    epochs, count, marks, where = [[]], 0, list(marks), []
     with open(log, "rb") as f:
         sb = f.read(SECTOR)
         if sb[:8] != MAGIC:
@@ -146,13 +185,16 @@ def parse(log):
         while True:
             head = f.read(SECTOR)
             sector, nr, flags, _ = struct.unpack_from("<QQQQ", head)
+            while len(where) < len(marks) and marks[len(where)][0] <= count:
+                where.append(sum(1 for e in epochs[:-1] if e))
+            count += 1
             if not (sector or nr or flags):
                 break                   # past the last entry (the superblock's count lags)
             if nr:
                 epochs[-1].append((sector, f.read(nr * SECTOR)))
             if flags & FLUSH:
                 epochs.append([])
-    return [e for e in epochs if e]
+    return [e for e in epochs if e], [(e, what, step) for e, (_, what, step) in zip(where, marks)]
 
 
 def cuts(epoch, rng):
@@ -190,7 +232,7 @@ def apply(img, writes, undo=None):
 # read as after a mount. The boots below run the real ones on a sample.
 REC, SNAP, MAX_RECS = 16, 2000, 65536
 OW, OW_A, OW_AT, OW_N = 6000, 4096, 1000, 4000
-TR_SMALL, TR_BIG, PAY, GMAX = 3000, 9000, 100, 600
+TR_SMALL, TR_BIG, PAY, GMAX, GRUN, MADE = 3000, 9000, 100, 600, 16, 64
 
 
 def files(img):
@@ -222,14 +264,21 @@ def files(img):
         return "/".join(reversed(parts))
 
     out = {}
+    gone = set()                        # files another was renamed over
+    for j, e in enumerate(ents):
+        t = e["over"] - 1
+        if 0 <= t < fsck.DSLOTS and t != j and fsck.replaced(ents, t, j) \
+                and (ents[t]["parent"], ents[t]["name"]) == (e["parent"], e["name"]):
+            gone.add(t)
     for i, e in enumerate(ents):
         if e["kind"] == fsck.FILE:
-            out[path(i)] = data(e)
+            if i not in gone:
+                out[path(i)] = data(e)
         elif e["kind"] == fsck.DIR:
             out.setdefault(path(i) + "/", b"")
     for i, e in enumerate(ents):
         t = e["link"]
-        if e["kind"] == fsck.LINK and t < fsck.DSLOTS and ents[t]["kind"] == fsck.FILE \
+        if e["kind"] == fsck.LINK and i not in gone and t < fsck.DSLOTS and ents[t]["kind"] == fsck.FILE \
                 and (ents[t]["parent"], ents[t]["name"]) != (e["parent"], e["name"]):
             out[path(i)] = data(ents[t])
     return out
@@ -271,21 +320,17 @@ def crashme_check(img):
         d = f[name]
         return len(d) if d in (b"", c * PAY) else -1
     a, b = pay("ra", b"R"), pay("rb", b"R")
-    if -1 in (a, b) or (a is not None and b is not None) or (n > 6 and a is None and b is None):
+    if -1 in (a, b) or (a is not None and b is not None) or (n > 5 + MADE and a is None and b is None):
         return "ra/rb"
     a, b = pay("la", b"L"), pay("lb", b"L")
-    if -1 in (a, b) or (n > 12 and a is None and b is None):
+    if -1 in (a, b) or (n > 11 + MADE and a is None and b is None):
         return "la/lb"
-    gap = empty = False
+    first = None                        # the first missing or empty file
     for k in range(GMAX):
         d = f.get("g/%03d" % k)
-        if d is None:
-            gap = True
-        elif gap or empty:
-            return "g"
-        elif d == b"":
-            empty = True
-        elif d != b"%03d" % k:
+        if not d:
+            first = k if first is None else first
+        elif d != b"%03d" % k or (first is not None and k - first >= GRUN):
             return "g"
     return None
 
@@ -357,10 +402,46 @@ def mpc_check(img, top="pc"):
     return None
 
 
+def sync_check(img, promised):
+    """What of `mpc sync`'s promises (user/mpc.c) the image does not keep,
+    or None. PROMISED: the (epoch, what, step) marks up to the cut."""
+    f = files(img)
+
+    def body(k, n):
+        return mpc_bytes(k, n, 9000 if n % 4 == 3 else 100 + n)
+    want, gone, cfg, log = {}, {}, [None], 0
+    for _, what, n in promised:
+        if what == "file":
+            want[f"d{n}/f{n}" if n % 4 == 0 else f"f{n}"] = body(0, n)
+        elif what == "replace":
+            cfg = cfg[-1:] + [body(1, n)]
+        elif what == "replaced":
+            cfg = [body(1, n)]
+        elif what == "log":
+            log = (n + 1) * 700
+        elif what == "link":
+            want[f"o{n}"] = body(0, n)
+        elif what == "gone":
+            for name in (f"o{n}", f"d{n}/f{n}" if n % 4 == 0 else f"f{n}"):
+                gone[name] = want.pop(name)
+    for name, data in gone.items():
+        if f.get("pc/" + name, data) != data:
+            return f"{name}, removed"
+    for name, data in want.items():
+        if f.get("pc/" + name) != data:
+            return name
+    if None not in cfg and f.get("pc/cfg") not in cfg:
+        return "cfg"
+    d = f.get("pc/log", b"")
+    if len(d) < log or d != mpc_bytes(0, 0, len(d)):
+        return "log"
+    return None
+
+
 def check_range(args):
     """fsck on every cut state of epochs [lo, hi). Returns (states, the
     failures as (epoch, kind, writes, errors), the boot candidates)."""
-    base, epochs, lo, hi, seed, every, workload = args
+    base, epochs, lo, hi, seed, every, workload, marks = args
     rng = random.Random(seed * 100003 + lo)
     img = bytearray(base)
     for e in epochs[:lo]:
@@ -381,12 +462,17 @@ def check_range(args):
                 seen.add(key)
                 states += 1
                 if bytes(img[0:8]) in (b"BSTDISK2", b"BSTDISK3", b"BSTDISK4", b"BSTDISK5", b"BSTDISK6"):
-                    errors, _, _ = fsck.check(img)
+                    errors, notes, _ = fsck.check(img)
                     if not errors:
-                        bad = mpc_check(img) if workload == "mpc" else crashme_check(img)
+                        if workload == "sync":
+                            bad = sync_check(img, [m for m in marks if m[0] <= k])
+                        else:
+                            bad = mpc_check(img) if workload == "mpc" else crashme_check(img)
                         errors = [f"{workload} would find {bad} wrong"] if bad else []
                     if errors:
                         fails.append((k, kind, writes, errors))
+                    elif any("replaced by a rename" in n for n in notes):
+                        picks.append((k, idx, "mid-rename", len(writes)))
                     elif kind != "prefix":
                         picks.append((k, idx, kind, len(writes)))
             for sector, data in reversed(undo):
@@ -403,10 +489,29 @@ def rebuild(base, epochs, k, writes):
     return img
 
 
+def fnv(d):
+    h = 2166136261
+    for b in d:
+        h = (h ^ b) * 16777619 & 0xFFFFFFFF
+    return h
+
+
 def boot_check(kernel, path, timeout, workload="crashme"):
     g = Guest(kernel, ["-drive", f"file={path},format=raw,if=none,id=vd", "-device", "virtio-blk-pci,drive=vd"], timeout)
     ok = g.until(b"bastios> ")
     line = "(no prompt)"
+    if ok and workload == "sync":
+        # The kernel sees the files that files() reads out of the image.
+        mark = g.send("ash")
+        ok = g.until(b"\n# ", start=mark)
+        mark = g.send("/disk/mpc sum /disk/pc")
+        ok = ok and g.until(b"mpc: summed", start=mark)
+        g.kill()
+        got = sorted(l.split()[2:] for l in g.out[mark:].decode(errors="replace").split("\n") if l.startswith("mpc: sum "))
+        with open(path, "rb") as f:
+            want = sorted([n[3:], str(len(d)), str(fnv(d))] for n, d in files(f.read()).items() if n.startswith("pc/") and not n.endswith("/"))
+        diff = [x for x in got + want if x not in got or x not in want]
+        return ok and not diff, f"{len(got)} files, as in the image" if not diff else f"not as in the image: {diff[:4]}"
     if ok and workload == "mpc":
         mark = g.send("ash")
         ok = g.until(b"\n# ", start=mark)
@@ -438,23 +543,23 @@ def main():
     ap.add_argument("--every", type=int, default=1, help="cut only every EVERY-th epoch (make test: a quick pass)")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
     ap.add_argument("--timeout", type=int, default=300)
-    ap.add_argument("--workload", default="crashme", choices=["crashme", "mpc"],
-                    help="mpc: concurrent workers (user/mpc.c) instead of crashme")
+    ap.add_argument("--workload", default="crashme", choices=["crashme", "mpc", "sync"],
+                    help="mpc: concurrent workers (user/mpc.c) instead of crashme; sync: what fsync and sync promised is there")
     ap.add_argument("--hog", action="store_true", help="mpc: one more process fills the disk and frees it again")
-    ap.add_argument("--secs", type=int, default=6, help="how long mpc runs while recorded")
+    ap.add_argument("--secs", type=int, default=6, help="how long mpc runs while recorded; sync: its steps")
     a = ap.parse_args()
     rng = random.Random(a.seed)
     fails = 0
     with tempfile.TemporaryDirectory() as tmp:
         t0 = time.time()
-        base, log = record(a.kernel, a.runs, tmp, a.timeout, a.workload, a.secs, a.hog)
-        epochs = parse(log)
+        base, log, marks = record(a.kernel, a.runs, tmp, a.timeout, a.workload, a.secs, a.hog)
+        epochs, marks = parse(log, marks)
         writes = sum(len(e) for e in epochs)
         print(f"crashsim: recorded {a.runs if a.workload == 'crashme' else str(a.secs) + ' s of mpc'} {'crashme run(s)' if a.workload == 'crashme' else ''}: {writes} writes in {len(epochs)} flush epochs "
               f"(largest {max(len(e) for e in epochs)} writes), {time.time() - t0:.0f} s")
         t0 = time.time()
         step = max(1, (len(epochs) + 4 * a.jobs - 1) // (4 * a.jobs))
-        ranges = [(base, epochs, lo, min(lo + step, len(epochs)), a.seed, a.every, a.workload) for lo in range(0, len(epochs), step)]
+        ranges = [(base, epochs, lo, min(lo + step, len(epochs)), a.seed, a.every, a.workload, marks) for lo in range(0, len(epochs), step)]
         with multiprocessing.Pool(a.jobs) as pool:
             results = pool.map(check_range, ranges)
         states = sum(r[0] for r in results)
@@ -467,10 +572,13 @@ def main():
         print(("ok  " if not bad else "FAIL"),
               f"fsck and the crashme checks on {states} cut states: {len(bad)} failed ({time.time() - t0:.0f} s)")
         fails += len(bad)
+        if a.workload == "sync":
+            print(f"crashsim: {len(marks)} promises, the last before epoch {marks[-1][0] if marks else 0}")
         # Boot a sample: the reordered and torn states, spread over the log.
         t0 = time.time()
         rng.shuffle(picks)
-        picks = sorted(picks[:a.boots])
+        mid = [p for p in picks if p[2] == "mid-rename"][:a.boots // 3]
+        picks = sorted(mid + [p for p in picks if p not in mid][:a.boots - len(mid)])
         booted = 0
         for k, idx, kind, n in picks:
             # The same state again: replay the generator from where its

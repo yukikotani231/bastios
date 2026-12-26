@@ -27,6 +27,7 @@ const TCP_MSS_V6: u64 = 1440;         // ... and to an IPv6 peer, whose headers 
 const TCP_MSS_WG: u64 = 1380;         // through a WireGuard device (MTU 1420)
 const TCP_MSS: u64 = 1460;            // the largest segment we send to or ask of another machine
 const TCP_MSS_LO: u64 = 14946;        // ... and to an address of this one: a frame of NET_BUF bytes
+const TCP_SEG_LO: u64 = 61440;        // the data sent to ourselves by reference in one segment, at most
 const TCP_WS: u64 = 4;                // our window scale (RFC 7323): TCP_RING fits in 16 bits after it
 const TCP_BURST: u64 = 16;            // segments one tcp_output sends at most
 const TCP_RTO_MAX: u64 = 6000;       // the longest the timeout gets from measuring (60 s)
@@ -93,6 +94,7 @@ const W_SSTH: u64 = 30;               // slow start threshold; 0: none yet
 const W_RTTV: u64 = 31;               // round trip measurements, in ticks: smoothed time | variation << 16 | resend timeout << 32; 0: no sample yet
 const W_RTTT: u64 = 32;               // the segment being timed: the sequence number whose ACK ends the sample << 32 | the tick it was sent at (low 32 bits, never 0); 0: none timed
 const W_DUPS: u64 = 33;               // duplicate ACKs in a row (3 start a fast retransmit)
+const W_ORD: u64 = 35;                // a listener's: connections that came in on it so far; such a connection's: which one it was (accept takes the oldest)
 const FAM_REUSE: u64 = 16;
 const TCP_CORK_TICKS: u64 = 20;       // 200 ms, as Linux
 
@@ -372,7 +374,7 @@ fn mss_for(n: &Net, ip: u64) -> u64
 /// past a gap, if the peer takes them and there is room.
 fn tcp_emit(n: &mut Net, t: u64, flags: u64, seq: u64, off: u64, dl: u64)
   requires net_ok(n) && t < TCBS && flags <= 255 && seq < SEQ_MOD
-  requires off + dl <= TCP_RING && dl <= TCP_MSS_LO
+  requires off + dl <= TCP_RING && dl <= TCP_SEG_LO
   ensures net_ok(n)
 {
   let rip = tw(n, t, W_RIP);
@@ -403,7 +405,7 @@ fn tcp_emit(n: &mut Net, t: u64, flags: u64, seq: u64, off: u64, dl: u64)
     hl = 32;
   }
   let tlen = hl + dl;
-  if 20 + tlen > NET_BUF - 14 || (20 + tlen > FRAME_MAX - 14 && !is_local(n, rip)) {
+  if 20 + tlen > FRAME_MAX - 14 && !is_local(n, rip) {
     return;                           // a SYN never carries data
   }
   // The window: unscaled in a SYN (RFC 7323), scaled once both sides do.
@@ -445,15 +447,13 @@ fn tcp_emit(n: &mut Net, t: u64, flags: u64, seq: u64, off: u64, dl: u64)
   }
   let head = twb(n, t, W_TXHEAD, TCP_RING);
   let hop = next_hop(n, rip);
-  if dl > 0 && is_local(n, rip) && is_local(n, hop) {
-    // To ourselves: the data goes from the send ring straight into the
-    // loopback queue, and only the headers are copied from out.
-    let at = lo_room(n, 34 + tlen);
-    if at != NO_SOCK {
-      rb_get(&mut n.rb, tx_ring(t), (head + off) % TCP_RING, &mut n.lo, at + 34 + hl, dl);
-      q_put(&mut n, ns_lo(n), 34 + tlen, 34 + hl, at);
-    }
+  if 34 + tlen > FRAME_MAX && is_local(n, rip) && is_local(n, hop) {
+    // To ourselves: the data stays in the send ring until tcp_in takes it.
+    q_put(&mut n, ns_lo(n), 34 + hl, LO_DL * (t + 1) + dl);
     return;
+  }
+  if 34 + tlen > NET_BUF {
+    return;                           // not reached: hop is rip where rip is ours (next_hop)
   }
   rb_get(&mut n.rb, tx_ring(t), (head + off) % TCP_RING, &mut n.out, 34 + hl, dl);
   // Round the loopback queue the frame never meets a wire, so it has no
@@ -526,6 +526,13 @@ fn tcp_output(n: &mut Net, t: u64, want_ack: bool)
   if mss == 0 || mss > mss_for(n, rip) {
     mss = mss_for(n, rip);
   }
+  // To ourselves by reference: as much as fits, ending at the end of a page
+  // of the ring, so that whole pages can change hands (rb_move).
+  let own = mss == TCP_MSS_LO;
+  if own {
+    mss = TCP_SEG_LO;
+  }
+  let head = twb(n, t, W_TXHEAD, TCP_RING);
   let mut sent = false;
   let mut segs = 0;
   // MSG_MORE holds back a segment shorter than mss until the next send
@@ -543,6 +550,10 @@ fn tcp_output(n: &mut Net, t: u64, want_ack: bool)
     }
     if l > lim - off {
       l = lim - off;
+    }
+    let over = (head + off + l) % 4096;
+    if own && l < txlen - off && l > over {
+      l = l - over;
     }
     // A segment sent for the first time starts a round trip measurement if
     // none is running (RFC 6298 3; Karn: a resent one is never timed).
@@ -581,7 +592,7 @@ fn tcp_output(n: &mut Net, t: u64, want_ack: bool)
 /// Answers a segment no connection wants with a reset, straight back to
 /// the MAC it came from (`dlen`: its data length, `flags`: its flags).
 fn tcp_refuse(n: &mut Net, flags: u64, dlen: u64)
-  requires net_ok(n) && dlen <= NET_BUF
+  requires net_ok(n) && dlen <= FLEN_MAX
   ensures net_ok(n)
 {
   let src = tcp_refuse_frame(&mut n, flags, dlen);
@@ -594,7 +605,7 @@ fn tcp_refuse(n: &mut Net, flags: u64, dlen: u64)
 /// it to, or 0 if there is to be none. (A packet filter's reject sends it
 /// without running the output hook again, so it cannot recurse.)
 fn tcp_refuse_frame(n: &mut Net, flags: u64, dlen: u64) -> u64
-  requires net_ok(n) && dlen <= NET_BUF
+  requires net_ok(n) && dlen <= FLEN_MAX
   ensures net_ok(n)
 {
   if flags % 8 >= TF_RST {
@@ -681,6 +692,19 @@ fn tcb_init(n: &mut Net, t: u64, st: u64, lport: u64, rip: u64, rport: u64, pare
   }
   rb_clear(&mut n.rb, rx_ring(t));    // a slot reused before tcp_tick freed its pages
   rb_clear(&mut n.rb, tx_ring(t));
+  // Segments of the slot's last connection still on their way by reference
+  // have no data any more.
+  f = 0;
+  while f < n.lo_n && f < LOQ
+    invariant f <= LOQ && net_ok(n)
+  {
+    let slot = (n.lo_head + f) % LOQ;
+    let tx = get(n.lo_tx, slot);
+    if tx / LO_DL == t + 1 {
+      n.lo_tx = set(n.lo_tx, slot, LO_DL * (TCBS + 1) + tx % LO_DL);
+    }
+    f = f + 1;
+  }
   // RFC 6528: a clock that ticks every 4 microseconds (a tick here is 10 ms)
   // plus a keyed function of the four-tuple, so a peer that cannot see the
   // connection cannot guess where its numbers start.
@@ -1032,10 +1056,10 @@ fn tcp_icmp_error(n: &mut Net, total: u64)
 
 /// A TCP segment for us (total: the IP length, checked against the frame).
 fn tcp_in(n: &mut Net, total: u64)
-  requires net_ok(n) && 28 <= total && total <= NET_BUF - 14
+  requires net_ok(n) && 28 <= total && total <= FLEN_MAX - 14
   ensures net_ok(n)
 {
-  if total < 40 {
+  if total < 40 || (14 + total > NET_BUF && !n.lo_split) {
     return;
   }
   let hl = cast[u64](bget(n.pkt, 46)) / 16 * 4;
@@ -1043,7 +1067,7 @@ fn tcp_in(n: &mut Net, total: u64)
     return;
   }
   let src = be32(n.pkt, 26);
-  if !n.lo_in && l4_sum(n.pkt, src, be32(n.pkt, 30), IP_TCP, total - 20) != 65535 {
+  if !n.lo_in && (14 + total > NET_BUF || l4_sum(n.pkt, src, be32(n.pkt, 30), IP_TCP, total - 20) != 65535) {
     return;
   }
   let dlen = total - 20 - hl;
@@ -1139,6 +1163,11 @@ fn tcp_in(n: &mut Net, total: u64)
       tset(&mut n, t, W_TIMER, 0);
       tset(&mut n, t, W_TRIES, 0);
       tset(&mut n, t, W_STATE, T_ESTABLISHED);
+      let lis = tw(n, t, W_PARENT);
+      if lis < TCBS && tw(n, lis, W_ORD) < 18446744073709551615 {
+        tset(&mut n, lis, W_ORD, tw(n, lis, W_ORD) + 1);
+        tset(&mut n, t, W_ORD, tw(n, lis, W_ORD));
+      }
     } else {
       // A shut window that reopens without taking our probe: the peer
       // had no room for the probe byte and dropped it. Go back to it, or
@@ -1186,7 +1215,7 @@ fn tcp_in(n: &mut Net, total: u64)
   let taking = tw(n, t, W_PEERFIN) == 0
     && (st2 == T_ESTABLISHED || st2 == T_FIN_WAIT_1 || st2 == T_FIN_WAIT_2);
   if taking && seq != rcv && dlen > 0 {
-    tcp_hold(&mut n, t, seq_diff(seq, rcv), doff, dlen);
+    tcp_hold(&mut n, t, seq, seq_diff(seq, rcv), doff, dlen);
   }
   if taking && seq == rcv {
     let rxlen = twb(n, t, W_RXLEN, TCP_RING + 1);
@@ -1197,13 +1226,7 @@ fn tcp_in(n: &mut Net, total: u64)
     // Fewer if the ring found no page for the rest: dropped, and resent.
     let head = twb(n, t, W_RXHEAD, TCP_RING);
     if n.lo_split {
-      // A long segment from ourselves: its data is still in lo (net_poll).
-      let base = n.lo_src;
-      if base <= LO_BYTES && base + doff + take <= LO_BYTES {
-        take = rb_put(&mut n.rb, rx_ring(t), (head + rxlen) % TCP_RING, n.lo, base + doff, take);
-      } else {
-        take = 0;
-      }
+      take = lo_take(&mut n, t, seq, (head + rxlen) % TCP_RING, take);
     } else {
       take = rb_put(&mut n.rb, rx_ring(t), (head + rxlen) % TCP_RING, n.pkt, doff, take);
     }
@@ -1239,12 +1262,34 @@ fn tcp_in(n: &mut Net, total: u64)
   tcp_output(&mut n, t, need_ack);
 }
 
+/// Takes the first `len` bytes of the segment in pkt, which came by
+/// reference (lo_split) and starts at sequence number seq, from its sender's
+/// ring into connection t's receive ring at `at`. Returns how many it took.
+/// The sender still has them unless they were acknowledged, in which case t
+/// has them already, or the connection is gone (tcb_init): then none.
+fn lo_take(n: &mut Net, t: u64, seq: u64, at: u64, len: u64) -> u64
+  requires net_ok(n) && t < TCBS && seq < SEQ_MOD && at < TCP_RING && len <= TCP_RING
+  ensures net_ok(n) && result <= len
+{
+  let s = n.lo_src;
+  if s >= TCBS {
+    return 0;
+  }
+  let off = seq_diff(seq, twb(n, s, W_UNA, SEQ_MOD));
+  let txlen = twb(n, s, W_TXLEN, TCP_RING + 1);
+  if off > txlen || len > txlen - off {
+    return 0;
+  }
+  let from = (twb(n, s, W_TXHEAD, TCP_RING) + off) % TCP_RING;
+  return rb_move(&mut n.rb, tx_ring(s), rx_ring(t), from, at, len, &mut n.out);
+}
+
 /// Data that came `ahead` bytes before the next byte we expect: held in
 /// the receive buffer at its place if it is within our window and touches
 /// the stretch already held (or none is). Anything else is dropped, and
 /// the peer sends it again.
-fn tcp_hold(n: &mut Net, t: u64, ahead: u64, doff: u64, dl: u64)
-  requires net_ok(n) && t < TCBS && doff + dl <= NET_BUF
+fn tcp_hold(n: &mut Net, t: u64, seq: u64, ahead: u64, doff: u64, dl: u64)
+  requires net_ok(n) && t < TCBS && seq < SEQ_MOD && dl <= FLEN_MAX && (n.lo_split || doff + dl <= NET_BUF)
   ensures net_ok(n)
 {
   let rxlen = twb(n, t, W_RXLEN, TCP_RING + 1);
@@ -1266,10 +1311,7 @@ fn tcp_hold(n: &mut Net, t: u64, ahead: u64, doff: u64, dl: u64)
   let head = twb(n, t, W_RXHEAD, TCP_RING);
   let mut got = 0;
   if n.lo_split {
-    let base = n.lo_src;
-    if base <= LO_BYTES && base + doff + (hi - lo) <= LO_BYTES {
-      got = rb_put(&mut n.rb, rx_ring(t), (head + lo) % TCP_RING, n.lo, base + doff, hi - lo);
-    }
+    got = lo_take(&mut n, t, seq, (head + lo) % TCP_RING, hi - lo);
   } else {
     got = rb_put(&mut n.rb, rx_ring(t), (head + lo) % TCP_RING, n.pkt, doff, hi - lo);
   }
@@ -1444,7 +1486,8 @@ fn tcp_listen_on(n: &mut Net, want: u64, fam: u64, reuse: bool) -> u64
 }
 
 /// A connection that came in on listener `lis` and is established, now
-/// held by the caller; NO_SOCK if none is ready yet.
+/// held by the caller: the one that has waited longest, as accept promises
+/// on Linux. NO_SOCK if none is ready yet.
 fn tcp_take(n: &mut Net, lis: u64) -> u64
   requires net_ok(n)
   ensures net_ok(n) && (result < TCBS || result == NO_SOCK)
@@ -1452,17 +1495,23 @@ fn tcp_take(n: &mut Net, lis: u64) -> u64
   if !tcb_held(n, lis) || tw(n, lis, W_STATE) != T_LISTEN {
     return NO_SOCK;
   }
+  let mut best = TCBS;
+  let mut ord = 0;
   let mut t = 0;
   while t < TCBS
-    invariant t <= TCBS && net_ok(n)
+    invariant t <= TCBS && best <= TCBS && net_ok(n)
   {
-    if tw(n, t, W_PARENT) == lis && tw(n, t, W_HELD) == 0 && synced(tw(n, t, W_STATE)) {
-      tset(&mut n, t, W_HELD, 1);
-      return t;
+    if tw(n, t, W_PARENT) == lis && tw(n, t, W_HELD) == 0 && synced(tw(n, t, W_STATE)) && (best == TCBS || tw(n, t, W_ORD) < ord) {
+      best = t;
+      ord = tw(n, t, W_ORD);
     }
     t = t + 1;
   }
-  return NO_SOCK;
+  if best >= TCBS {
+    return NO_SOCK;
+  }
+  tset(&mut n, best, W_HELD, 1);
+  return best;
 }
 
 /// An ephemeral port no connection or listener uses, or 0 if none was
