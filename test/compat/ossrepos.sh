@@ -27,6 +27,19 @@ git() {
   esac
 }
 
+# The same for the tools that download packages (cargo, mvn, npm): up to three
+# tries of CMD, quiet unless it fails, and then with what it said.
+again() {  # CMD...
+  n=0
+  until "$@" >"$work/again.log" 2>&1; do
+    n=$((n + 1))
+    echo "ossrepos: failed, try $n of 3: $*" >&2
+    tail -n 20 "$work/again.log" >&2
+    [ "$n" -ge 3 ] && return 1
+    sleep $((n * 5))
+  done
+}
+
 mk() {  # NAME URL TAG-OR-COMMIT
   [ -d "$out/$1.git" ] && return 0
   mkdir "$work/$1"
@@ -84,7 +97,7 @@ rs() {  # NAME URL TAG
   git -C "$work/rs-$1" checkout -q FETCH_HEAD
   rm -rf "$work/rs-$1/.git"
   mkdir -p "$work/rs-$1/.cargo"
-  (cd "$work/rs-$1" && cargo vendor --versioned-dirs vendor > .cargo/config.toml 2>/dev/null)
+  (cd "$work/rs-$1" && again sh -c 'cargo vendor --versioned-dirs vendor > .cargo/config.toml')
   sed -i "s#directory = \".*\"#directory = \"vendor\"#" "$work/rs-$1/.cargo/config.toml"
   # The Windows-only crates are the bulk of a vendor directory and never built
   # here: keep their manifests (cargo resolves every target) and empty them.
@@ -139,10 +152,10 @@ jm() {  # NAME URL TAG
   git -C "$work/jm-$1" checkout -q FETCH_HEAD
   rm -rf "$work/jm-$1/.git"
   mkdir -p "$work/jm-top-$1/$1/libs"
-  (cd "$work/jm-$1" && mvn -q -B test-compile dependency:copy-dependencies -DincludeScope=test \
-      -DoutputDirectory="$work/jm-top-$1/$1/libs" >/dev/null \
-    && mvn -q -B dependency:copy -Dartifact=org.junit.platform:junit-platform-console-standalone:1.11.0 \
-      -DoutputDirectory="$work/jm-top-$1/$1" >/dev/null \
+  (cd "$work/jm-$1" && again mvn -q -B test-compile dependency:copy-dependencies -DincludeScope=test \
+      -DoutputDirectory="$work/jm-top-$1/$1/libs" \
+    && again mvn -q -B dependency:copy -Dartifact=org.junit.platform:junit-platform-console-standalone:1.11.0 \
+      -DoutputDirectory="$work/jm-top-$1/$1" \
     && cp -r target/classes target/test-classes "$work/jm-top-$1/$1/" \
     && { [ ! -d src/test/resources ] || { mkdir -p "$work/jm-top-$1/$1/src/test" && cp -r src/test/resources "$work/jm-top-$1/$1/src/test/"; }; })
   mv "$work/jm-top-$1/$1"/junit-platform-console-standalone-*.jar "$work/jm-top-$1/$1/junit-console.jar"
@@ -190,10 +203,10 @@ nm() {  # NAME URL TAG RUNNER
   git -C "$work/nm-$1" fetch -q --depth 1 "$2" "$3"
   git -C "$work/nm-$1" checkout -q FETCH_HEAD
   rm -rf "$work/nm-$1/.git"
-  (cd "$work/nm-$1" && npm install --ignore-scripts --no-audit --no-fund >/dev/null 2>&1 && npm run build --if-present >/dev/null 2>&1 \
+  (cd "$work/nm-$1" && again npm install --ignore-scripts --no-audit --no-fund && again npm run build --if-present \
     && npm pkg delete devDependencies scripts >/dev/null && rm -rf node_modules package-lock.json \
-    && npm install --ignore-scripts --omit=dev --no-audit --no-fund >/dev/null 2>&1 \
-    && npm install --no-save --ignore-scripts --no-audit --no-fund $4 >/dev/null 2>&1)
+    && again npm install --ignore-scripts --omit=dev --no-audit --no-fund \
+    && again npm install --no-save --ignore-scripts --no-audit --no-fund $4)
   mkdir "$work/nm-top-$1"
   mv "$work/nm-$1" "$work/nm-top-$1/$1"
   tar -C "$work/nm-top-$1" -cf - "$1" | gzip -n -c > "$out/$1.tar.gz"
