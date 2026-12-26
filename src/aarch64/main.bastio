@@ -988,6 +988,7 @@ fn main(con: &mut Serial, pool: &mut Pool, win: &mut MmioSpace, mmu: &mut Mmu, c
   vec_free(s.k.spaces);
   vec_free(s.k.fpus);
   free(s.k.mem.bm);
+  free(s.k.mem.room);
   free(s.k.procs);
   queue_free(s.k.q);
   free(s.k.line);

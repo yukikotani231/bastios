@@ -2028,6 +2028,7 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
   vec_free(sys.k.spaces);
   vec_free(sys.k.fpus);
   free(sys.k.mem.bm);
+  free(sys.k.mem.room);
   free(sys.k.procs);
   queue_free(sys.k.q);
   free(sys.k.line);
