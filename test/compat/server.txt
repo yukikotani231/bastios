@@ -96,3 +96,18 @@ $ S="bb chroot /disk/s /usr/bin/ssh -F /dev/null -o StrictHostKeyChecking=no -o 
 hello from nginx
 copied over scp
 in a terminal
+
+== server: apache httpd serves pages, rewrites and checks a password
+$ bb mkdir -p /disk/s/www/ap /disk/s/etc/ap /disk/s/var/log; printf 'root:x:0:0::/:/bin/sh\nwww:x:33:33::/:/bin/false\n' >> /disk/s/etc/passwd; printf 'www:x:33:\n' >> /disk/s/etc/group; echo 'hello from apache' > /disk/s/www/ap/index.html; echo secret > /disk/s/www/ap/private.txt; M=/usr/lib/apache2/modules; printf 'ServerRoot /etc/ap\nServerName localhost\nListen 127.0.0.1:8090\nUser www\nGroup www\nPidFile /tmp/ap.pid\nErrorLog /tmp/ap.err\nLoadModule mpm_event_module '$M'/mod_mpm_event.so\nLoadModule authz_core_module '$M'/mod_authz_core.so\nLoadModule authn_core_module '$M'/mod_authn_core.so\nLoadModule authn_file_module '$M'/mod_authn_file.so\nLoadModule auth_basic_module '$M'/mod_auth_basic.so\nLoadModule authz_user_module '$M'/mod_authz_user.so\nLoadModule dir_module '$M'/mod_dir.so\nLoadModule mime_module '$M'/mod_mime.so\nLoadModule rewrite_module '$M'/mod_rewrite.so\nLoadModule alias_module '$M'/mod_alias.so\nTypesConfig /dev/null\nDocumentRoot /www/ap\n<Directory /www/ap>\nRequire all granted\nRewriteEngine on\nRewriteRule ^old$ /index.html [L]\n</Directory>\n<Files private.txt>\nAuthType Basic\nAuthName x\nAuthUserFile /etc/ap/pw\nRequire valid-user\n</Files>\n' > /disk/s/etc/ap/httpd.conf; bb chroot /disk/s /usr/bin/htpasswd -bcB /etc/ap/pw bob hunter2 2>&1 | bb head -n 2; bb chroot /disk/s /usr/sbin/apache2 -f /etc/ap/httpd.conf -k start 2>&1 | bb head -n 3; bb sleep 2; bb wget -q -O - http://127.0.0.1:8090/; bb wget -q -O - http://127.0.0.1:8090/old; bb wget -q -O /dev/null http://127.0.0.1:8090/private.txt 2>&1; echo status $?; bb wget -q -O - --header 'Authorization: Basic Ym9iOmh1bnRlcjI=' http://127.0.0.1:8090/private.txt; bb ls /disk/s/tmp/ap.pid
+Adding password for user bob
+hello from apache
+hello from apache
+wget: server returned error: HTTP/1.1 401 Unauthorized
+status 1
+secret
+/disk/s/tmp/ap.pid
+
+== server: apache httpd runs workers and stops gracefully
+$ N=$(bb ps | bb grep -c '[a]pache2 -f'); [ $N -ge 3 ] && echo workers; bb chroot /disk/s /usr/sbin/apache2 -f /etc/ap/httpd.conf -k graceful-stop; bb sleep 2; bb wget -q -O /dev/null http://127.0.0.1:8090/ 2>/dev/null; echo status $?
+workers
+status 1
