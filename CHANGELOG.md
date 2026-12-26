@@ -16,6 +16,7 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
 - The system call fuzzer sends structured messages (`sysfuzz o SEED RUNS`, `make fuzz`, and a short run in `make test`): netlink with nf_tables, IPsec and WireGuard, AF_ALG, the mount calls, io_uring, keys, filters and Landlock, from ordinary users and root in namespaces of their own.
+- bwm: `/etc/bwm.autolock` (seconds) locks the screen after that long without a key or pointer event.
 - bwm: Power off... in the launcher menu, Ctrl-Alt-End and Alt-F4 on an empty desktop open a dialog to restart or power off the machine from the desktop.
 - The auxiliary vector carries `AT_EXECFN` (the first argument string, where Linux has the file name exec was given). Rust's standard library asks for it at start-up and took the length of a null pointer: Ubuntu 26.04's `id`, `ls` and the other uutils coreutils (and the rabbitmq image built on it) died with a page fault before they ran. `/proc/self/exe` of a program run through a hard link now names the link it was run by (uutils compares it with its own name and refused to run `id` as `coreutils`). 
 - AVX. The kernel enables XSAVE (CR4.OSXSAVE, XCR0 = x87, SSE and AVX) where the processor has it and saves the upper halves of the YMM registers with each process, thread and signal frame (the frame grew from 952 to 1272 bytes, with the XSAVE area where Linux puts it). Programs built for AVX, such as MongoDB 8, no longer die with an invalid opcode. `noavx` on the kernel command line turns it off. AVX2 and AVX-512 programs still need the matching state components.
