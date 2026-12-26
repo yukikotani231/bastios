@@ -703,6 +703,24 @@ jobs:
             build/compat/alpine/*.tar.gz
             build/compat/alpine/*.json
         continue-on-error: true
+      # The same real projects for every part, so one entry serves them all.
+      # Without it each part fetches them from GitHub, crates.io, npm and
+      # Maven Central, which then limits the runners (429).
+      - name: Restore the real projects
+        id: oss
+        uses: actions/cache/restore@v4
+        with:
+          key: compat-oss-${{ env.CACHE_V }}-${{ hashFiles('test/compat/ossrepos.sh') }}
+          path: build/compat/oss
+      - name: Fetch the real projects
+        run: test/compat/ossrepos.sh build/compat/oss && touch build/compat/oss
+      - name: Save the real projects
+        if: steps.oss.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: compat-oss-${{ env.CACHE_V }}-${{ hashFiles('test/compat/ossrepos.sh') }}
+          path: build/compat/oss
+        continue-on-error: true
       - name: Run the x86-64 guests under KVM
         run: tools/ci-kvm.sh
       - run: make compat COMPAT_DISKS="$(printf 'build/compat/%s ' ${{ matrix.disks }})"
