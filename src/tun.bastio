@@ -4,9 +4,9 @@
 // program writes comes in as if it had arrived on the interface. VPNs that
 // run in user space (Tailscale, wireguard-go, OpenVPN) are built on them.
 //
-// Up to TUNS devices, TUN_W words each in Net.tun: the interface slot, the
+// Up to TUNS devices, TUN_W words each (src/tuntab.bastio): the interface slot, the
 // MTU, the flags it was made with, a queue of up to TUNQ packets of up to
-// TUN_SLOT bytes in Net.tunq, and a count of what was queued. The queue
+// TUN_SLOT bytes, and a count of what was queued. The queue
 // memory grows with the devices in use (tun_room) and is kept for the next
 // one. A full queue drops the packet, as Linux's does; TCP waits instead
 // (tun_full in lo_full).
@@ -21,7 +21,7 @@
 // this machine goes in in pieces as long as the stack takes, and only one to
 // be forwarded is cut to the wire's size.
 
-// The constants are in src/net.bastio, which needs them first.
+// The tables and the queues' memory are in src/tuntab.bastio.
 
 const GSO_NONE: u64 = 0;               // gso_type, less the ECN bit
 const GSO_TCPV4: u64 = 1;
@@ -29,14 +29,14 @@ const GSO_TCPV4: u64 = 1;
 fn tuw(n: &Net, t: u64, f: u64) -> u64
   requires net_ok(n) && t < TUNS && f < TUN_W
 {
-  return get(n.tun, t * TUN_W + f);
+  return tt_dev(n.tt, t, f);
 }
 
 fn tuset(n: &mut Net, t: u64, f: u64, v: u64)
   requires net_ok(n) && t < TUNS && f < TUN_W
-  ensures net_ok(n)
+  ensures net_ok(n) && n.tt.cap == old(n.tt.cap)
 {
-  n.tun = set(n.tun, t * TUN_W + f, v);
+  tt_dev_set(&mut n.tt, t, f, v);
 }
 
 /// The device whose interface is slot i, or TUNS.
@@ -86,7 +86,7 @@ fn tun_count(n: &Net, t: u64) -> u64
   ensures result <= TUNQ
 {
   let c = tuw(n, t, TU_COUNT);
-  if c > TUNQ || t >= n.tcap {
+  if c > TUNQ || t >= n.tt.cap {
     return 0;
   }
   return c;
@@ -100,35 +100,13 @@ fn tun_full(n: &Net, i: u64) -> bool
   return t < TUNS && tun_count(n, t) >= TUNQ;
 }
 
-/// Grows the queues to hold those of devices 0..count, in doubling steps,
-/// what is queued kept. False, with n as it was, when memory runs out.
+/// Grows the queues to hold those of devices 0..count; false when memory
+/// runs out.
 fn tun_room(n: &mut Net, count: u64) -> bool
   requires net_ok(n) && count <= TUNS
-  ensures net_ok(n) && (result ==> count <= n.tcap)
+  ensures net_ok(n) && (result ==> count <= n.tt.cap)
 {
-  if count <= n.tcap {
-    return true;
-  }
-  let mut c = 1;
-  while c < count
-    invariant c >= 1 && c <= TUNS && net_ok(n)
-  {
-    c = c * 2;
-    if c > TUNS {
-      c = TUNS;
-    }
-  }
-  let mut q = try_balloc(c * TUNQ * TUN_SLOT);
-  if blen(q) != c * TUNQ * TUN_SLOT {
-    bfree(q);
-    return false;
-  }
-  bcopy(&mut q, 0, n.tunq, 0, n.tcap * TUNQ * TUN_SLOT);
-  let was = n.tunq;
-  n.tunq = q;
-  n.tcap = c;
-  bfree(was);
-  return true;
+  return tt_room(&mut n.tt, count);
 }
 
 // ---------------------------------------------------------------- to the program
@@ -137,9 +115,9 @@ fn tun_room(n: &mut Net, count: u64) -> bool
 /// device t, which the caller has filled.
 fn tun_commit(n: &mut Net, t: u64, slot: u64, len: u64)
   requires net_ok(n) && t < TUNS && slot < TUNQ
-  ensures net_ok(n)
+  ensures net_ok(n) && n.tt.cap == old(n.tt.cap)
 {
-  n.tunl = set(n.tunl, t * TUNQ + slot, len);
+  tt_len_set(&mut n.tt, t, slot, len);
   tuset(&mut n, t, TU_COUNT, tun_count(n, t) + 1);
   tuset(&mut n, t, TU_GEN, tuw(n, t, TU_GEN) % 1099511627776 + 1);
   if n.rx < 18446744073709551615 {
@@ -156,7 +134,7 @@ fn tun_tx(n: &mut Net, i: u64, flen: u64) -> bool
   ensures net_ok(n)
 {
   let t = tun_of(n, i);
-  if t >= TUNS || t >= n.tcap || flen < 34 || flen > FRAME_MAX {
+  if t >= TUNS || t >= n.tt.cap || flen < 34 || flen > FRAME_MAX {
     return false;
   }
   let tot = be16(n.out, 16);
@@ -170,7 +148,7 @@ fn tun_tx(n: &mut Net, i: u64, flen: u64) -> bool
       return false;
     }
     let slot = (tuw(n, t, TU_HEAD) % TUNQ + have) % TUNQ;
-    bcopy(&mut n.tunq, (t * TUNQ + slot) * TUN_SLOT, n.out, 14, tot);
+    tt_put(&mut n.tt, t, slot, 0, n.out, 14, tot);
     tun_commit(&mut n, t, slot, tot);
     return true;
   }
@@ -183,7 +161,7 @@ fn tun_tx(n: &mut Net, i: u64, flen: u64) -> bool
   let data = tot - 20;
   let mut off = 0;
   while off < data
-    invariant off <= data && data + 34 <= FRAME_MAX && 8 <= step && step <= mtu - 20 && mtu <= TUN_MTU_MAX && t < TUNS && t < n.tcap && net_ok(n)
+    invariant off <= data && data + 34 <= FRAME_MAX && 8 <= step && step <= mtu - 20 && mtu <= TUN_MTU_MAX && t < TUNS && t < n.tt.cap && net_ok(n)
   {
     let q = tun_count(n, t);
     if q >= TUNQ {
@@ -196,14 +174,9 @@ fn tun_tx(n: &mut Net, i: u64, flen: u64) -> bool
       more = 1;
     }
     let slot = (tuw(n, t, TU_HEAD) % TUNQ + q) % TUNQ;
-    let at = (t * TUNQ + slot) * TUN_SLOT;
-    bcopy(&mut n.tunq, at, n.out, 14, 20);
-    bcopy(&mut n.tunq, at + 20, n.out, 34 + off, l);
-    put16(&mut n.tunq, at + 2, 20 + l);
-    put16(&mut n.tunq, at + 6, (frag % 8192 + off / 8) % 8192 + 8192 * more);
-    put16(&mut n.tunq, at + 10, 0);
-    let c = csum(n.tunq, at, 20);
-    put16(&mut n.tunq, at + 10, c);
+    tt_put(&mut n.tt, t, slot, 0, n.out, 14, 20);
+    tt_put(&mut n.tt, t, slot, 20, n.out, 34 + off, l);
+    tt_frag(&mut n.tt, t, slot, 20 + l, (frag % 8192 + off / 8) % 8192 + 8192 * more);
     tun_commit(&mut n, t, slot, 20 + l);
     off = off + l;
   }
@@ -217,17 +190,17 @@ fn tun_take(n: &mut Net, t: u64, out: &mut Bytes, at: u64) -> u64
   ensures net_ok(n) && blen(out) == old(blen(out)) && result <= TUN_SLOT
 {
   let have = tun_count(n, t);
-  if have == 0 || t >= n.tcap {
+  if have == 0 || t >= n.tt.cap {
     return 0;
   }
   let slot = tuw(n, t, TU_HEAD) % TUNQ;
-  let l = get(n.tunl, t * TUNQ + slot);
+  let l = tt_len(n.tt, t, slot);
   tuset(&mut n, t, TU_HEAD, (slot + 1) % TUNQ);
   tuset(&mut n, t, TU_COUNT, have - 1);
   if l > TUN_SLOT {
     return 0;
   }
-  bcopy(&mut out, at, n.tunq, (t * TUNQ + slot) * TUN_SLOT, l);
+  tt_take(n.tt, t, slot, &mut out, at, l);
   return l;
 }
 
