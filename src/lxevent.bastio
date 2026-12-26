@@ -27,10 +27,13 @@
 // an acknowledgement frees send buffer room, or the state changes
 // (tcp_et_gen): a runtime that counts events against a budget, as the Dart
 // VM's does with tokens, is not flooded by a socket that stays writable.
-// Edge-triggered entries on other kinds (listeners, unix sockets, timerfds,
-// ...) are still reported like level-triggered ones, which a program that
-// reads until EAGAIN, as EPOLLET requires, does not notice but for the
-// extra wake-ups. The mount tables are the exception: they
+// UDP, raw, netlink and unix sockets keep counts too (sock_et_gen), so a
+// runtime that watches every socket for both directions, as Go's does,
+// sleeps while they are idle instead of being told each time that they can
+// be written to. Edge-triggered entries on other kinds (listeners,
+// timerfds, ...) are still reported like level-triggered ones, which a
+// program that reads until EAGAIN, as EPOLLET requires, does not notice but
+// for the extra wake-ups. The mount tables are the exception: they
 // are always readable, and reading never drains them, so an edge-triggered
 // entry on one is reported once after it is added and then once after each
 // change of the mount table (EP_ETDONE), as on Linux; libmount's monitor
@@ -750,8 +753,8 @@ fn ep_entry_bits(k: &Kernel, pid: u64, e: u64, j: u64) -> u64
 }
 
 /// For an edge-triggered entry on descriptor fd of process pid: 1 + the
-/// count of changes of the pipe or eventfd it names, modulo ET_GENS - 1
-/// (so never 0); 0 for a kind that keeps no count.
+/// count of changes of the pipe, eventfd or socket it names, modulo
+/// ET_GENS - 1 (so never 0); 0 for a kind that keeps no count.
 fn et_gen(k: &Kernel, pid: u64, fd: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures result < ET_GENS
@@ -766,7 +769,33 @@ fn et_gen(k: &Kernel, pid: u64, fd: u64) -> u64
   if f.kind == K_SOCK && is_tcp(k, pid, fd) {
     return tcp_et_gen(k, pid, fd);
   }
+  if f.kind == K_SOCK {
+    return sock_et_gen(k, pid, fd, f.x);
+  }
   return 0;
+}
+
+/// For an edge-triggered entry on any other socket: 1 + the count of what
+/// arrived on it (a UDP, raw or netlink socket, which can always send) or
+/// of its channels' changes (AF_UNIX), modulo ET_GENS - 1; 0 for a socket
+/// that keeps no count (a unix listener, an AF_ALG one). Without it an idle
+/// socket that can be written to would be ready on every wait, and a
+/// runtime that watches all its sockets this way (Go's) would never sleep.
+fn sock_et_gen(k: &Kernel, pid: u64, fd: u64, x: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures result < ET_GENS
+{
+  if is_alg(k, pid, fd) {
+    return 0;
+  }
+  if is_unix(k, pid, fd) {
+    let g = ux_gen(k, pid, fd);
+    if g == 0 {
+      return 0;
+    }
+    return g % (ET_GENS - 1) + 1;
+  }
+  return nic_gen(k.nic, x, is_nl(k, pid, fd)) % (ET_GENS - 1) + 1;
 }
 
 /// For an edge-triggered entry on a TCP connection: 1 + a sum, modulo
