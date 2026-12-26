@@ -134,3 +134,12 @@ fakebwm: window 800x600 X11 :13
 fakebwm: pixels drawn
 fakebwm: typed
 alive
+
+== x11b: a circuit board designer, KiCad, draws its window on the X screen
+# timeout 900
+$ bb kill -9 $(bb ps | bb awk '/bx11|Xvfb|x11start|fakebwm|\/usr\/bin\/|soffice|gimp|inkscape|wireshark|gparted|openscad|firefox|thunderbird|evince|remmina|kicad/ && !/awk/ && !/ps/ {print $1}') 2>/dev/null; bb sleep 5; bb mkdir -p /disk/kc/tmp; bb tar -xf /disk/kicad.tar -C /disk/kc && bb rm /disk/kicad.tar; echo root:x:0:0:root:/root:/bin/sh >/disk/kc/tmp/.passwd; echo root:x:0: >/disk/kc/tmp/.group; /disk/fakebwm 300 'x' >/disk/fb32.out 2>&1 & bb sleep 3; /disk/busybox sh /disk/x11start -r /disk/x -c /disk/kc -d 14 -g 800x600 -b /disk/bx11 /usr/bin/env HOME=/tmp /usr/bin/kicad >/disk/kcm.out 2>&1 & n=0; while [ $n -lt 460 ] && ! bb grep -q typed /disk/fb32.out 2>/dev/null; do bb sleep 1; n=$((n+1)); done; bb grep -q typed /disk/fb32.out 2>/dev/null || { bb tail -n 12 /disk/kcm.out | bb cut -c1-200; }; bb cat /disk/fb32.out; bb ps | bb grep -q 'kicad' && echo alive || bb cat /disk/kcm.out
+fakebwm: listening
+fakebwm: window 800x600 X11 :14
+fakebwm: pixels drawn
+fakebwm: typed
+alive
