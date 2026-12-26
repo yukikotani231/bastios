@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 
 	"tailscale.com/derp/derpserver"
@@ -19,6 +20,9 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 4 && os.Args[1] == "serve" { // serve ADDR DIR: a web server for DIR (Alpine's BusyBox has none)
+		log.Fatal(http.ListenAndServe(os.Args[2], http.FileServer(http.Dir(os.Args[3]))))
+	}
 	host := flag.String("host", "127.0.0.1", "address the nodes reach this server at")
 	listen := flag.String("listen", "", "address to listen on (default: -host)")
 	port := flag.Int("port", 3340, "control server port; the relay is on the next one and STUN on the one after")

@@ -34,7 +34,7 @@ $T/tailscale --socket=$d/a/sock ping -c 5 $ipb > $d/ping 2>&1
 echo "tailscale ping: $?"
 $B ping -c 5 -W 10 $ipb > $d/ping 2>&1
 echo "ping: $?"
-$B httpd -f -p 8080 -h $d/www &
+$T/tsctl serve :8080 $d/www > /dev/null 2>&1 &
 h=$!
 $B sleep 1
 echo "a from b: $($B wget -q -T 60 -O - http://$ipb:8080/x)"
