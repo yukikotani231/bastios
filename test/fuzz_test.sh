@@ -82,6 +82,17 @@ mark = len(out)
 send(b"mkdir /dev; : > /dev/null\r")
 read_until(PROMPT, mark, 30)
 
+# The prompt is easily missed (or taken for a later one) among what the kernel
+# and the fuzzers print, so the end of a command is a word that ash makes up:
+# the line as typed, which the terminal echoes, does not have it.
+ends = 0
+def run_until_end(cmd, secs):
+    global ends
+    ends += 1
+    start = len(out)
+    send(f"{cmd}; echo end$(({ends}+0)).\r".encode())
+    return read_until(f"end{ends}.".encode(), start, secs)
+
 alive = True
 through = 0
 # PAR fuzzers at once (seeds seed, seed+1, ...), so the processors run
@@ -91,17 +102,15 @@ for seed in range(first, first + seeds, par):
     mark = len(out)
     # The last one runs in the foreground. ash's `wait` needs rt_sigsuspend,
     # which BastiOS lacks, so the others are waited for by their last line.
-    send(("".join(f"sysfuzz {s} {calls} & " for s in group[:-1])
-          + f"sysfuzz {group[-1]} {calls}\r").encode())
-    finished = read_until(PROMPT, mark, 120)
+    finished = run_until_end("".join(f"sysfuzz {s} {calls} & " for s in group[:-1])
+                             + f"sysfuzz {group[-1]} {calls}", 120)
     # The others get up to a minute more. Their last line does not always
     # reach the console, so rather than wait for it, ask the kernel once a
     # second whether a fuzzer is still there.
     end = time.time() + 60
     while finished and time.time() < end and len(re.findall(rb"made \d+ calls|\(sysfuzz\): [^\]]*killed\]", out[mark:])) < len(group):
         m2 = len(out)
-        send(b"cat /proc/[0-9]*/stat\r")
-        if not read_until(PROMPT, m2, 30):
+        if not run_until_end("cat /proc/[0-9]*/stat", 30):
             finished = False
             break
         if b"(sysfuzz)" not in out[m2:]:
@@ -137,14 +146,13 @@ if alive and seeds >= 6 and not through:
 # exec'd by a child that is killed if it runs on.
 if alive and elfruns:
     mark = len(out)
-    send(f"sysfuzz e {first} {elfruns}\r".encode())
-    read_until(PROMPT, mark, 30 + elfruns)
+    finished = run_until_end(f"sysfuzz e {first} {elfruns}", 30 + elfruns)
     text = out[mark:]
     m = re.search(rb"elf seed \d+ ran \d+ images: [^\r\n]*", text)
     if b"kernel fault" in text or b"bastio: out of memory" in text:
         fail("hostile executables: the kernel stopped")
         alive = False
-    elif not m or not read_until(PROMPT, mark, 20):
+    elif not m or not finished:
         fail("hostile executables: the run did not finish")
         alive = False
     else:
@@ -155,14 +163,13 @@ if alive and elfruns:
 # object can still be made.
 if alive and objruns:
     mark = len(out)
-    send(f"sysfuzz o {first} {objruns}\r".encode())
-    read_until(PROMPT, mark, 60 + 3 * objruns)
+    finished = run_until_end(f"sysfuzz o {first} {objruns}", 60 + 3 * objruns)
     text = out[mark:]
     m = re.search(rb"objects seed \d+ ran \d+ runs: [^\r\n]*", text)
     if b"kernel fault" in text or b"bastio: out of memory" in text:
         fail("messages and objects: the kernel stopped")
         alive = False
-    elif not m or not read_until(PROMPT, mark, 20):
+    elif not m or not finished:
         fail("messages and objects: the run did not finish")
         alive = False
     elif b"USED UP" in m.group(0):
