@@ -1,0 +1,29 @@
+import "ext4.bastio";
+
+const XBUF: u64 = 8192;
+
+struct Vfs { ex: ExtFs, xfer: Bytes, img: Bytes }
+
+spec fn vfs_ok(v: &Vfs) -> bool {
+  ex_ok(v.ex) && blen(v.xfer) == XBUF
+}
+
+fn xd_read(v: &mut Vfs, m: u64, off: u64, n: u64) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  if n > 4096 || off > blen(v.img) || n > blen(v.img) - off {
+    return false;
+  }
+  bcopy(&mut v.ex.tmp, 0, v.img, off, n);
+  return true;
+}
+
+fn main() -> u64 {
+  let mut v = Vfs { ex: ex_new(), xfer: balloc(XBUF), img: balloc(0) };
+  ex_room(&mut v, XC_MIN);
+  ex_free(v.ex);
+  bfree(v.xfer);
+  bfree(v.img);
+  return 0;
+}
