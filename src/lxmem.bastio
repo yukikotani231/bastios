@@ -1755,11 +1755,33 @@ fn pc_reclaim(k: &mut Kernel) -> u64
   requires kok(k)
   ensures kok(k)
 {
+  return pc_give(&mut k, PC_N);
+}
+
+/// pc_reclaim for at most `want` pages.
+fn pc_give(k: &mut Kernel, want: u64) -> u64
+  requires kok(k)
+  ensures kok(k)
+{
   let mut keep = alloc(MAPPED_KEEP);
   let nk = mapped_files(k, &mut keep);
-  let n = pc_shrink(&mut k.fs.pc, &mut k.mem, PC_N, keep, nk);
+  let n = pc_shrink(&mut k.fs.pc, &mut k.mem, want, keep, nk);
   free(keep);
   return n;
+}
+
+/// Under the lock, before a system call: when little memory is free the
+/// page cache gives back part of what it holds past its eighth of the pool
+/// (pc_excess), so the call finds pages and does not fail for memory the
+/// cache could spare. A few loads when there is nothing to do.
+fn pc_balance(k: &mut Kernel)
+  requires kok(k)
+  ensures kok(k)
+{
+  let want = pc_excess(k.fs.pc, k.mem);
+  if want != 0 {
+    pc_give(&mut k, want);
+  }
 }
 
 /// Whether a guarded record (MP_GUARD) of process pid covers any of

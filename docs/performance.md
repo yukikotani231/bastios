@@ -166,8 +166,7 @@ instructions on both. Where BastiOS is behind:
   written costs one commit. Host writes for the 500-file root went from 2249
   to 1329, and `untar` from a median of 1.4 s to 1.05 s over six runs each
   (the host is noisy: single runs ranged 1.1 to 1.8 s before the change);
-  `apk` improved by about 5%. Directories and hard links are still written
-  at once, so a directory is on the disk before the entries in it.
+  `apk` improved by about 5%.
   A write to another file no longer commits the batch: the file it leaves
   is retired (its directory block is noted like a lazy entry's) and the
   batch goes on with the next one, so several small files share a commit,
@@ -208,6 +207,14 @@ instructions on both. Where BastiOS is behind:
   `disk_child` and `vfs_lookup` (one hash probe per component) and the rest
   spread over the call's entry, path copy and `put_stat`, with no one function
   above 4%.
+  Instruction counts of that kind missed one cost: `rep movsq` counts as a
+  few. Bastio's C backend passed a shared borrow of a struct as a copy, and
+  the `Kernel` struct is 5.9 KB, so each call that gcc did not inline and that
+  took `k: &Kernel` copied it. A path call made several. The kernel is now
+  translated with `bastioc1 --ref-params`, which passes a pointer. Under
+  `-icount`, one processor: `stat` on tmpfs 8.4 to 6.0 us, on the disk 10.6 to
+  7.2, `open` 13.8 to 10.7 and 16.8 to 12.6, `create` 35 to 30 and 70 to 60,
+  `exec` 420 to 384, a loopback TCP round trip 53 to 46.
 - `hello` was 3.6x off Linux when run again (3.65 s against 1.02 s), and
   slower the second time than the first. The time was in the emulator, not
   the disk: the page cache that shares program code between runs
@@ -220,11 +227,27 @@ instructions on both. Where BastiOS is behind:
 - The disk's block cache stops at 32 MiB because doubling it makes Z3 give up
   on `lx_syscall`; it is a sixteenth of memory below that (`dq_slots_for` in
   `src/diskq.bastio`; the kernel heap extension, which it takes half of, is
-  an eighth of the page pool). The page cache stops at 32 MiB because its
-  arrays are fixed in size and so take kernel heap on a small machine too: 64
-  MiB (16384 slots) took enough of a 30 MiB machine's heap that crashsim and
-  the memory test failed. Sizing the arrays to the machine would fix that
-  but gave Z3 more than it could prove in `lx_syscall`.
+  an eighth of the page pool). The page cache used to stop at 32 MiB because
+  its arrays were fixed in size and took kernel heap on a small machine too.
+  Its table now grows as it fills, to half of the page pool and at most
+  1 GiB; past an eighth of the pool it grows only while a quarter of memory
+  is free, and a system call gives pages back when less than an eighth is.
+- `tgz` (1.7x under KVM) read the source tree from the disk on every run,
+  however often it had been read: 3,400 disk commands a run. Two kinds of read
+  went past the page cache. The last page of a file, which is most of a small
+  one, was not cached when it was partial, and `sendfile`, which BusyBox's
+  `tar` uses, read the disk without looking. Both use the cache now. A warm
+  run sends the disk no read at all, and went from 2.16 s to 1.41 s under
+  TCG with one processor (Linux 1.56 s).
+- `git` (3.7x under KVM) makes each object under a temporary name, links it
+  to its own name and unlinks the first. A hard link was written at once,
+  after waiting for the queue, and so was the removal. A link now waits for
+  the next commit as other new entries do, and when the temporary name goes
+  before that commit the change is made in memory: the disk sees one new
+  file. `untar` waited when the directory ran out of slots, once for each
+  directory block it added; it now adds up to 64 blocks with one write, a
+  flush and one sector write that names them. TCG, one processor: `git`
+  0.58 s to 0.51 s, `untar` 0.37 s to 0.30 s.
 
 ### Over a network card
 
@@ -349,34 +372,59 @@ reads. That is a guess from the fit, not a profile. It is not part of
 ## Under KVM
 
 The same table from CI's `bench-kvm` job on a GitHub-hosted runner (4 host
-CPUs, `-smp 2`, `-m 512M`, median of 3 runs, 2026-10-20, with PCIDs on as
+CPUs, `-smp 2`, `-m 512M`, median of 3 runs, 2026-12-26, with PCIDs on as
 they are by default). TCG's software TLB made every system call cost tens of
 microseconds in the tables above; under KVM the cost is the kernel's own.
+For the rows in MiB/s the ratio is turned round, so that above 1 always means
+that BastiOS is slower.
 
 | Test | Unit | BastiOS | Linux | BastiOS / Linux |
 |---|---|---:|---:|---:|
-| syscall | ns | 829 | 76.1 | 10.89x |
-| open@tmp | us | 2.46 | 0.82 | 3.01x |
-| stat@tmp | us | 1.51 | 0.54 | 2.80x |
-| create@disk | us | 11.8 | 12.5 | 0.94x |
-| filemap@disk | ns/page | 306 | 229 | 1.34x |
-| fileread@disk | MiB/s | 7261 | 20844 | 2.87x |
-| filewrite@disk | MiB/s | 1004 | 2605 | 2.60x |
-| fork | us | 22.5 | 56.4 | 0.40x |
-| exec | us | 54.7 | 123 | 0.44x |
-| fault | ns/page | 1027 | 1033 | 0.99x |
-| pipelat | us | 4.15 | 21.1 | 0.20x |
-| tcplat | us | 10.1 | 26.9 | 0.37x |
+| syscall | ns | 257 | 75.4 | 3.41x |
+| open@tmp | us | 1.86 | 0.91 | 2.05x |
+| open@disk | us | 2.00 | 0.95 | 2.10x |
+| stat@tmp | us | 1.13 | 0.54 | 2.10x |
+| stat@disk | us | 1.26 | 0.53 | 2.38x |
+| create@tmp | us | 5.50 | 5.14 | 1.07x |
+| create@disk | us | 10.7 | 12.6 | 0.85x |
+| filemap@tmp | ns/page | 394 | 235 | 1.67x |
+| filemap@disk | ns/page | 303 | 222 | 1.36x |
+| fileread@disk | MiB/s | 16698 | 19478 | 1.17x |
+| filewrite@disk | MiB/s | 1239 | 2394 | 1.93x |
+| fork | us | 24.6 | 58.9 | 0.42x |
+| exec | us | 49.7 | 120 | 0.42x |
+| fault | ns/page | 947 | 1156 | 0.82x |
+| pipelat | us | 4.54 | 20.0 | 0.23x |
+| pipebw | MiB/s | 6151 | 3825 | 0.62x |
+| tcplat | us | 10.8 | 24.9 | 0.43x |
+| tcpbw | MiB/s | 2087 | 3790 | 1.82x |
 
-Where BastiOS is behind, the gap follows the number of system calls: a
-program that makes many small calls (`tar` reading 512-byte blocks, `git`
-checking out files) pays about 0.8 us for each, against 0.08 us on Linux. An
-`open` or `stat` does about as much work in the kernel as Linux does in the
-whole call. A call's 830 ns is mostly not instructions: a call executes about
-2300 of them (`bench/insnprof.py`, roughly 250 ns). The rest has not been
-measured; the candidates are the two CR3 loads, the user translations that
-the shadow table's load flushes, `sysret` and the atomic operations of the
-lock.
+`tcpbw` swings from one run to the next (2067 to 4598 MiB/s for the same
+kernel within one job), so read its row as "between even and half of Linux".
+
+The `workloads-kvm` job times programs instead of single calls (Alpine Linux
+binaries on both kernels, same runner type, same day):
+
+| Workload | BastiOS s | Linux s | BastiOS / Linux |
+|---|---:|---:|---:|
+| untar: Alpine's mini root, about 500 small files | 0.053 | 0.009 | 5.82x |
+| apk: add gcc, make and musl-dev from a local repository | 3.355 | 0.726 | 4.62x |
+| hello: gcc -O2 of one small C file, compile and link | 0.033 | 0.018 | 1.84x |
+| hello_x: /bin/true through chroot sh, ten times | 0.015 | 0.002 | 6.47x |
+| make1: make -j1 of a generated project | 3.305 | 3.446 | 0.96x |
+| make2: the same with make -j2 | 1.714 | 1.709 | 1.00x |
+| tgz: tar the gcc and header trees through gzip -1 | 0.234 | 0.237 | 0.99x |
+| git: init, add, commit, status and log | 0.021 | 0.009 | 2.28x |
+| python: five CPython starts, then a compute loop | 0.242 | 0.268 | 0.91x |
+| scan: find over the root, grep -rl over the headers | 0.022 | 0.016 | 1.39x |
+
+Where BastiOS is behind, the gap follows the number of system calls that
+look up names, and the waits for the disk: `open` and `stat` cost about twice
+Linux's, and unpacking many small files (`untar`, `apk`) waits for commits
+that Linux leaves to a later flush. A call that takes the kernel's lock
+executes about 2600 instructions before its own work starts
+(`bench/insnprof.py`); `getppid` and the other calls answered without the lock
+take about 300.
 
 ## Process-context identifiers (boot option `nopcid`)
 
@@ -455,16 +503,13 @@ machine, because they come from algorithms, not from emulation.
    went from 1.9 to 6.6 MiB/s (median of 3, TCG, same host). The cost is
    that a write is on the disk only after one of those, not when the call
    returns. A `read` of a disk file now leaves the pages it read in the page
-   cache (`pc_fill`, `src/pcache.bastio`), up to an eighth of memory and
-   at most 16 MiB, and the next read of those pages is answered from
+   cache (`pc_fill`, `src/pcache.bastio`), and the next read of those pages is answered from
    there without the disk (`pc_have` in `vfs_read`, `src/fs.bastio`);
    writes, truncation and removal keep them current as for mapped pages.
    `fileread@disk` went from 47 to 157 MiB/s (median of 3, TCG, same
    host; the first of the benchmark's eight passes over the 8 MiB file
-   still reads the disk). What is left: a miss reads through the 1 MiB
-   block cache with 8 blocks of read-ahead, a write does not fill the
-   cache, and nothing gives cached pages back when memory runs low (the
-   cap is what bounds them).
+   still reads the disk). What is left: a miss reads through the block
+   cache.
    Writes are limited by the host, not by the kernel's code: a
    `bench/prof.py` profile of `filewrite@disk` charges about 40% of the
    samples to the host kernel's file system and scheduler inside the QEMU
@@ -501,7 +546,7 @@ machine, because they come from algorithms, not from emulation.
 4. **TCP bulk (1.8x now, 14x before).** Each connection had 4 KiB buffers and no
    window scaling, loopback held eight frames, and a `read` or `write`
    moved at most 4 KiB. Connections now have 256 KiB rings of pages taken
-   as data arrives, window scaling, a 64-frame loopback queue that TCP
+   as data arrives, window scaling, a loopback queue that TCP
    does not overflow, no TCP checksum round the loopback, and calls that
    move up to the ring's size (`src/tcpbuf.bastio`). `tcpbw` went from
    14.7 to 73.8 MiB/s on one host under TCG (`-smp 2`, median of 5,
@@ -509,9 +554,18 @@ machine, because they come from algorithms, not from emulation.
    beyond the noise (276-336 us before, 313-338 after). A later change
    (frames of up to 15000 bytes on loopback, a 96 KiB variable-length queue)
    took the table's `tcpbw` to 105.8 MiB/s, 1.8x Linux's 194 on the same run.
-   What is left is per segment: every 1460 bytes is a frame built, queued,
-   copied and taken in again, where Linux's loopback carries 64 KiB
-   segments.
+   Each byte was still copied six times: into the transfer buffer, the
+   send ring, the loopback queue, the receive ring, the transfer buffer
+   again and the reader. A loopback segment longer than a card's frame now
+   carries up to 61440 bytes and leaves them in the send ring: the queue
+   holds its headers, and when it is taken in, whole pages move from the
+   one ring to the other (`rb_move`, `src/tcpbuf.bastio`), which leaves
+   the four copies a pipe makes. Under `-icount`, one processor: `tcpbw`
+   475 to 710 MiB/s, a count that does not charge a copy by its length. The
+   queue also stopped being full: four connections at once with writes and
+   reads of any size (`mtcp mix`) used to wait for resend timers whenever
+   one of them found the 96 KiB taken by the others, and went from 12 to 22 s a
+   run to 1 s.
 5. **`forkbig` (0.33x in the table; it was 2.1x).** Fork used to copy every page. bastios
    #146 moved the copying off the lock (plain `fork` went from 1270 to
    340 us). Fork now shares a single-threaded process's pages

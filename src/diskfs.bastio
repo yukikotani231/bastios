@@ -32,7 +32,8 @@
 //
 // A directory entry is: byte 0 its kind (0 unused, 1 a file, 2 a
 // directory, which holds no data, 3 an orphan: a file removed while it
-// was open, nameless until its last close), byte 1 its name length, then as
+// was open, nameless until its last close), byte 1 its name length, bytes
+// 4..7 the entry (plus 1) it replaced when it was renamed over one, then as
 // little-endian u64s: at 8 its parent (another entry, or DTOP for the top
 // directory, "disk"), at 16 its size, at 24 its root map block (0 for no
 // data), at 32 its mode (the low 16 bits; then its owner's user and group
@@ -65,8 +66,9 @@
 // never straddles a sector, so its sector is written whole or not at all,
 // and the block's other sectors are rewritten unchanged); then a flush.
 // The old blocks are freed only after that (src/diskq.bastio runs the
-// queue in order). Removing and truncating write only the entry, after
-// waiting for the queue to empty. A flush means the drive has the data
+// queue in order). Removing and truncating change only the entry, which goes
+// to the disk with the next commit; the blocks it named are freed when that
+// commit and everything before it is there (dead_add). A flush means the drive has the data
 // (ATA, AHCI, NVMe: FLUSH CACHE; virtio: the legacy device is
 // write-through unless the cache feature is negotiated, and it is not).
 // So after a cut anywhere, the file system
@@ -95,10 +97,14 @@ const DSLOTS: u64 = 262144;           // directory entries, at most (16384 direc
 const BATCH_MAX: u64 = 256;              // blocks a batch of writes makes before it commits, at most (disk_write)
 const BATCH_LOW: u64 = 64;               // the same on a machine with a small block cache (a batch holds its blocks in it)
 const OB_MAX: u64 = 264;              // blocks it replaces: at most one per block it makes, and room for a write's five
-const DIR_GROW: u64 = 8;             // directory blocks added at once when the table is full (disk_entry)
+const DIR_GROW: u64 = 8;             // directory blocks added at once, at least, when the table is full (disk_entry)
+const DIR_GROW_MAX: u64 = 64;         // and at most: the block numbers in one sector
 const PD_MAX: u64 = 8;                // directory blocks whose entries wait for a commit (ent_lazy)
 const PDD_MAX: u64 = 16;             // directories made since the last commit: their entries are on the disk only after it
 const PDE_MAX: u64 = 16;             // entries made since the last commit inside such a directory
+const DEAD_MAX: u64 = 256;             // trees of removed or emptied files whose blocks are not free yet (dead_add)
+const DEAD_LOW: u64 = 4096;            // free blocks below which they are freed before a write
+const FR_MAX: u64 = 128;              // entries made since the last commit that are remembered as such (is_fresh)
 const BATCH_TICKS: u64 = 10;          // ticks (10 ms each) a batch waits for more writes before disk_pump commits it
 const DENT: u64 = 256;
 const DIR_BYTES: u64 = 67108864;      // DSLOTS * DENT: the most the directory takes in memory
@@ -144,6 +150,7 @@ const K_ORPHAN: u64 = 3;               // kind: a file removed while open
 const K_LINK: u64 = 4;                 // kind: a hard link to the file entry in E_LINK
 const K_XNAME: u64 = 5;                // kind: the rest of the name of the entry before it (an even entry whose name is longer than DNAME_HEAD)
 const E_NLEN: u64 = 1;
+const E_OVER: u64 = 4;                 // 3 bytes: the entry (plus 1) whose name this one took by a rename over it, or 0 (disk_move)
 const E_PARENT: u64 = 8;
 const E_SIZE: u64 = 16;
 const E_ROOT: u64 = 24;
@@ -201,7 +208,12 @@ struct DiskFs {
   hint: u64,            // where the next allocation starts looking
   ix: Bytes,            // the index of names (below), IX_BYTES once built, else empty
   ixn: u64,             // its cells in use
-  pnew: u64,            // the entry (plus 1) a file was last created in since the directory last went to the disk: the disk holds a free slot there, not an earlier file; 0 if none
+  fr: Buf,              // the entries files and links were made in since the directory last went to the disk (frn of FR_MAX): the disk holds a free slot there (is_fresh)
+  frn: u64,
+  dead: Buf,            // the block trees of files removed or emptied: in use until the commit that says so is on the disk (deadn of DEAD_MAX)
+  deadn: u64,
+  left: u64,            // directories an entry left since the last commit, a bit each (bit entry % 64)
+  spare: u64,           // while deadn is not 0, at least this many blocks are free
   ixmin: u64,           // entries above which the directory has the index (IX_MIN or IX_MIN_BIG)
   free0: u64,           // every directory entry below this is in use (disk_entry starts its search for a free one here); lowered to a freed one
   foreign: bool,        // the disk holds something else, and is left alone
@@ -298,6 +310,19 @@ fn block_in(dev: &mut Blk, plo: u64, sec: &mut Bytes, b: u64, out: &mut Bytes) -
   return blk_read_block(&mut dev, plo + b * BSECT, &mut out, 0);
 }
 
+/// block_in for a map block the queue may have in its cache.
+fn map_in(q: &DiskQ, dev: &mut Blk, plo: u64, sec: &mut Bytes, b: u64, out: &mut Bytes) -> bool
+  requires dq_ok(q) && blk_ok(dev) && plo <= PLO_MAX && blen(sec) == SECTOR && blen(out) == BLOCK && b < MAX_BLOCKS
+  ensures blk_ok(dev) && blen(sec) == SECTOR && blen(out) == BLOCK
+{
+  let s = dq_find(q, b);
+  if b != 0 && s < q.nc {
+    bcopy(&mut out, 0, q.cache, s * BLOCK, BLOCK);
+    return true;
+  }
+  return block_in(&mut dev, plo, &mut sec, b, &mut out);
+}
+
 /// Writes src (BLOCK bytes) to block b with one disk command, and flushes
 /// the drive's cache, so it is on the disk before any later write.
 fn block_out(dev: &mut Blk, plo: u64, sec: &mut Bytes, b: u64, src: &Bytes) -> bool
@@ -356,6 +381,9 @@ fn alloc_block(d: &mut DiskFs) -> u64
     return 0;
   }
   d.hint = b + 1;
+  if d.spare > 0 {
+    d.spare = d.spare - 1;
+  }
   dq_forget(&mut d.q, b);
   return b;
 }
@@ -382,6 +410,12 @@ fn disk_pump(d: &mut DiskFs, now: u64) -> bool
   {
     let r = dq_pump(&mut d.q, &mut d.dev, now);
     if r == DQ_IDLE {
+      // (DQ_IDLE is also the answer while a command runs: only an empty
+      // queue says that every commit is on the disk.)
+      if d.deadn != 0 && d.q.r.n == 0 && d.pw == 0 && d.pdn == 0 && d.pn == 0 && !d.q.dead {
+        dead_pop(&mut d);
+        return true;
+      }
       return moved;
     }
     if r >= DQ_FREED {
@@ -561,7 +595,7 @@ fn walk_from(d: &mut DiskFs, r: u64, from: u64, u: u8)
   ensures disk_ok(d) && d.dcap == old(d.dcap) && d.slots == old(d.slots)
 {
   d.mr = 0;
-  if from >= PTRS || !block_in(&mut d.dev, d.plo, &mut d.sec, r, &mut d.root) {
+  if from >= PTRS || !map_in(d.q, &mut d.dev, d.plo, &mut d.sec, r, &mut d.root) {
     return;
   }
   let mut j = from;
@@ -571,7 +605,7 @@ fn walk_from(d: &mut DiskFs, r: u64, from: u64, u: u8)
     let l = ptr_in(d, d.root, 8 * j);
     if l != 0 && l < d.used.n {
       used_mark(&mut d.used, l, u);
-      if block_in(&mut d.dev, d.plo, &mut d.sec, l, &mut d.la) {
+      if map_in(d.q, &mut d.dev, d.plo, &mut d.sec, l, &mut d.la) {
         let mut k = 0;
         while k < PTRS
           invariant k <= PTRS && disk_ok(d)
@@ -585,6 +619,99 @@ fn walk_from(d: &mut DiskFs, r: u64, from: u64, u: u8)
       }
     }
     j = j + 1;
+  }
+}
+
+/// Notes that tree t (0 for none) belongs to no file since the change that
+/// waits for the next commit. Its blocks stay in use until that is on the
+/// disk, which still names them, and are freed when the queue is idle
+/// (disk_pump), or at once when there are few left or too many trees.
+fn dead_add(d: &mut DiskFs, t: u64)
+  requires disk_ok(d)
+  ensures disk_ok(d)
+{
+  if t == 0 {
+    return;
+  }
+  // (A file emptied and then removed before the commit: the disk still says
+  // the tree is its.)
+  let mut j = 0;
+  while j < d.deadn && j < len(d.dead)
+    invariant j <= len(d.dead) && disk_ok(d)
+  {
+    if get(d.dead, j) == t {
+      return;
+    }
+    j = j + 1;
+  }
+  if d.deadn >= DEAD_MAX || d.deadn >= len(d.dead) {
+    dead_free(&mut d);
+  }
+  if d.deadn == 0 {
+    d.spare = disk_space(d, true);
+  }
+  if d.deadn < len(d.dead) {
+    d.dead = set(d.dead, d.deadn, t);
+    d.deadn = d.deadn + 1;
+  }
+  if dead_tight(d) {
+    dead_free(&mut d);
+  }
+}
+
+/// Are trees waiting to be freed while few blocks are free?
+fn dead_tight(d: &DiskFs) -> bool
+  requires disk_ok(d)
+{
+  return d.deadn != 0 && (d.spare < DEAD_LOW && d.spare < d.blocks / 8);
+}
+
+/// Has an entry left directory p since the last commit? (Perhaps another
+/// directory, 64 entries away.)
+fn left_get(d: &DiskFs, p: u64) -> bool
+  requires disk_ok(d)
+{
+  return d.left >> (p % 64) & 1 == 1;
+}
+
+fn left_set(d: &mut DiskFs, p: u64)
+  requires disk_ok(d)
+  ensures disk_ok(d) && d.dcap == old(d.dcap) && d.slots == old(d.slots) && d.blocks == old(d.blocks)
+{
+  d.left = d.left | 1 << (p % 64);
+}
+
+/// Frees the blocks of the tree noted last. The queue is idle and no batch
+/// waits, so every commit that gave one up is on the disk.
+fn dead_pop(d: &mut DiskFs)
+  requires disk_ok(d)
+  ensures disk_ok(d)
+{
+  if d.deadn == 0 || d.deadn > len(d.dead) {
+    d.deadn = 0;
+    return;
+  }
+  d.deadn = d.deadn - 1;
+  let t = get(d.dead, d.deadn);
+  if (t >= DATA_B0 && t < MAX_BLOCKS) || (t >= SEG_FLAG + DATA_B0 && t < SEG_FLAG + MAX_BLOCKS) {
+    walk(&mut d, t, 0);
+  }
+}
+
+/// Waits for the disk to have every commit, and frees the blocks of every
+/// tree noted (dead_add).
+fn dead_free(d: &mut DiskFs)
+  requires disk_ok(d)
+  ensures disk_ok(d)
+{
+  if d.deadn == 0 {
+    return;
+  }
+  disk_drain(&mut d);
+  while d.deadn != 0 && !d.q.dead
+    invariant disk_ok(d)
+  {
+    dead_pop(&mut d);
   }
 }
 
@@ -700,7 +827,7 @@ fn dir_flush(d: &mut DiskFs, s: u64) -> bool
   requires disk_ok(d) && s < DIR_SECTORS
   ensures disk_ok(d) && d.dcap == old(d.dcap) && d.slots == old(d.slots)
 {
-  d.pnew = 0;
+  d.frn = 0;
   let b = dir_block(d, s / BSECT);
   if b == 0 || s / BSECT >= d.dcap {
     return false;
@@ -749,6 +876,130 @@ fn dir_grow(d: &mut DiskFs) -> bool
   d.slots = DPB * (db + 1);
   ix_ensure(&mut d);
   return true;
+}
+
+/// Adds up to `want` blocks to the directory at once, as dir_grow adds one:
+/// the blocks, zeroed, go to the disk together, then a flush, and then the
+/// one sector that names them all (so no more of them than that sector has
+/// room for). A power cut leaves all of them or none. The caller has
+/// drained the queue. False, with the directory as it was, if that cannot
+/// be done here; dir_grow may still add one.
+fn dir_grow_run(d: &mut DiskFs, want: u64) -> bool
+  requires disk_ok(d) && want <= DIR_GROW_MAX
+  ensures disk_ok(d) && d.slots <= DSLOTS
+{
+  let db = d.slots / DPB;
+  if db < DIR_FIXED || db >= DIR_BLOCKS || !dq_idle(d.q) || d.q.dead {
+    return false;
+  }
+  // Where block db's number goes: word w of the superblock's block, or of
+  // extension block e, if there is one already.
+  let mut e = 0;
+  let mut w = db;
+  if db >= DIR_SB {
+    e = (db - DIR_SB) / EXT_PTRS;
+    w = (db - DIR_SB) % EXT_PTRS + 1;
+    if e >= d.next || ext_no(d, e) == 0 {
+      return false;
+    }
+  }
+  let mut n = want;
+  if n > 64 - w % 64 {
+    n = 64 - w % 64;
+  }
+  if n > DIR_BLOCKS - db {
+    n = DIR_BLOCKS - db;
+  }
+  if n > d.q.nc / 4 {
+    n = d.q.nc / 4;
+  }
+  if n == 0 || !dir_room(&mut d, db + n) || (db >= DIR_SB && e >= d.next) {
+    return false;
+  }
+  let mut nos = alloc(DIR_GROW_MAX);
+  let mut ok = true;
+  let mut j = 0;
+  while j < n && ok
+    invariant j <= n && n <= DIR_GROW_MAX && len(nos) == DIR_GROW_MAX && disk_ok(d) && db + n <= d.dcap && n <= DIR_BLOCKS - db
+  {
+    let b = alloc_block(&mut d);
+    if b == 0 {
+      ok = false;                     // the disk is full
+    } else {
+      nos = set(nos, j, b);
+      zero(&mut d.dir, (db + j) * BLOCK, (db + j) * BLOCK + BLOCK);
+      ok = dq_put(&mut d.q, b, d.dir, (db + j) * BLOCK, false);
+      j = j + 1;
+    }
+  }
+  let flushed = dq_flush(&mut d.q) && dq_end(&mut d.q) != 0;
+  disk_wait(&mut d);
+  if !ok || !flushed || d.q.dead || !dq_idle(d.q) {
+    let mut i = 0;
+    while i < n
+      invariant i <= n && n <= DIR_GROW_MAX && len(nos) == DIR_GROW_MAX && disk_ok(d)
+    {
+      free_block(&mut d, get(nos, i));
+      i = i + 1;
+    }
+    free(nos);
+    return false;
+  }
+  if !dir_name_run(&mut d, db, e, w, n, nos) {
+    free(nos);
+    return false;                     // the blocks stay in use, as in dir_grow
+  }
+  free(nos);
+  if db + n <= d.dcap && db + n <= DIR_BLOCKS {
+    d.slots = DPB * (db + n);
+  }
+  ix_ensure(&mut d);
+  return true;
+}
+
+/// Writes nos[0 .. n], the numbers of directory blocks db .. db + n, in
+/// words w .. w + n of the superblock's block, or of extension block e
+/// when db is past the superblock's: one sector write. False, with
+/// the words 0 again, if it fails.
+fn dir_name_run(d: &mut DiskFs, db: u64, e: u64, w: u64, n: u64, nos: &Buf) -> bool
+  requires disk_ok(d) && w % 64 + n <= 64 && w < 512 && n <= len(nos) && (db >= DIR_SB ==> e < d.next)
+  ensures disk_ok(d) && d.slots == old(d.slots) && d.dcap == old(d.dcap)
+{
+  let mut ok = false;
+  let mut again = false;
+  let mut pass = 0;
+  while pass < 2 && !again
+    invariant disk_ok(d) && pass <= 2 && w % 64 + n <= 64 && w < 512 && n <= len(nos) && (db >= DIR_SB ==> e < d.next)
+    invariant d.slots == old(d.slots) && d.dcap == old(d.dcap)
+  {
+    let mut j = 0;
+    while j < n
+      invariant disk_ok(d) && j <= n && w % 64 + n <= 64 && w < 512 && n <= len(nos) && (db >= DIR_SB ==> e < d.next)
+      invariant d.slots == old(d.slots) && d.dcap == old(d.dcap)
+    {
+      let mut v = 0;
+      if pass == 0 {
+        v = get(nos, j);
+      }
+      if db < DIR_SB {
+        put_u64(&mut d.sb, 8 * (w + j), v);
+      } else {
+        put_u64(&mut d.ext, e * BLOCK + 8 * (w + j), v);
+      }
+      j = j + 1;
+    }
+    if pass == 0 {
+      if db < DIR_SB {
+        ok = sec_out(&mut d.dev, d.plo, &mut d.sec, w / 64, d.sb, w / 64 * SECTOR);
+      } else {
+        let eb = ext_no(d, e);
+        ok = eb != 0 && sec_out(&mut d.dev, d.plo, &mut d.sec, eb * BSECT + w / 64, d.ext, e * BLOCK + w / 64 * SECTOR);
+      }
+      again = ok;
+    }
+    pass = pass + 1;
+  }
+  return ok;
 }
 
 /// Names directory block db (at least DIR_SB), already written as block
@@ -1155,7 +1406,7 @@ fn disk_mount(dev: Blk, mode: u64, cslots: u64) -> DiskFs
   }
   let mut d = DiskFs { dev: dev, dir: balloc(DIR_START * BLOCK), dcap: DIR_START, sb: balloc(BLOCK), ext: balloc(EXT_START * BLOCK), ecap: EXT_START, next: 0, sec: balloc(SECTOR), root: balloc(BLOCK), sp: balloc(BLOCK),
     la: balloc(BLOCK), lb: balloc(BLOCK), data: balloc(BLOCK), d2: balloc(BLOCK), q: dq_new(nc), txn: 0, pw: 0, mr: 0, ma: 0, pb: alloc(BATCH_MAX), pn: 0, bmax: bmax, ob: alloc(OB_MAX), on: 0, pt: 0, pd: alloc(PD_MAX), pdn: 0, pf: alloc(PD_MAX), pdd: alloc(PDD_MAX), pddn: 0, pde: alloc(PDE_MAX), pden: 0, pek: alloc(PDE_MAX), ppt: 0, pr: 0, tick: 0,
-    used: bits_new(n), blocks: 0, slots: 0, hint: DATA_B0, ix: balloc(0), ixn: 0, pnew: 0, vac: 0, ixmin: ixmin, free0: 0, foreign: false, links: true, lkb: balloc(LK_BYTES), psz: total, plo: 0, raw: mode == DM_RAW };
+    used: bits_new(n), blocks: 0, slots: 0, hint: DATA_B0, ix: balloc(0), ixn: 0, fr: alloc(FR_MAX), frn: 0, dead: alloc(DEAD_MAX), deadn: 0, left: 0, spare: 0, vac: 0, ixmin: ixmin, free0: 0, foreign: false, links: true, lkb: balloc(LK_BYTES), psz: total, plo: 0, raw: mode == DM_RAW };
   if mode == DM_RAW {
     return d;
   }
@@ -1280,6 +1531,13 @@ fn disk_mount(dev: Blk, mode: u64, cslots: u64) -> DiskFs
   while i < slots
     invariant i <= slots && slots <= DSLOTS && slots <= d.dcap * DPB && disk_ok(d)
   {
+    drop_replaced(&mut d, i, slots);
+    i = i + 1;
+  }
+  i = 0;
+  while i < slots
+    invariant i <= slots && slots <= DSLOTS && slots <= d.dcap * DPB && disk_ok(d)
+  {
     if cast[u64](dent_byte(d, i, E_KIND)) == K_LINK {
       seen = true;
       lk_mark(&mut d, get_u64(d.dir, i * DENT + E_LINK));
@@ -1354,6 +1612,8 @@ fn disk_unmount_now(d: DiskFs) -> Blk
   free(d.pdd);
   free(d.pde);
   free(d.pek);
+  free(d.fr);
+  free(d.dead);
   bits_free(d.used);
   return d.dev;
 }
@@ -1376,6 +1636,68 @@ fn dent_live(d: &DiskFs, i: u64) -> bool
 {
   let k = cast[u64](dent_byte(d, i, 0));
   return i < d.slots && (k == 1 || k == 2 || k == K_LINK);
+}
+
+/// The entry that entry i replaced when it was renamed (disk_move), plus 1,
+/// or 0.
+fn over_get(d: &DiskFs, i: u64) -> u64
+  requires disk_ok(d) && i < DSLOTS
+{
+  return cast[u64](dent_byte(d, i, E_OVER)) + 256 * cast[u64](dent_byte(d, i, E_OVER + 1)) + 65536 * cast[u64](dent_byte(d, i, E_OVER + 2));
+}
+
+fn over_set(d: &mut DiskFs, i: u64, x: u64)
+  requires disk_ok(d) && i < DSLOTS && x < 16777216
+  ensures disk_ok(d) && d.dcap == old(d.dcap) && d.slots == old(d.slots)
+{
+  dent_setb(&mut d, i, E_OVER, cast[u8](x % 256));
+  dent_setb(&mut d, i, E_OVER + 1, cast[u8](x / 256 % 256));
+  dent_setb(&mut d, i, E_OVER + 2, cast[u8](x / 65536));
+}
+
+/// At mount: entry i of the first `slots`. If it was renamed over another
+/// (disk_move) and the power went before that one was gone, both have the
+/// name, and the replaced one goes now, or takes the name of a hard link to
+/// it, as disk_take_name does. A replaced entry that has another name since,
+/// or is free, is left alone.
+fn drop_replaced(d: &mut DiskFs, i: u64, slots: u64)
+  requires disk_ok(d) && i < slots && slots <= DSLOTS && slots <= d.dcap * DPB
+  ensures disk_ok(d) && d.dcap == old(d.dcap) && d.slots == old(d.slots)
+{
+  let k = cast[u64](dent_byte(d, i, E_KIND));
+  let o = over_get(d, i);
+  if o == 0 || o > slots || o - 1 == i || (k != 1 && k != K_LINK) {
+    return;
+  }
+  let t = o - 1;
+  let tk = cast[u64](dent_byte(d, t, E_KIND));
+  if (tk != 1 && tk != K_LINK) || !same_name(d, i, t) {
+    return;
+  }
+  let mut l = 0;
+  while l < slots && (tk != 1 || cast[u64](dent_byte(d, l, E_KIND)) != K_LINK || dent_get(d, l, E_LINK) != t || cast[u64](dent_byte(d, l, E_NLEN)) > DNAME_HEAD)
+    invariant l <= slots && slots <= DSLOTS && disk_ok(d)
+  {
+    l = l + 1;
+  }
+  if l < slots {
+    if cast[u64](dent_byte(d, t, E_NLEN)) > DNAME_HEAD {
+      dent_clear_cont(&mut d, t);
+    }
+    dent_set(&mut d, t, E_PARENT, dent_get(d, l, E_PARENT));
+    dent_setb(&mut d, t, E_NLEN, dent_byte(d, l, E_NLEN));
+    let mut j = E_NAME;
+    while j < DENT
+      invariant j <= DENT && disk_ok(d) && t < DSLOTS && l < DSLOTS && d.dcap == old(d.dcap) && d.slots == old(d.slots)
+    {
+      dent_setb(&mut d, t, j, dent_byte(d, l, j));
+      j = j + 1;
+    }
+    dir_flush(&mut d, t / 2);         // l names t under t's own name now: it goes below
+    return;
+  }
+  dent_clear(&mut d, t);
+  dir_flush(&mut d, t / 2);
 }
 
 /// Is entry i an orphan?
@@ -1458,21 +1780,24 @@ fn dent_clear_cont(d: &mut DiskFs, i: u64)
   }
 }
 
-/// Takes entry i's name away but keeps its data, while it is open: one
-/// sector write. disk_remove frees it at the last close, and a mount
+/// Takes entry i's name away but keeps its data, while it is open, with
+/// the next commit. disk_remove frees it at the last close, and a mount
 /// frees any a power cut left behind.
 fn disk_orphan(d: &mut DiskFs, i: u64) -> bool
   requires disk_ok(d) && i < DSLOTS
   ensures disk_ok(d)
 {
-  disk_drain(&mut d);                 // queued writes reach the disk first
   if dent_byte(d, i, 0) != 1 {
     return false;
   }
+  left_set(&mut d, dent_parent(d, i));
   dent_setb(&mut d, i, E_KIND, cast[u8](K_ORPHAN));
-  if !ent_flush(&mut d, i) {
+  if !ent_lazy(&mut d, i) {
     dent_setb(&mut d, i, E_KIND, 1);
     return false;
+  }
+  if !is_fresh(d, i) {
+    d.vac = 1;                        // the name is still on the disk
   }
   return true;
 }
@@ -1818,8 +2143,8 @@ fn disk_create(d: &mut DiskFs, name: &Bytes, from: u64, n: u64, dir: bool, now: 
 }
 
 /// Creates a hard link at the path name[from..from + n] to file entry t
-/// (the caller checks it is one), as disk_create does a file: one sector
-/// write. Returns the new entry, or DSLOTS.
+/// (the caller checks it is one), as disk_create does a file: it waits for
+/// the next commit. Returns the new entry, or DSLOTS.
 fn disk_link(d: &mut DiskFs, name: &Bytes, from: u64, n: u64, t: u64, now: u64) -> u64
   requires disk_ok(d) && from + n <= blen(name) && t < DSLOTS
   ensures disk_ok(d) && result <= DSLOTS
@@ -1849,6 +2174,9 @@ fn disk_link_to(d: &DiskFs, t: u64) -> u64
   requires disk_ok(d)
   ensures result <= DSLOTS
 {
+  if !d.links || bget(d.lkb, t % LK_BYTES) == 0 {
+    return DSLOTS;
+  }
   let mut i = 0;
   while i < d.slots
     invariant i <= d.slots && d.slots <= DSLOTS
@@ -1911,16 +2239,102 @@ fn same_name(d: &DiskFs, i: u64, t: u64) -> bool
   return true;
 }
 
+/// Can file entry t lose its name: has it no hard link, or one that
+/// disk_take_name can give it the name of?
+fn can_drop(d: &DiskFs, t: u64) -> bool
+  requires disk_ok(d) && t < DSLOTS
+{
+  let l = disk_link_to(d, t);
+  return l >= DSLOTS || (cast[u64](dent_byte(d, t, E_NLEN)) <= DNAME_HEAD && cast[u64](dent_byte(d, l, E_NLEN)) <= DNAME_HEAD);
+}
+
+/// Whether entry i was made since the directory last went to the disk,
+/// which then holds a free slot there and no name of it. False may mean
+/// it is not known.
+fn is_fresh(d: &DiskFs, i: u64) -> bool
+  requires disk_ok(d)
+{
+  let mut j = 0;
+  while j < d.frn && j < len(d.fr)
+    invariant j <= len(d.fr)
+  {
+    if get(d.fr, j) == i {
+      return true;
+    }
+    j = j + 1;
+  }
+  return false;
+}
+
+/// Notes that entry i was just made (is_fresh).
+fn fresh_add(d: &mut DiskFs, i: u64)
+  requires disk_ok(d)
+  ensures disk_ok(d) && d.blocks == old(d.blocks) && d.slots == old(d.slots)
+{
+  if !is_fresh(d, i) && d.frn < FR_MAX && d.frn < len(d.fr) {
+    d.fr = set(d.fr, d.frn, i);
+    d.frn = d.frn + 1;
+  }
+}
+
+/// disk_take_name in memory, for the next commit to write. False, with
+/// nothing changed, unless link l is one the disk does not have yet, both names
+/// are in one directory (so what the commit must order stays as it is),
+/// and each fits its entry.
+fn take_lazy(d: &mut DiskFs, i: u64, l: u64) -> bool
+  requires disk_ok(d) && i < DSLOTS && l < DSLOTS
+  ensures disk_ok(d)
+{
+  if i == l || i >= d.slots || dent_byte(d, i, 0) != 1 || disk_link_of(d, l) != i || !is_fresh(d, l) {
+    return false;
+  }
+  if dent_get(d, i, E_PARENT) != dent_get(d, l, E_PARENT) || cast[u64](dent_byte(d, i, E_NLEN)) > DNAME_HEAD || cast[u64](dent_byte(d, l, E_NLEN)) > DNAME_HEAD {
+    return false;
+  }
+  // Room to note both blocks, so that no commit comes between the two.
+  if pd_find(d, l * DENT / BLOCK) >= PD_MAX || (pd_find(d, i * DENT / BLOCK) >= PD_MAX && d.pdn >= PD_MAX) {
+    return false;
+  }
+  let known = is_fresh(d, i);
+  if !ent_lazy(&mut d, i) {
+    return false;
+  }
+  dent_setb(&mut d, i, E_NLEN, dent_byte(d, l, E_NLEN));
+  let mut j = E_NAME;
+  while j < DENT
+    invariant j <= DENT && disk_ok(d)
+  {
+    dent_setb(&mut d, i, j, dent_byte(d, l, j));
+    j = j + 1;
+  }
+  dent_clear(&mut d, l);
+  if l < d.free0 {
+    d.free0 = l;
+  }
+  if !known {
+    d.vac = 1;                        // the name i had is still on the disk
+  }
+  ix_add(&mut d, i);
+  return true;
+}
+
 /// File entry i takes the name (parent and last component) of hard link l,
 /// which names it, and l goes: how a file that has links loses its own
 /// name. The commit is the one sector write of i's entry; l's removal is a
 /// second write unless both share a sector. A power cut between them
 /// leaves l naming i under i's new name, which the next mount drops, so
 /// either the old state or the new one survives.
+/// A link the disk has never seen (git makes each object under a temporary
+/// name, links it to its own and unlinks the first) needs none of that: the
+/// file takes the name in memory, as a rename does, and its entry waits for
+/// the next commit.
 fn disk_take_name(d: &mut DiskFs, i: u64, l: u64) -> bool
   requires disk_ok(d) && i < DSLOTS && l < DSLOTS
   ensures disk_ok(d)
 {
+  if take_lazy(&mut d, i, l) {
+    return true;
+  }
   disk_drain(&mut d);                 // queued writes reach the disk first
   if i == l || i >= d.slots || dent_byte(d, i, 0) != 1 || disk_link_of(d, l) != i {
     return false;
@@ -1983,16 +2397,12 @@ fn disk_entry(d: &mut DiskFs, name: &Bytes, from: u64, n: u64, dir: bool, link: 
   requires disk_ok(d) && from + n <= blen(name)
   ensures disk_ok(d) && result <= DSLOTS
 {
-  // A new file's or directory's entry waits for the next commit (ent_lazy).
-  // A directory's entry must be on the disk before the entries inside it:
-  // the commit orders the blocks that way (dep_ok). A link is written at
-  // once, before it names a file.
-  let lazy = link >= DSLOTS;
-  if !lazy {
-    disk_drain(&mut d);               // queued writes reach the disk first
-  } else {
-    vac_settle(&mut d);
-  }
+  // A new entry waits for the next commit (ent_lazy). A directory's entry
+  // must be on the disk before the entries inside it: the commit orders the
+  // blocks that way (dep_ok). A link may reach the disk before the entry of
+  // the file it names, when that is as new: the slot it names is then free
+  // on the disk, and the next mount drops the link.
+  vac_settle(&mut d);
   let end = from + n;
   let mut k = end;
   while k > from && bget(name, k - 1) != 47
@@ -2020,22 +2430,23 @@ fn disk_entry(d: &mut DiskFs, name: &Bytes, from: u64, n: u64, dir: bool, link: 
     invariant i <= DSLOTS && disk_ok(d)
   {
     if i == d.slots {
-      disk_drain(&mut d);               // the new block is written in place
-      if !dir_grow(&mut d) {
-        return DSLOTS;                  // the directory is full, or so is the disk
+      disk_drain(&mut d);               // the new blocks are written in place
+      // Half as many blocks again as there are: each growth costs a commit
+      // of the batch and two waits for the disk, so growing by one block
+      // per sixteen entries made unpacking a tree wait again and again.
+      let mut more = d.slots / DPB / 2;
+      if more < DIR_GROW {
+        more = DIR_GROW;
       }
-      // A few more blocks while nothing is queued: each growth costs a
-      // commit of the batch, so growing by one block per sixteen entries
-      // made unpacking a tree commit again and again.
-      let mut more = 1;
-      while more < DIR_GROW && d.slots < DSLOTS && dir_grow(&mut d)
-        invariant disk_ok(d) && more <= DIR_GROW
-      {
-        more = more + 1;
+      if more > DIR_GROW_MAX {
+        more = DIR_GROW_MAX;
+      }
+      if !dir_grow_run(&mut d, more) && !dir_grow(&mut d) {
+        return DSLOTS;                  // the directory is full, or so is the disk
       }
     }
     if i != DTOP && dent_free(d, i) && (!long || (i % 2 == 0 && i + 1 < d.slots && dent_free(d, i + 1))) {
-      if lazy && (!dep_ok(d, p, i) || (dir && d.pddn >= PDD_MAX)) {
+      if !dep_ok(d, p, i) || (dir && d.pddn >= PDD_MAX) {
         // The batch is committed before the entry is made: the queue runs
         // it, flush and all, ahead of the commit this entry will be in, so
         // the directories it holds are on the disk first. Nothing waits.
@@ -2068,27 +2479,19 @@ fn disk_entry(d: &mut DiskFs, name: &Bytes, from: u64, n: u64, dir: bool, link: 
         dname_set(&mut d, i, j, bget(name, k + j));
         j = j + 1;
       }
-      let mut written = false;
-      if lazy {
-        written = ent_lazy(&mut d, i);
-      } else {
-        written = ent_flush(&mut d, i);
-      }
-      if !written {
+      if !ent_lazy(&mut d, i) {
         dent_clear(&mut d, i);
         return DSLOTS;
       }
       if !long {
         d.free0 = i;
       }
-      if lazy && !dir {
-        d.pnew = i + 1;
+      if !dir {
+        fresh_add(&mut d, i);
       }
-      if lazy {
-        dep_add(&mut d, p, i);
-        if dir {
-          pdd_add(&mut d, i);
-        }
+      dep_add(&mut d, p, i);
+      if dir {
+        pdd_add(&mut d, i);
       }
       ix_add(&mut d, i);
       return i;
@@ -2100,9 +2503,15 @@ fn disk_entry(d: &mut DiskFs, name: &Bytes, from: u64, n: u64, dir: bool, link: 
 
 /// Moves entry i to the path name[from..from + n]: its directory must
 /// exist and not be i or inside i, its last component be 1 to DNAME_MAX
-/// bytes, and the name be free. One sector write, so a power cut leaves
-/// the old name or the new one.
-fn disk_move(d: &mut DiskFs, i: u64, name: &Bytes, from: u64, n: u64) -> bool
+/// bytes, and the name be free, or entry `over`'s (DSLOTS for none). One
+/// sector write, so a power cut leaves the old name or the new one.
+///
+/// A rename over a file writes entry i, with its new name and a note that
+/// it replaces `over`, before anything of `over` changes, and the caller
+/// then removes `over`. On the disk both have the name in between, and the
+/// next mount drops the one replaced (drop_replaced): so a power cut leaves
+/// the name to the old file or to the new one, and never to neither.
+fn disk_move(d: &mut DiskFs, i: u64, name: &Bytes, from: u64, n: u64, over: u64) -> bool
   requires disk_ok(d) && i < DSLOTS && from + n <= blen(name)
   ensures disk_ok(d)
 {
@@ -2133,7 +2542,11 @@ fn disk_move(d: &mut DiskFs, i: u64, name: &Bytes, from: u64, n: u64) -> bool
     }
   }
   let l = end - k;
-  if l == 0 || l > DNAME_MAX || disk_child(d, p, name, k, l) < DSLOTS {
+  if l == 0 || l > DNAME_MAX || over == i {
+    return false;
+  }
+  let there = disk_child(d, p, name, k, l);
+  if there < DSLOTS && there != over {
     return false;
   }
   // A name past DNAME_HEAD bytes goes on into the entry after i, which must
@@ -2161,6 +2574,7 @@ fn disk_move(d: &mut DiskFs, i: u64, name: &Bytes, from: u64, n: u64) -> bool
   if lazy && p < DSLOTS && p != dent_parent(d, i) && dir_pending(d, p) {
     settle_batch(&mut d);             // the directory is queued ahead of the commit that will name it
   }
+  left_set(&mut d, dent_parent(d, i));
   let both = had || long;
   let mut save = balloc(2 * DENT);
   let mut j = 0;
@@ -2175,6 +2589,11 @@ fn disk_move(d: &mut DiskFs, i: u64, name: &Bytes, from: u64, n: u64) -> bool
   }
   dent_set(&mut d, i, E_PARENT, p);
   dent_setb(&mut d, i, E_NLEN, cast[u8](l));
+  if over < DSLOTS {
+    over_set(&mut d, i, over + 1);
+  } else {
+    over_set(&mut d, i, 0);
+  }
   dent_zero(&mut d, i, E_NAME, DENT);
   if had && !long {
     dent_clear_cont(&mut d, i);
@@ -2193,8 +2612,11 @@ fn disk_move(d: &mut DiskFs, i: u64, name: &Bytes, from: u64, n: u64) -> bool
   let mut ok = false;
   if lazy {
     ok = ent_lazy(&mut d, i);
-    if ok {
+    if ok && !is_fresh(d, i) {
       d.vac = 1;                      // the old name is still on the disk
+    }
+    if ok && over < DSLOTS {
+      settle_batch(&mut d);           // queued ahead of whatever becomes of `over`
     }
   } else {
     ok = ent_flush(&mut d, i);
@@ -2236,7 +2658,7 @@ fn disk_remove(d: &mut DiskFs, i: u64) -> bool
     if d.pw == i + 1 && d.pr == 0 {
       let s = i / 2;
       let b = dir_block(d, s / BSECT);
-      if d.pnew == i + 1 {
+      if is_fresh(d, i) {
         // Created since the directory last reached the disk, which holds a
         // free slot there: no read to find that out.
         dropped = true;
@@ -2252,8 +2674,14 @@ fn disk_remove(d: &mut DiskFs, i: u64) -> bool
     }
   }
   if !dropped {
-    disk_drain(&mut d);               // queued writes reach the disk first
+    // What the batch wrote is queued ahead of the removal, and what a
+    // directory held is off the disk before the directory is.
+    if d.pw != 0 || d.pn != 0 || (dent_byte(d, i, E_KIND) == 2 && left_get(d, i)) {
+      settle_batch(&mut d);
+    }
+    ondisk = !is_fresh(d, i);
   }
+  left_set(&mut d, dent_parent(d, i));
   let r = dent_tree(d, i);
   let file = dent_byte(d, i, E_KIND) == 1 || cast[u64](dent_byte(d, i, E_KIND)) == K_ORPHAN;
   dent_clear(&mut d, i);
@@ -2263,23 +2691,18 @@ fn disk_remove(d: &mut DiskFs, i: u64) -> bool
   // A file whose only version is the batch's was never on the disk (or was
   // there empty): nothing the disk holds names blocks that this frees, so
   // the removal rides the next commit like the creation did.
-  if dropped && oldroot == 0 {
-    if !ent_lazy(&mut d, i) {
-      return false;
-    }
-    if ondisk {
-      d.vac = 1;                      // the name may still be on the disk (an empty file)
-    }
-  } else if !ent_flush(&mut d, i) {
+  // The blocks of one the disk has are freed once it has the removal.
+  if !ent_lazy(&mut d, i) {
     return false;
   }
+  if ondisk {
+    d.vac = 1;                        // the name may still be on the disk
+  }
   if dropped {
-    if oldroot != 0 {
-      walk(&mut d, oldroot, 0);
-    }
     batch_drop(&mut d);
-  } else if file && r != 0 {
-    walk(&mut d, r, 0);
+    dead_add(&mut d, oldroot);
+  } else if file {
+    dead_add(&mut d, r);
   }
   return true;
 }
@@ -2979,7 +3402,8 @@ fn disk_commit(d: &mut DiskFs) -> bool
   d.pdn = 0;
   d.pddn = 0;
   d.pden = 0;
-  d.pnew = 0;
+  d.frn = 0;
+  d.left = 0;
   if !ok || t == 0 {
     dq_kill(&mut d.q);                // dq_fits said there was room: not reached
     return true;
@@ -3084,6 +3508,9 @@ fn disk_write(d: &mut DiskFs, i: u64, off: u64, buf: &Bytes, n: u64, now: u64) -
   }
   if off >= DFILE_MAX || n == 0 || d.q.dead {
     return 0;
+  }
+  if dead_tight(d) {
+    dead_free(&mut d);
   }
   // A write stays within one 1 GiB segment of the file (the caller
   // continues with the rest).
@@ -3382,17 +3809,17 @@ fn disk_truncate(d: &mut DiskFs, i: u64, now: u64) -> bool
   if dent_get(d, i, E_SIZE) == 0 && dent_tree(d, i) == 0 {
     return true;                      // already empty: O_TRUNC on a new file
   }
-  disk_drain(&mut d);                 // queued writes reach the disk first
+  if d.pw != 0 || d.pn != 0 {
+    settle_batch(&mut d);             // the batch may hold this file's blocks
+  }
   let r = dent_tree(d, i);
   dent_set(&mut d, i, E_SIZE, 0);
   dent_set(&mut d, i, E_ROOT, 0);
   dent_set(&mut d, i, E_MTIME, now);
-  if !ent_flush(&mut d, i) {
+  if !ent_lazy(&mut d, i) {
     return false;
   }
-  if r != 0 {
-    walk(&mut d, r, 0);
-  }
+  dead_add(&mut d, r);
   return true;
 }
 

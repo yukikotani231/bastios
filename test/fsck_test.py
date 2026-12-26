@@ -166,6 +166,11 @@ def stray_cont(img):
     img[entry(img, 6)] = 5                        # a continuation with no name before it
 
 
+def renamed_over(img):
+    dup_name(img)
+    img[entry(img, 1) + 4] = 0 + 1                # entry 1 says it replaced entry 0
+
+
 CASES = [
     ("untouched", None, "clean"),
     ("a hard link", lambda img: add_link(img, 5, b"other", 0), "clean"),
@@ -177,6 +182,7 @@ CASES = [
     ("bytes past the end", tail, "error"),
     ("a cycle of parents", cycle, "error"),
     ("two names alike", dup_name, "error"),
+    ("a file another was renamed over", renamed_over, "note"),
     ("a block off the disk", off_disk, "error"),
     ("an unknown kind", lambda img: img.__setitem__(entry(img, 0), 9), "error"),
     ("a slash in a name", lambda img: add_link(img, 5, b"x/y", 0), "error"),
