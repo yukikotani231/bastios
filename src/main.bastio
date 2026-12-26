@@ -159,6 +159,10 @@ fn fault_diag(s: &mut Sys, p: u64)
   } else {
     puts(&mut s.con, ", not owned");
   }
+  puts(&mut s.con, ", error code ");
+  put_hex(&mut s.con, pget(s.k.procs, p, F_REGS + 18));
+  puts(&mut s.con, ", page bits ");
+  put_hex(&mut s.con, user_page_bits(&mut s.k.spaces, p, page));
   puts(&mut s.con, ", brk ");
   put_hex(&mut s.con, pget(s.k.procs, p, F_BRK));
   puts(&mut s.con, ", mmap ");
@@ -649,6 +653,7 @@ fn linux_trap(s: &mut Sys, cpu: &mut Cpu, mmu: &Mmu, p: u64) -> u64
   }
   ino_before(&mut s.k, p);                // src/lxinotify.bastio
   let nr = pget(s.k.procs, p, F_REGS + R_LXNR);
+  pc_balance(&mut s.k);                   // src/lxmem.bastio
   let what = linux_syscall(&mut s.con, &mut s.k, mmu, p);
   ino_after(&mut s.k, p);
   let ended = tsc_now(s.k.tsc, s.k.ns, cpu);
@@ -2028,6 +2033,7 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
   vec_free(sys.k.spaces);
   vec_free(sys.k.fpus);
   free(sys.k.mem.bm);
+  free(sys.k.mem.room);
   free(sys.k.procs);
   queue_free(sys.k.q);
   free(sys.k.line);
