@@ -1156,7 +1156,7 @@ def main():
     if args.db_disk and lane_chosen("db") and args.arch == "x86_64":
         disk = os.path.join(args.out, "db-run.img")
         disk_copy(args.db_disk, disk)
-        lanes.append(("db", disk, [("db", "Databases (MariaDB)", applets_lane(db, 300))]))
+        lanes.append(("db", disk, [("db", "Databases (MariaDB)", applets_lane(db, 300))], "1G"))
     if args.node_disk and lane_chosen("node"):
         # V8 reserves a large range of address space and wants more memory
         # than the other lanes; the cases write the disk, so on a copy.
