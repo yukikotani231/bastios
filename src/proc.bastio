@@ -134,6 +134,7 @@ const F_RSSM: u64 = 80 + REGS_EXT;
 // k.sys, which every machine allocates whole at boot.)
 const F_RTSEQ: u64 = 81 + REGS_EXT;
 const F_FXSEQ: u64 = 82 + REGS_EXT;    // the last count of the pages its address space has mapped that could be taken (cg_resident)
+const F_PROGN: u64 = 83 + REGS_EXT;   // the directory entry exec named the program file by, plus 1 (0: none): /proc/PID/exe says the path it was run by, not the first name of a hard-linked file
 const F_XSIG: u64 = 70;              // Linux: the signal its parent gets when it ends, plus 1 (clone's exit_signal); 0 is SIGCHLD
 const F_NETNS: u64 = 64;             // network (src/netns.bastio, src/lxnetlink.bastio)
 // File permission bits (src/lxperm.bastio).
@@ -1636,9 +1637,9 @@ fn spawn_as(k: &mut Kernel, prog: u64, parent: u64, name: Str) -> u64
   let mut args = balloc(ARGV0_MAX + 1 + START_ENV_LEN);
   let alen = name_arg(&mut args, name);
   let total = start_env(&mut args, alen);
-  let src = Src { file: false, prog: prog, f: 0, size: slen(prog_image(prog)) };
+  let src = Src { file: false, prog: prog, f: 0, size: slen(prog_image(prog)), nh: 0 };
   let rn = layout_rnd(&mut k.rng, k.sys, k.procs, pid);
-  let sp = load_image(&mut k.mem, &mut k.txt, &mut k.fs, &mut k.procs, rn, k.tsc, k.epoch, pid, src, Src { file: false, prog: NPROGS, f: 0, size: 0 }, args, alen, total, false);
+  let sp = load_image(&mut k.mem, &mut k.txt, &mut k.fs, &mut k.procs, rn, k.tsc, k.epoch, pid, src, Src { file: false, prog: NPROGS, f: 0, size: 0, nh: 0 }, args, alen, total, false);
   bfree(args);
   let ok = sp is Space::Mapped;
   put_space(&mut k.spaces, pid, sp);
@@ -1987,7 +1988,7 @@ fn load_image(m: &mut Mem, txt: &mut Store, v: &mut Vfs, procs: &mut Buf, rn: Rn
   let mut size = 0;
   let mut entry = e.entry;
   let mut rsp = USER_BASE + elf_sp(args, alen, total, rn.shift);
-  let mut isrc = Src { file: false, prog: NPROGS, f: 0, size: 0 };
+  let mut isrc = Src { file: false, prog: NPROGS, f: 0, size: 0, nh: 0 };
   let mut ie = bad_elf();
   let mut mmap_top = VDSO_PAGE * 4096 - STACK_GUARD_GAP;     // the guard gap and the vDSO's page are above it
   if e.ok && rn.mmap_pg * 4096 + (e.end + 4095) / 4096 * 4096 < mmap_top {
@@ -2050,6 +2051,7 @@ fn load_image(m: &mut Mem, txt: &mut Store, v: &mut Vfs, procs: &mut Buf, rn: Rn
   if src.file && src.f < HFILES {
     pset(&mut procs, pid, F_PROG, NPROGS + 1 + src.f);
   }
+  pset(&mut procs, pid, F_PROGN, src.nh);
   if !src.file {
     pset(&mut procs, pid, F_PROG, src.prog);
   }
@@ -2083,7 +2085,7 @@ fn interp_src(v: &mut Vfs, src: Src, e: Elf) -> Src
   requires vfs_ok(v) && e.ok && elf_fits(src.size, e)
   ensures vfs_ok(v)
 {
-  let none = Src { file: false, prog: NPROGS, f: 0, size: 0 };
+  let none = Src { file: false, prog: NPROGS, f: 0, size: 0, nh: 0 };
   let ilen = e.ilen;
   if ilen < 2 || !src_read(&mut v, src, e.interp, ilen) {
     return none;
@@ -2114,11 +2116,11 @@ fn interp_src(v: &mut Vfs, src: Src, e: Elf) -> Src
   if f != NO_FILE {
     let size = vfs_size(&mut v, f);
     if size != NO_FILE {
-      return Src { file: true, prog: NPROGS, f: f, size: size };
+      return Src { file: true, prog: NPROGS, f: f, size: size, nh: 0 };
     }
   }
   if musl {
-    return Src { file: false, prog: LDSO_PROG, f: 0, size: slen(prog_image(LDSO_PROG)) };
+    return Src { file: false, prog: LDSO_PROG, f: 0, size: slen(prog_image(LDSO_PROG)), nh: 0 };
   }
   return none;
 }
