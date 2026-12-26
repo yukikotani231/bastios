@@ -1782,9 +1782,10 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
     put_num(&mut con, hw_n * 8);
     puts(&mut con, " bytes of entropy\r\n");
   }
-  // The disk: that stick, else NVMe, virtio, AHCI or ATA (see blk_new).
+  // The disk: that stick, else NVMe, virtio, AHCI, SDHCI or ATA (see blk_new).
   let mut nvme_why = 0;
-  let dev = blk_find(&mut ports, &mut pci, &mut m, &mut win, fb_lo, fb_hi, usb_lo, usb_hi, msi, &mut usb, acpi_lo, acpi_hi, boot_word(cpu, "ahci_reset"), vm_where, &mut nvme_why);
+  let mut sd_why = 0;
+  let dev = blk_find(&mut ports, &mut pci, &mut m, &mut win, fb_lo, fb_hi, usb_lo, usb_hi, msi, &mut usb, acpi_lo, acpi_hi, boot_word(cpu, "ahci_reset"), vm_where, &mut nvme_why, boot_sdhci(cpu), &mut sd_why);
   let dev_lo = blk_ports_lo(dev);
   let dev_hi = blk_ports_hi(dev);
   let dk_lo = blk_mmio_lo(dev);
@@ -1808,6 +1809,17 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
     puts(&mut con, "disk: NVMe\r\n");
   } else if blk_is_ahci(disk.dev) {
     puts(&mut con, "disk: AHCI\r\n");
+  } else if blk_is_sd(disk.dev) {
+    let sm = blk_sd_mode(disk.dev);
+    if sm % 2 == 1 {
+      puts(&mut con, "disk: eMMC (");
+    } else {
+      puts(&mut con, "disk: SD card (");
+    }
+    put_num(&mut con, sm / 2 % 16);
+    puts(&mut con, " data lines, ");
+    put_num(&mut con, sm / 32 / 1000);
+    puts(&mut con, " MHz)\r\n");
   } else if blk_is_usb(disk.dev) {
     puts(&mut con, "disk: USB, the BastiOS partition (");
     put_num(&mut con, blk_sectors(disk.dev));
@@ -1920,11 +1932,16 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
     puts(&mut con, "keyboard: none found (no USB keyboard, no PS/2 controller)\r\n");
   }
   if blk_sectors(disk.dev) == 0 {
-    puts(&mut con, "disk: none found (NVMe, AHCI, ATA, virtio, USB); files are kept in memory only\r\n");
+    puts(&mut con, "disk: none found (NVMe, AHCI, eMMC, SD, ATA, virtio, USB); files are kept in memory only\r\n");
     if nvme_why != 0 {
       puts(&mut con, "disk: NVMe found but not started (reason ");
       put_num(&mut con, nvme_why);
       puts(&mut con, ", see docs/cloud.md)\r\n");
+    }
+    if sd_why != 0 {
+      puts(&mut con, "disk: SD or eMMC controller found but no disk on it (reason ");
+      put_num(&mut con, sd_why);
+      puts(&mut con, ", see docs/real-hardware.md)\r\n");
     }
   }
   if nic_ena(nic) && !nic_live(nic) {
@@ -1954,7 +1971,7 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
     } else {
       puts(&mut con, "mouse: none found\r\n");
     }
-    if blk_sectors(disk.dev) != 0 && !blk_is_virtio(disk.dev) && !blk_is_nvme(disk.dev) && !blk_is_ahci(disk.dev) && !blk_is_usb(disk.dev) {
+    if blk_sectors(disk.dev) != 0 && !blk_is_virtio(disk.dev) && !blk_is_nvme(disk.dev) && !blk_is_ahci(disk.dev) && !blk_is_sd(disk.dev) && !blk_is_usb(disk.dev) {
       puts(&mut con, "disk: ATA (");
       put_num(&mut con, blk_sectors(disk.dev));
       puts(&mut con, " sectors)\r\n");

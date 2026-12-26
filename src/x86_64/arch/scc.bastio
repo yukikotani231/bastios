@@ -1,0 +1,67 @@
+// The eMMC controller of Intel's Cherry Trail and Braswell Atoms (x5-Z8350
+// and the like), which PC firmware hides from PCI: Windows wants it
+// described by ACPI alone (device 80860F14), so the firmware sets a bit that
+// stops function 00:10.0 from answering configuration cycles. Its registers
+// stay where they were put. The ACPI tables give their address only through
+// AML code that reads a variable of the firmware's, and this kernel does not
+// run AML; so it clears the bit instead, and PCI finds the controller as on
+// any other machine.
+//
+// The bit is in a register of the storage cluster, behind the chip's message
+// bus, which the host bridge (00:00.0) opens through three registers of its
+// configuration space: a control word (which unit, which register, read or
+// write), a data word, and the register number's upper bits. The numbers are
+// those of coreboot's Braswell port, which sets the same bit
+// (src/soc/intel/braswell, SCC_MMC_CTL). Only this one host bridge is asked.
+
+import "pci.bastio";
+
+const SCC_BRIDGE: u64 = 0x22808086;    // the host bridge of these chips
+const SCC_EMMC: u64 = 0x22948086;      // the eMMC controller
+const SCC_EMMC_AT: u64 = 0x80;         // it is 00:10.0
+const MSG_CTL: u64 = 0xD0;
+const MSG_DATA: u64 = 0xD4;
+const MSG_EXT: u64 = 0xD8;
+const MSG_READ: u64 = 0x066300F0;      // opcode 6, unit 0x63 (storage), all four bytes
+const MSG_WRITE: u64 = 0x076300F0;
+const SCC_MMC_CTL: u64 = 0x500;
+const SCC_PCI_OFF: u64 = 1;            // configuration cycles are not answered
+
+/// Makes the hidden eMMC controller answer on PCI. True if it was hidden
+/// and now does; otherwise everything is as it was.
+fn scc_unhide(p: &mut Pci) -> bool
+  requires pci_ok(p)
+  ensures pci_ok(p)
+{
+  if pci_read(&mut p, 0, PCI_ID) != SCC_BRIDGE || pci_read(&mut p, SCC_EMMC_AT, PCI_ID) != 0xFFFFFFFF {
+    return false;
+  }
+  let v = scc_read(&mut p);
+  if v % 2 != SCC_PCI_OFF || v == 0xFFFFFFFF {
+    return false;                      // not hidden this way: absent, or turned off
+  }
+  scc_write(&mut p, v - SCC_PCI_OFF);
+  if pci_read(&mut p, SCC_EMMC_AT, PCI_ID) == SCC_EMMC {
+    return true;
+  }
+  scc_write(&mut p, v);
+  return false;
+}
+
+fn scc_read(p: &mut Pci) -> u64
+  requires pci_ok(p)
+  ensures pci_ok(p) && result <= 4294967295
+{
+  pci_write(&mut p, 0, MSG_EXT, SCC_MMC_CTL - SCC_MMC_CTL % 256);
+  pci_write(&mut p, 0, MSG_CTL, MSG_READ + SCC_MMC_CTL % 256 * 256);
+  return pci_read(&mut p, 0, MSG_DATA);
+}
+
+fn scc_write(p: &mut Pci, v: u64)
+  requires pci_ok(p) && v <= 4294967295
+  ensures pci_ok(p)
+{
+  pci_write(&mut p, 0, MSG_DATA, v);
+  pci_write(&mut p, 0, MSG_EXT, SCC_MMC_CTL - SCC_MMC_CTL % 256);
+  pci_write(&mut p, 0, MSG_CTL, MSG_WRITE + SCC_MMC_CTL % 256 * 256);
+}
