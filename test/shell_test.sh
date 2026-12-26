@@ -615,6 +615,8 @@ steps = [
     # directory per process with its status, and /proc/self/exe as a link.
     ("cat /proc/mounts", b"rootfs / ramfs rw 0 0\r\nproc /proc proc rw 0 0\r\n", b"\n# "),
     ("ls /proc; stat -c %F /proc/self", [b"meminfo", b"uptime", b"directory"], b"\n# "),
+    # IPv6: ::1, and the address the card gives itself on its link.
+    ("cat /proc/net/if_inet6", [b"00000000000000000000000000000001 01 80 10 80", b"fe80000000000000"], b"\n# "),
     ("cat /proc/meminfo; read up idle < /proc/uptime && echo up=${up%.*}", [b"MemTotal: ", b" kB\r\nMemFree: ", b"up="], b"\n# "),
     ("cat /proc/$$/status; set -- $(cat /proc/$$/stat); [ $1 = $$ ] && echo stat=$2", [b"Name:\tash", b"PPid:\t", b"stat=(ash)"], b"\n# "),
     ("ls -l /proc/self/exe; echo nope > /proc/mounts; echo w=$?", [b"-> /bin/", b"Permission denied"], b"\n# "),
