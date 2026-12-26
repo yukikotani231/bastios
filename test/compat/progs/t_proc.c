@@ -1,6 +1,8 @@
 /* Processes: fork, exec, wait, exit status, process groups and sessions,
  * identity, limits, system information. */
 #include "compat.h"
+#include <time.h>
+#include <pthread.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -111,6 +113,29 @@ static int walk(const char *path, int depth) {
 static int put(const char *path, const char *s) {
     FILE *f = fopen(path, "w");
     return f && fputs(s, f) >= 0 && fclose(f) == 0;
+}
+
+/* Field 14 of a stat file: the user time in ticks. */
+static int proc_utime(const char *path, unsigned long *u) {
+    char b[1024], *p;
+    int f = open(path, O_RDONLY);
+    ssize_t n = f < 0 ? -1 : read(f, b, sizeof b - 1);
+    if (f >= 0) close(f);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    p = strrchr(b, ')');
+    return p && sscanf(p + 1, " %*c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %lu", u) == 1;
+}
+
+/* Uses 300 ms of processor time in user mode. */
+static void *burn(void *a) {
+    struct timespec t;
+    do {
+        for (volatile int i = 0; i < 1000000; i++) {
+        }
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    } while (t.tv_sec == 0 && t.tv_nsec < 300000000);
+    return a;
 }
 
 int main(int argc, char **argv) {
@@ -446,6 +471,41 @@ int main(int argc, char **argv) {
                   close(f);
               }
               ok; }));
+    /* A program that keeps a /proc file open reads it again after a seek to the start. */
+    EXPECT("lseek to the start of a /proc file reads it again",
+           ({
+               static const char *const names[] = {"/proc/meminfo", "/proc/stat", "/proc/net/tcp", "/proc/net/tcp6",
+                                                   "/proc/net/dev", "/proc/self/maps", "/proc/self/status"};
+               int ok = 1;
+               for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+                   char a[8], b[4096];
+                   int f = open(names[i], O_RDONLY);
+                   int one = f >= 0 && read(f, a, 4) == 4;
+                   while (one && read(f, b, sizeof b) > 0) {
+                   }
+                   ok = ok && one && lseek(f, 0, SEEK_SET) == 0 && read(f, b, 4) == 4 && memcmp(a, b, 4) == 0;
+                   if (f >= 0) close(f);
+               }
+               ok;
+           }));
+    EXPECT("lseek inside a /proc file moves the position",
+           ({
+               char a[16], b[16];
+               int f = open("/proc/net/tcp", O_RDONLY);
+               int ok = f >= 0 && read(f, a, 10) == 10 && lseek(f, -4, SEEK_CUR) == 6 && read(f, b, 4) == 4 &&
+                        memcmp(a + 6, b, 4) == 0 && lseek(f, 2, SEEK_SET) == 2 && read(f, b, 4) == 4 && memcmp(a + 2, b, 4) == 0;
+               if (f >= 0) close(f);
+               ok;
+           }));
+    /* The times in /proc/PID/stat are the whole process's: ps and top read them. */
+    EXPECT("utime in /proc/self/stat counts the time of another thread",
+           ({
+               pthread_t t;
+               unsigned long u = 0, v = 0;
+               int ok = proc_utime("/proc/self/stat", &u) && pthread_create(&t, NULL, burn, NULL) == 0;
+               if (ok) pthread_join(t, NULL);
+               ok && proc_utime("/proc/self/stat", &v) && v >= u + 15 && v < u + 500;
+           }));
     /* A reader that preads a file in pieces until it returns 0 (gdb does with /proc/PID/maps)
      * gets to the end: pread never hands out the same text for every offset. */
     EXPECT("pread of /proc/self/maps in pieces ends",

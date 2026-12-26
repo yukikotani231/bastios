@@ -84,6 +84,14 @@ const NE_INVAL: u64 = 22;
 const NE_NOSPC: u64 = 28;
 const NE_OPNOTSUPP: u64 = 95;
 const NE_NETUNREACH: u64 = 101;
+const NE_NETDOWN: u64 = 100;
+const NE_NOENT: u64 = 2;
+const NE_IO: u64 = 5;
+const NE_NOMEM: u64 = 12;
+const NE_BUSY: u64 = 16;
+const NE_BADFD: u64 = 77;
+const KIND_TUN: u64 = 0x6E7574;          // "tun"
+const RTM_GETRULE: u64 = 34;
 // The namespace a request moves a link to, when it names none.
 const NS_UNSAID: u64 = 18446744073709551615;
 
@@ -494,6 +502,8 @@ fn if_lxflags(n: &Net, i: u64) -> u64
   let mut f = 0;
   if iw(n, i, IF_KIND) == IFK_LO {
     f = IFF_LOOPBACK;
+  } else if iw(n, i, IF_KIND) == IFK_TUN {
+    f = IFF_POINTOPOINT + IFF_NOARP + IFF_MULTICAST;
   } else {
     f = IFF_BROADCAST + IFF_MULTICAST;
   }
@@ -518,7 +528,7 @@ fn nl_link(n: &mut Net, i: u64, kind: u64, flags: u64, seq: u64, port: u64)
   nl_b(&mut n, 0);
   if lo {
     nl_16(&mut n, ARPHRD_LOOPBACK);
-  } else if k == IFK_WG {
+  } else if k == IFK_WG || k == IFK_TUN {
     nl_16(&mut n, ARPHRD_NONE);
   } else {
     nl_16(&mut n, ARPHRD_ETHER);
@@ -542,9 +552,9 @@ fn nl_link(n: &mut Net, i: u64, kind: u64, flags: u64, seq: u64, port: u64)
     nla_put32(&mut n, IFLA_TXQLEN, 1000);
     nla_put32(&mut n, IFLA_MTU, 65536);
   } else {
-    if k == IFK_WG {
+    if k == IFK_WG || k == IFK_TUN {
       nla_put32(&mut n, IFLA_TXQLEN, 1000);
-      nla_put32(&mut n, IFLA_MTU, 1420);
+      nla_put32(&mut n, IFLA_MTU, if_mtu(n, i));
       if if_up(n, i) {
         oper = 0;                     // unknown, as Linux says of a tunnel
       }
@@ -565,7 +575,7 @@ fn nl_link(n: &mut Net, i: u64, kind: u64, flags: u64, seq: u64, port: u64)
   if k == IFK_VETH && p < IFN {
     nla_put32(&mut n, IFLA_LINK, if_index(n, p));
   }
-  if k == IFK_WG {
+  if k == IFK_WG || k == IFK_TUN {
     // A layer-3 device: no link-layer address.
   } else if lo {
     nla_mac(&mut n, IFLA_ADDRESS, 0);
@@ -577,6 +587,9 @@ fn nl_link(n: &mut Net, i: u64, kind: u64, flags: u64, seq: u64, port: u64)
   if k == IFK_WG {
     nla_head(&mut n, IFLA_LINKINFO, 16);
     nla_str(&mut n, IFLA_INFO_KIND, KIND_WG, 100);
+  } else if k == IFK_TUN {
+    nla_head(&mut n, IFLA_LINKINFO, 8);
+    nla_str(&mut n, IFLA_INFO_KIND, KIND_TUN, 0);
   } else if k == IFK_VETH || k == IFK_BRIDGE {
     nla_head(&mut n, IFLA_LINKINFO, 12);
     if k == IFK_VETH {
@@ -618,7 +631,7 @@ fn nl_addr(n: &mut Net, i: u64, kind: u64, flags: u64, seq: u64, port: u64)
   nl_32(&mut n, if_index(n, i));
   nla_ip(&mut n, IFA_ADDRESS, ip);
   nla_ip(&mut n, IFA_LOCAL, ip);
-  if !lo {
+  if !lo && iw(n, i, IF_KIND) != IFK_TUN {
     nla_ip(&mut n, IFA_BROADCAST, ip / span * span + (span - 1));
   }
   nla_str(&mut n, IFA_LABEL, iw(n, i, IF_NAME), iw(n, i, IF_NAME + 1));
@@ -667,10 +680,11 @@ fn rt_event(n: &mut Net, i: u64, bit: u64, kind: u64)
 /// finds changed: `sel` 1 is the IPv4 default route through a (the gateway),
 /// 2 the connected route of address a with mask span b, 3 the IPv4 address a
 /// with span b, 4 the IPv6 address a:iid/64 with scope b, 5 the IPv6 route
-/// a::/b through gateway c (0: on the link). Other sel: kind picks link or
+/// a::/b through gateway c (0: on the link), 6 row a of the routes put in by
+/// hand (src/routes.bastio). Other sel: kind picks link or
 /// address of interface i.
 fn rt_event_x(n: &mut Net, i: u64, bit: u64, kind: u64, sel: u64, a: u64, b: u64, c: u64)
-  requires net_ok(n) && i < IFN && bit > 0 && (sel != 2 || (b > 0 && b <= 4294967296)) && (sel != 3 || (a <= 4294967295 && b > 0 && b <= 4294967296)) && (sel != 5 || b <= 128)
+  requires net_ok(n) && i < IFN && bit > 0 && (sel != 2 || (b > 0 && b <= 4294967296)) && (sel != 3 || (a <= 4294967295 && b > 0 && b <= 4294967296)) && (sel != 5 || b <= 128) && (sel != 6 || a < RTN)
   ensures net_ok(n)
 {
   let ns = iw(n, i, IF_NS);
@@ -705,6 +719,8 @@ fn rt_event_x(n: &mut Net, i: u64, bit: u64, kind: u64, sel: u64, a: u64, b: u64
         nl_addr6_one(&mut n, IF_ETH, kind, a, n.iid, 64, b, 0, 0, 0);
       } else if sel == 5 {
         nl_route6(&mut n, kind, a, b, c, 0, 0);
+      } else if sel == 6 {
+        nl_route_row(&mut n, kind, a, 0, 0, 0);
       } else if kind == RTM_NEWLINK || kind == RTM_DELLINK {
         nl_link(&mut n, i, kind, 0, 0, 0);
       } else {
@@ -845,6 +861,45 @@ fn nl_route(n: &mut Net, kind: u64, dst: u64, len: u64, gw: u64, i: u64, src: u6
   nl_end(&mut n);
 }
 
+/// RTM_NEWROUTE (or `kind`) for row r of the routes put in by hand.
+fn nl_route_row(n: &mut Net, kind: u64, r: u64, flags: u64, seq: u64, port: u64)
+  requires net_ok(n) && r < RTN
+  ensures net_ok(n)
+{
+  let i = rtw(n, r, RT_IF);
+  if i >= IFN {
+    return;
+  }
+  let gw = rtw(n, r, RT_GW);
+  let len = plen_of(rt_span(n, r));
+  nl_begin(&mut n, kind, flags, seq, port);
+  nl_b(&mut n, 2);                    // rtmsg: AF_INET
+  nl_b(&mut n, len);
+  nl_b(&mut n, 0);
+  nl_b(&mut n, 0);
+  nl_b(&mut n, 254);                  // RT_TABLE_MAIN
+  nl_b(&mut n, rtw(n, r, RT_PROTO));
+  if gw == 0 {
+    nl_b(&mut n, 253);                // RT_SCOPE_LINK
+  } else {
+    nl_b(&mut n, 0);
+  }
+  nl_b(&mut n, 1);                    // RTN_UNICAST
+  nl_32(&mut n, 0);
+  nla_put32(&mut n, RTA_TABLE, 254);
+  if len > 0 {
+    nla_ip(&mut n, RTA_DST, rtw(n, r, RT_DST));
+  }
+  if gw != 0 {
+    nla_ip(&mut n, RTA_GATEWAY, gw);
+  }
+  if rtw(n, r, RT_PRIO) != 0 {
+    nla_put32(&mut n, RTA_PRIORITY, rtw(n, r, RT_PRIO));
+  }
+  nla_put32(&mut n, RTA_OIF, if_index(n, i));
+  nl_end(&mut n);
+}
+
 /// RTM_GETROUTE of one destination (RTA_DST, an IPv4 address): the route
 /// that reaches it, as one RTM_NEWROUTE, or an errno. An address on the
 /// subnet of an interface is reached on the link, any other through the
@@ -861,7 +916,15 @@ fn rt_getroute(n: &mut Net, b: &Bytes, at: u64, end: u64, seq: u64, port: u64) -
   if ip == 0 {
     return NE_INVAL;
   }
-  if n.ns == 0 {
+  let r = route_sel(n, ip);
+  if r < RTN {
+    let i = rtw(n, r, RT_IF);
+    if i < IFN {
+      nl_route(&mut n, RTM_NEWROUTE, ip, 32, rtw(n, r, RT_GW), i, src_ip(n, ip), 0, seq, port);
+      return 0;
+    }
+  }
+  if n.ns == 0 && route_if(n, ip) >= IFN {
     if n.ip == 0 {
       return NE_NETUNREACH;
     }
@@ -918,9 +981,20 @@ fn nl_routes(n: &mut Net, seq: u64, port: u64)
     let ip = if_ip(n, i);
     if iw(n, i, IF_NS) == n.ns && iw(n, i, IF_KIND) != IFK_LO && if_up(n, i) && ip != 0 {
       let s = if_span(n, i);
-      nl_route(&mut n, RTM_NEWROUTE, ip / s * s, plen_of(s), 0, i, ip, NLM_F_MULTI, seq, port);
+      if s > 1 {
+        nl_route(&mut n, RTM_NEWROUTE, ip / s * s, plen_of(s), 0, i, ip, NLM_F_MULTI, seq, port);
+      }
     }
     i = i + 1;
+  }
+  let mut r = 0;
+  while r < RTN && r < n.rt_n
+    invariant r <= RTN && net_ok(n)
+  {
+    if rtw(n, r, RT_NS) == n.ns + 1 {
+      nl_route_row(&mut n, RTM_NEWROUTE, r, NLM_F_MULTI, seq, port);
+    }
+    r = r + 1;
   }
 }
 
@@ -1101,6 +1175,16 @@ fn rt_newlink(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64, tgt: u64, ptgt
   if rd32(b, at + 28) % 2 == 1 {
     let up = rd32(b, at + 24) % 2;
     iset(&mut n, i, IF_FLAGS, up);
+    if up == 0 {
+      rt_flush_if(&mut n, i);
+    }
+  }
+  let mtu = nla_u32(b, attrs, end, IFLA_MTU, 0);
+  if mtu != 0 && iw(n, i, IF_KIND) == IFK_TUN {
+    let e = if_set_mtu(&mut n, i, mtu);
+    if e != 0 {
+      return e;
+    }
   }
   let mac = nla_find(b, attrs, end, IFLA_ADDRESS);
   if nla_len(b, mac) == 6 && i >= 2 {
@@ -1245,6 +1329,7 @@ fn rt_move(n: &mut Net, i: u64, tgt: u64) -> u64
   if if_by_name(n, tgt, iw(n, i, IF_NAME), iw(n, i, IF_NAME + 1)) != NO_IF {
     return NE_EXIST;
   }
+  rt_flush_if(&mut n, i);
   iset(&mut n, i, IF_NS, tgt);
   if k == IFK_WG {
     wg_rebind(&mut n, i);
@@ -1282,7 +1367,7 @@ fn rt_dellink(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64) -> u64
     return NE_NODEV;
   }
   let k = iw(n, i, IF_KIND);
-  if k != IFK_VETH && k != IFK_BRIDGE && k != IFK_WG {
+  if k != IFK_VETH && k != IFK_BRIDGE && k != IFK_WG && k != IFK_TUN {
     return NE_OPNOTSUPP;
   }
   rt_event(&mut n, i, RTNLGRP_LINK_BIT, RTM_DELLINK);
@@ -1294,8 +1379,9 @@ fn rt_dellink(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64) -> u64
   return 0;
 }
 
-/// RTM_NEWADDR and RTM_DELADDR: one IPv4 address per interface.
-fn rt_addr(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64, del: bool) -> u64
+/// RTM_NEWADDR and RTM_DELADDR: one IPv4 address per interface. Putting in
+/// the one that is there is an error unless flags has NLM_F_REPLACE.
+fn rt_addr(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64, del: bool, flags: u64) -> u64
   requires net_ok(n) && at + 24 <= end && end <= blen(b)
   ensures net_ok(n)
 {
@@ -1336,6 +1422,9 @@ fn rt_addr(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64, del: bool) -> u64
     return 0;
   }
   if have == ip {
+    if flags / NLM_F_REPLACE % 2 == 1 && if_span(n, i) == span_of(plen) {
+      return 0;
+    }
     return NE_EXIST;
   }
   if have != 0 {
@@ -1347,14 +1436,20 @@ fn rt_addr(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64, del: bool) -> u64
   return 0;
 }
 
-/// RTM_NEWROUTE and RTM_DELROUTE: a namespace's default route (not
-/// namespace 0's, which DHCP gives).
+/// RTM_NEWROUTE and RTM_DELROUTE. A default route through a gateway is the
+/// namespace's (not namespace 0's, which DHCP gives); any other goes to the
+/// table of src/routes.bastio.
 fn rt_route(n: &mut Net, b: &Bytes, at: u64, end: u64, del: bool, flags: u64) -> u64
   requires net_ok(n) && at + 28 <= end && end <= blen(b)
   ensures net_ok(n)
 {
-  if rd8(b, at + 16) != 2 || rd8(b, at + 17) != 0 || n.ns == 0 {
+  if rd8(b, at + 16) != 2 {
     return NE_OPNOTSUPP;
+  }
+  let ga = nla_find(b, at + 28, end, RTA_GATEWAY);
+  let prio = nla_u32(b, at + 28, end, RTA_PRIORITY, 0);
+  if rd8(b, at + 17) != 0 || n.ns == 0 || prio != 0 || (nla_len(b, ga) < 4 && !(del && rt_find(n, 0, 4294967296, 0) >= RTN)) {
+    return rt_row(&mut n, b, at, end, del, flags);
   }
   let have = nsw(n, n.ns, NS_GW);
   if del {
@@ -1376,6 +1471,110 @@ fn rt_route(n: &mut Net, b: &Bytes, at: u64, end: u64, del: bool, flags: u64) ->
     return NE_EXIST;
   }
   nsset(&mut n, n.ns, NS_GW, gw);
+  return 0;
+}
+
+/// rt_route for the table of src/routes.bastio: a unicast IPv4 route of the
+/// main table, through a gateway or an interface or both.
+fn rt_row(n: &mut Net, b: &Bytes, at: u64, end: u64, del: bool, flags: u64) -> u64
+  requires net_ok(n) && at + 28 <= end && end <= blen(b)
+  ensures net_ok(n)
+{
+  let attrs = at + 28;
+  let len = rd8(b, at + 17);
+  let table = nla_u32(b, attrs, end, RTA_TABLE, rd8(b, at + 20));
+  let kind = rd8(b, at + 23);
+  if len > 32 || rd8(b, at + 18) != 0 {
+    return NE_INVAL;
+  }
+  // Only the main table is kept (0: unsaid), and only unicast routes (when
+  // one is deleted, 0 is any).
+  if table != 254 && table != 0 {
+    if del {
+      return NE_SRCH;
+    }
+    return NE_OPNOTSUPP;
+  }
+  if kind != 1 && !(del && kind == 0) {
+    return NE_OPNOTSUPP;
+  }
+  let span = span_of(len);
+  let mut dst = 0;
+  let da = nla_find(b, attrs, end, RTA_DST);
+  if nla_len(b, da) >= 4 {
+    dst = be_ip(b, da);
+  }
+  if dst / span * span != dst || dst >= 3758096384 {
+    return NE_INVAL;
+  }
+  let prio = nla_u32(b, attrs, end, RTA_PRIORITY, 0);
+  let mut gw = 0;
+  let ga = nla_find(b, attrs, end, RTA_GATEWAY);
+  if nla_len(b, ga) >= 4 {
+    gw = be_ip(b, ga);
+  }
+  let x = nla_u32(b, attrs, end, RTA_OIF, 0);
+  let mut o = NO_IF;
+  if x != 0 {
+    o = if_of_index(n, n.ns, x);
+    if o >= IFN {
+      return NE_NODEV;
+    }
+  }
+  let have = rt_find(n, dst, span, prio);
+  if del {
+    if have >= RTN || (x != 0 && rtw(n, have, RT_IF) != o) || (gw != 0 && rtw(n, have, RT_GW) != gw) {
+      return NE_SRCH;
+    }
+    let i = rtw(n, have, RT_IF);
+    if i < IFN {
+      rt_event_x(&mut n, i, RTNLGRP_IPV4_ROUTE_BIT, RTM_DELROUTE, 6, have, 0, 0);
+    }
+    rt_drop(&mut n, have);
+    return 0;
+  }
+  if gw != 0 {
+    // The gateway must be on the link, and on the interface named if one is.
+    let mut go = route_if(n, gw);
+    if go >= IFN && n.ns == 0 && n.ip != 0 && gw / n.span == n.ip / n.span {
+      go = IF_ETH;
+    }
+    if go >= IFN || is_local(n, gw) || (o < IFN && o != go) {
+      return NE_NETUNREACH;
+    }
+    o = go;
+  }
+  if o >= IFN {
+    return NE_NODEV;
+  }
+  if iw(n, o, IF_KIND) == IFK_LO {
+    return NE_OPNOTSUPP;
+  }
+  if !if_up(n, o) {
+    return NE_NETDOWN;
+  }
+  if have < RTN || (len == 0 && prio == 0 && ns_gw(n) != 0) {
+    if flags / NLM_F_REPLACE % 2 == 0 {
+      return NE_EXIST;
+    }
+  } else if flags / NLM_F_CREATE % 2 == 0 {
+    return NE_NOENT;
+  }
+  let mut r = have;
+  if r >= RTN {
+    r = rt_free(&mut n);
+    if r >= RTN {
+      return NE_NOSPC;
+    }
+  }
+  rtset(&mut n, r, RT_NS, n.ns + 1);
+  rtset(&mut n, r, RT_DST, dst);
+  rtset(&mut n, r, RT_SPAN, span);
+  rtset(&mut n, r, RT_IF, o);
+  rtset(&mut n, r, RT_GW, gw);
+  rtset(&mut n, r, RT_PRIO, prio);
+  rtset(&mut n, r, RT_PROTO, rd8(b, at + 21));
+  rt_event_x(&mut n, o, RTNLGRP_IPV4_ROUTE_BIT, RTM_NEWROUTE, 6, r, 0, 0);
   return 0;
 }
 
@@ -1479,11 +1678,13 @@ fn rt_request(n: &mut Net, q: u64, b: &Bytes, len: u64, tgt: u64, ptgt: u64, adm
       } else if kind == RTM_DELLINK && ml >= 32 {
         e = rt_dellink(&mut n, b, at, end, ns);
       } else if (kind == RTM_NEWADDR || kind == RTM_DELADDR) && ml >= 24 {
-        e = rt_addr(&mut n, b, at, end, ns, kind == RTM_DELADDR);
+        e = rt_addr(&mut n, b, at, end, ns, kind == RTM_DELADDR, fl);
       } else if (kind == RTM_NEWROUTE || kind == RTM_DELROUTE) && ml >= 28 {
         e = rt_route(&mut n, b, at, end, kind == RTM_DELROUTE, fl);
       } else if kind == RTM_GETROUTE && !dump && ml >= 28 {
         e = rt_getroute(&mut n, b, at, end, seq, port);
+      } else if kind == RTM_GETRULE {
+        e = NE_OPNOTSUPP;             // no policy routing: said so, so that a program does without
       } else if dump {
         nl_done(&mut n, seq, port);   // a dump of something not kept: empty
       } else if kind != NLMSG_NOOP && kind != NLMSG_DONE {
@@ -1558,8 +1759,60 @@ fn nl_queued(n: &Net, q: u64) -> u64
   return smaller(get(n.nls, q * NL_W + NL_LEN), NLQ);
 }
 
-/// Takes whole messages queued on q, up to max bytes (and what out holds),
-/// into the start of out: the count. With peek they stay queued.
+/// How long the first datagram queued on socket q is, 0 if there is none. As
+/// on Linux every answer, acknowledgement and event is a datagram of its own,
+/// except that the messages of a dump (NLM_F_MULTI, up to NLMSG_DONE) come
+/// together, as many as fit in max bytes; the first message counts whole even
+/// if it does not fit. Go's netlink packages wait for one datagram per
+/// acknowledgement they asked for.
+fn nl_dgram(n: &Net, q: u64, max: u64) -> u64
+  requires net_ok(n)
+  ensures result <= NLQ
+{
+  let have = nl_queued(n, q);
+  if have < 16 || q >= NLS || get(n.nls, q * NL_W + NL_RAW) == 1 {
+    return have;
+  }
+  let base = q * NLQ;
+  let first = (rd32(n.nlq, base) + 3) / 4 * 4;
+  if first < 16 || first > have {
+    return have;
+  }
+  let mut take = first;
+  let mut go = rd16(n.nlq, base + 6) / NLM_F_MULTI % 2 == 1 && rd16(n.nlq, base + 4) != NLMSG_DONE;
+  while go && take + 16 <= have
+    invariant take <= have && have <= NLQ && q < NLS && net_ok(n)
+  {
+    let step = (rd32(n.nlq, base + take) + 3) / 4 * 4;
+    if step < 16 || take + step > have || take + step > max || rd16(n.nlq, base + take + 6) / NLM_F_MULTI % 2 == 0 {
+      go = false;
+    } else {
+      go = rd16(n.nlq, base + take + 4) != NLMSG_DONE;
+      take = take + step;
+    }
+  }
+  return take;
+}
+
+/// What a read of max bytes on socket q reports as the datagram's length
+/// (MSG_TRUNC): that of what it takes, unless a peek is for the length alone
+/// (a buffer too small for the first message), when a dump counts up to
+/// `most` bytes, so the reader makes a buffer for as much at once.
+fn nl_whole(n: &Net, q: u64, max: u64, peek: bool, most: u64) -> u64
+  requires net_ok(n)
+  ensures result <= NLQ
+{
+  let d = nl_dgram(n, q, max);
+  if peek && d > max {
+    return nl_dgram(n, q, most);
+  }
+  return d;
+}
+
+/// Takes the first datagram queued on socket q (nl_dgram) into out: its first
+/// max bytes, and the rest of it is gone, as on Linux. With peek it stays.
+/// An mq_notify cookie (NL_RAW) is one datagram, whose first bytes are the
+/// program's (glibc's helper thread keeps a function pointer there).
 fn nl_take(n: &mut Net, q: u64, out: &mut Bytes, max: u64, peek: bool) -> u64
   requires net_ok(n)
   ensures net_ok(n) && blen(out) == old(blen(out))
@@ -1569,47 +1822,15 @@ fn nl_take(n: &mut Net, q: u64, out: &mut Bytes, max: u64, peek: bool) -> u64
   if have == 0 || q >= NLS {
     return 0;
   }
-  let base = q * NLQ;
   let room = smaller(max, blen(out));
-  if get(n.nls, q * NL_W + NL_RAW) == 1 {
-    // An mq_notify cookie: one datagram of its own, whose first bytes are
-    // the program's (glibc's helper thread keeps a function pointer there),
-    // so it has no length to find.
-    let c = smaller(room, have);
-    bcopy(&mut out, 0, n.nlq, base, c);
-    if !peek {
-      n.nls = set(n.nls, q * NL_W + NL_LEN, 0);
+  let d = smaller(nl_dgram(n, q, room), have);
+  let take = smaller(room, d);
+  bcopy(&mut out, 0, n.nlq, q * NLQ, take);
+  if !peek {
+    nl_drop(&mut n, q, d);
+    if get(n.nls, q * NL_W + NL_RAW) == 1 {
       n.nls = set(n.nls, q * NL_W + NL_RAW, 0);
     }
-    return c;
-  }
-  // Whole messages: each starts with its length.
-  let mut take = 0;
-  let mut go = true;
-  while go && take + 16 <= have
-    invariant take <= have && take <= room && have <= NLQ && q < NLS && net_ok(n)
-  {
-    let l = rd32(n.nlq, base + take);
-    let step = (l + 3) / 4 * 4;
-    if l < 16 || take + step > have || take + step > room {
-      go = false;
-    } else {
-      take = take + step;
-    }
-  }
-  if take == 0 {
-    // The first message does not fit: what fits of it, and it is gone
-    // (MSG_TRUNC), as Linux does with a datagram.
-    take = smaller(room, have);
-    bcopy(&mut out, 0, n.nlq, base, take);
-    if !peek {
-      nl_drop(&mut n, q, smaller(have, (rd32(n.nlq, base) + 3) / 4 * 4));
-    }
-    return take;
-  }
-  bcopy(&mut out, 0, n.nlq, base, take);
-  if !peek {
-    nl_drop(&mut n, q, take);
   }
   return take;
 }
@@ -1886,6 +2107,15 @@ fn nic_nl_wake(c: &mut Nic, q: u64, b: &Bytes, at: u64, last: u64)
   }
 }
 
+fn nic_nl_whole(c: &Nic, q: u64, max: u64, peek: bool, most: u64) -> u64
+  requires nic_ok(c)
+{
+  match c {
+    Nic::None => { return 0; },
+    Nic::Up(n) => { return nl_whole(n, q, max, peek, most); },
+  }
+}
+
 fn nic_nl_take(c: &mut Nic, q: u64, out: &mut Bytes, max: u64, peek: bool) -> u64
   requires nic_ok(c)
   ensures nic_ok(c) && blen(out) == old(blen(out))
@@ -2014,6 +2244,7 @@ fn nic_if_set_up(c: &mut Nic, i: u64, up: bool)
           iset(&mut n, i, IF_FLAGS, IFF_UP);
         } else {
           iset(&mut n, i, IF_FLAGS, 0);
+          rt_flush_if(&mut n, i);
         }
       }
       c = Nic::Up(n);
@@ -2098,9 +2329,10 @@ fn nic_if_subnet(c: &Nic, i: u64) -> u64
 }
 
 /// Route r of namespace ns as /proc/net/route shows it. Route 0 is the
-/// default one; route r > 0 is the subnet of interface slot r. Field 0 is
+/// default one; route r > 0 is the subnet of interface slot r, and from IFN
+/// on it is row r - IFN of the routes put in by hand. Field 0 is
 /// 1 if the route exists, 1 the interface slot, 2 the destination, 3 the
-/// gateway and 4 the mask.
+/// gateway, 4 the mask and 5 the metric.
 fn nic_route(c: &Nic, ns: u64, r: u64, f: u64) -> u64
   requires nic_ok(c)
   ensures result <= 4294967296
@@ -2108,8 +2340,27 @@ fn nic_route(c: &Nic, ns: u64, r: u64, f: u64) -> u64
   match c {
     Nic::None => { return 0; },
     Nic::Up(n) => {
-      if ns >= NNET || r >= IFN {
+      if ns >= NNET || r >= IFN + RTN {
         return 0;
+      }
+      if r >= IFN {
+        let q = r - IFN;
+        if rtw(n, q, RT_NS) != ns + 1 {
+          return 0;
+        }
+        let mut v = 1;
+        if f == 1 {
+          v = rtw(n, q, RT_IF);
+        } else if f == 2 {
+          v = rtw(n, q, RT_DST);
+        } else if f == 3 {
+          v = rtw(n, q, RT_GW);
+        } else if f == 4 {
+          v = 4294967296 - rt_span(n, q);
+        } else if f == 5 {
+          v = rtw(n, q, RT_PRIO);
+        }
+        return v % 4294967296;
       }
       if r == 0 {
         let mut g = n.gw;
@@ -2122,7 +2373,7 @@ fn nic_route(c: &Nic, ns: u64, r: u64, f: u64) -> u64
             invariant i <= IFN
           {
             let kd = iw(n, i, IF_KIND);
-            if o == NO_IF && (kd == IFK_VETH || kd == IFK_BRIDGE) && iw(n, i, IF_NS) == ns && if_up(n, i) && if_ip(n, i) != 0 && g != 0 && g <= IP_MAX {
+            if o == NO_IF && (kd == IFK_VETH || kd == IFK_BRIDGE || kd == IFK_TUN) && iw(n, i, IF_NS) == ns && if_up(n, i) && if_ip(n, i) != 0 && g != 0 && g <= IP_MAX {
               let sp = if_span(n, i);
               if g / sp == if_ip(n, i) / sp {
                 o = i;
@@ -2174,10 +2425,7 @@ fn nic_if_mtu(c: &Nic, i: u64) -> u64
   match c {
     Nic::None => { return 65536; },
     Nic::Up(n) => {
-      if iw(n, i, IF_KIND) == IFK_LO {
-        return 65536;
-      }
-      return 1500;
+      return if_mtu(n, i);
     },
   }
 }

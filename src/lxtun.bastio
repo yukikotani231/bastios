@@ -1,0 +1,529 @@
+// /dev/net/tun for Linux programs: TUN interfaces (src/tun.bastio).
+//
+// A description of /dev/net/tun does nothing until TUNSETIFF attaches it to
+// an interface, made then if the name is new (that takes CAP_NET_ADMIN).
+// From then on a read takes one packet the stack sent out of the interface
+// and a write puts one in, each after the headers the flags ask for: struct
+// tun_pi (without IFF_NO_PI), then struct virtio_net_hdr (with
+// IFF_VNET_HDR). readv and writev take a list of buffers as one packet. The
+// interface goes when the description closes, unless TUNSETPERSIST.
+//
+// The device is word 3 of the description, + 1 and doubled; the low bit is
+// O_NONBLOCK, as in the other devices.
+//
+// Not done, and refused: IFF_TAP (Ethernet frames), IFF_MULTI_QUEUE (several
+// descriptions of one interface), UDP segmentation (TUN_F_USO4) and packet
+// filters.
+
+import "linux.bastio";
+
+const TUNSETNOCSUM: u64 = 0x400454C8;
+const TUNSETDEBUG: u64 = 0x400454C9;
+const TUNSETIFF: u64 = 0x400454CA;
+const TUNSETPERSIST: u64 = 0x400454CB;
+const TUNSETOWNER: u64 = 0x400454CC;
+const TUNGETFEATURES: u64 = 0x800454CF;
+const TUNSETOFFLOAD: u64 = 0x400454D0;
+const TUNGETIFF: u64 = 0x800454D2;
+const TUNGETSNDBUF: u64 = 0x800454D3;
+const TUNSETSNDBUF: u64 = 0x400454D4;
+const TUNGETVNETHDRSZ: u64 = 0x800454D7;
+const TUNSETVNETHDRSZ: u64 = 0x400454D8;
+const TIFF_TUN: u64 = 1;               // IFF_TUN: whole IP packets
+const TIFF_PERSIST: u64 = 0x800;       // TUNGETIFF only: TUNSETPERSIST is on
+const TIFF_NO_PI: u64 = 0x1000;
+const TIFF_ONE_QUEUE: u64 = 0x2000;    // means nothing any more
+const TIFF_VNET_HDR: u64 = 0x4000;
+const TIFF_EXCL: u64 = 0x8000;         // TUNSETIFF fails if the interface is there
+const TUN_OFFLOADS: u64 = 15;          // TUN_F_CSUM, _TSO4, _TSO6 and _TSO_ECN
+const TUN_HEADS: u64 = 16;             // the most bytes before a packet: struct tun_pi and a virtio_net_hdr_mrg_rxbuf
+const TUN_WMAX: u64 = 65551;           // the longest write: those and an IP packet
+const TUN_BUF: u64 = 65600;            // a buffer for it
+
+/// The device descriptor fd is attached to, or TUNS.
+fn tun_fd(k: &Kernel, pid: u64, fd: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures result <= TUNS
+{
+  let h = fd_ofd(k, pid, fd);
+  if h >= OFD_N {
+    return TUNS;
+  }
+  let w = of_get(k.ofd, h, 3) / 2;
+  if w == 0 || w > TUNS {
+    return TUNS;
+  }
+  return w - 1;
+}
+
+/// The last reference to a description of /dev/net/tun whose word 3 was w
+/// went.
+fn tun_closed(k: &mut Kernel, w: u64)
+  requires kok(k)
+  ensures kok(k)
+{
+  if w / 2 >= 1 {
+    nic_tun_detach(&mut k.nic, w / 2 - 1);
+  }
+}
+
+/// poll's bits for the description: a packet to read, always room to write,
+/// and an error while it has no interface.
+fn tun_bits(k: &Kernel, pid: u64, fd: u64) -> u64
+  requires kok(k) && pid < NPROC
+{
+  let t = tun_fd(k, pid, fd);
+  if t >= TUNS || nic_tun_word(k.nic, t, TU_IF) == 0 {
+    return POLLERR;
+  }
+  if nic_tun_word(k.nic, t, TU_COUNT) > 0 {
+    return POLLIN | POLLOUT;
+  }
+  return POLLOUT;
+}
+
+/// How many bytes go before each packet with these flags.
+fn tun_heads(flags: u64, vnet: u64) -> u64
+  ensures result <= TUN_HEADS
+{
+  let mut h = 0;
+  if flags / TIFF_NO_PI % 2 == 0 {
+    h = 4;
+  }
+  if flags / TIFF_VNET_HDR % 2 == 1 {
+    if vnet == 12 {
+      h = h + 12;
+    } else {
+      h = h + 10;
+    }
+  }
+  return h;
+}
+
+/// read(2) of c bytes at b, or with list readv(2) of the c buffers at b: one
+/// packet after its headers, cut short if it does not fit. SK_WAIT if there
+/// is none yet.
+fn tun_read(k: &mut Kernel, pid: u64, fd: u64, b: u64, c: u64, list: bool) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  let t = tun_fd(k, pid, fd);
+  if t >= TUNS || nic_tun_word(k.nic, t, TU_IF) == 0 {
+    return EBADFD;
+  }
+  if nic_tun_word(k.nic, t, TU_COUNT) == 0 {
+    let h = fd_ofd(k, pid, fd);
+    if h < OFD_N && of_get(k.ofd, h, 3) % 2 == 1 {
+      return EAGAIN;
+    }
+    return SK_WAIT;
+  }
+  let flags = nic_tun_word(k.nic, t, TU_FLAGS);
+  let heads = tun_heads(flags, nic_tun_word(k.nic, t, TU_VNET));
+  let mut p = balloc(TUN_HEADS + TUN_SLOT);
+  let l = nic_tun_take(&mut k.nic, t, &mut p, heads);
+  if flags / TIFF_NO_PI % 2 == 0 {
+    bset(&mut p, 2, 8);                     // tun_pi's protocol: ETH_P_IP, the rest 0
+  }
+  let r = tun_scatter(&mut k, pid, p, heads + l, b, c, list);
+  bfree(p);
+  return r;
+}
+
+/// Copies p[0..n] to the c bytes at b, or with list to the c buffers of the
+/// list at b in turn. Returns the count, or -EFAULT.
+fn tun_scatter(k: &mut Kernel, pid: u64, p: &Bytes, n: u64, b: u64, c: u64, list: bool) -> u64
+  requires kok(k) && pid < NPROC && n <= blen(p) && blen(p) <= XFER
+  ensures kok(k)
+{
+  if !list {
+    let m = smaller(n, c);
+    if copy_to_user(&mut k.spaces, &mut k.mem, k.anon, pid, b, p, m) != m {
+      return EFAULT;
+    }
+    return m;
+  }
+  let mut done = 0;
+  let mut i = 0;
+  while i < c && i < IOV_MAX && done < n
+    invariant i <= IOV_MAX && done <= n && n <= blen(p) && blen(p) <= XFER && kok(k)
+  {
+    if b > USER_BASE + USER_SIZE {
+      return EFAULT;
+    }
+    let base = user_u64(&mut k.spaces, pid, b + 16 * i);
+    let size = user_u64(&mut k.spaces, pid, b + 16 * i + 8);
+    if !base.ok || !size.ok {
+      return EFAULT;
+    }
+    let m = smaller(n - done, size.v);
+    if m > 0 {
+      bcopy(&mut k.fs.xfer, 0, p, done, m);
+      if copy_to_user(&mut k.spaces, &mut k.mem, k.anon, pid, base.v, k.fs.xfer, m) != m {
+        return EFAULT;
+      }
+    }
+    done = done + m;
+    i = i + 1;
+  }
+  return done;
+}
+
+/// How long the c buffers of the list at b are together, up to a little past
+/// TUN_WMAX; NO_RESULT if the list cannot be read.
+fn tun_total(k: &mut Kernel, pid: u64, b: u64, c: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  if b > USER_BASE + USER_SIZE {
+    return NO_RESULT;
+  }
+  let mut n = 0;
+  let mut i = 0;
+  while i < c && i < IOV_MAX && n <= TUN_WMAX
+    invariant i <= IOV_MAX && n <= TUN_WMAX + 1 && b <= USER_BASE + USER_SIZE && kok(k)
+  {
+    let size = user_u64(&mut k.spaces, pid, b + 16 * i + 8);
+    if !size.ok {
+      return NO_RESULT;
+    }
+    n = n + smaller(size.v, TUN_WMAX + 1 - n);
+    i = i + 1;
+  }
+  return n;
+}
+
+/// Copies n bytes at user address va to p[at..at + n]. False if they cannot
+/// all be read.
+fn tun_fetch(k: &mut Kernel, pid: u64, p: &mut Bytes, at: u64, va: u64, n: u64) -> bool
+  requires kok(k) && pid < NPROC && at + n <= blen(p) && blen(p) <= TUN_BUF
+  ensures kok(k) && blen(p) == old(blen(p))
+{
+  if n == 0 {
+    return true;
+  }
+  if va > USER_BASE + USER_SIZE {
+    return false;
+  }
+  let l = blen(p);
+  let mut done = 0;
+  while done < n
+    invariant done <= n && at + n <= l && l <= TUN_BUF && blen(p) == l && va <= USER_BASE + USER_SIZE && kok(k)
+  {
+    let m = smaller(n - done, XFER);
+    if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, pid, va + done, &mut k.fs.xfer, m) != m {
+      return false;
+    }
+    bcopy(&mut p, at + done, k.fs.xfer, 0, m);
+    done = done + m;
+  }
+  return true;
+}
+
+/// write(2) of c bytes at b, or with list writev(2) of the c buffers at b:
+/// one packet after its headers. Returns the count, or -errno.
+fn tun_write(k: &mut Kernel, pid: u64, fd: u64, b: u64, c: u64, list: bool) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  let t = tun_fd(k, pid, fd);
+  let x = nic_tun_word(k.nic, t, TU_IF);
+  if t >= TUNS || x == 0 || x > IFN {
+    return EBADFD;
+  }
+  if nic_if_flags(k.nic, x - 1) % 2 == 0 {
+    return EIO;                             // the interface is down
+  }
+  let flags = nic_tun_word(k.nic, t, TU_FLAGS);
+  let heads = tun_heads(flags, nic_tun_word(k.nic, t, TU_VNET));
+  let mut n = c;
+  if list {
+    n = tun_total(&mut k, pid, b, c);
+    if n == NO_RESULT {
+      return EFAULT;
+    }
+  }
+  if n > TUN_WMAX || n <= heads {
+    return EINVAL;
+  }
+  // Two sizes of buffer, as the allocator hands a freed block back only to a
+  // request of the same size.
+  let mut room = 2048;
+  if n > 2048 {
+    room = TUN_BUF;
+  }
+  let mut p = try_balloc(room);
+  if blen(p) != room {
+    bfree(p);
+    return ENOMEM;
+  }
+  let ok = tun_gather(&mut k, pid, &mut p, b, n, list);
+  let mut r = EFAULT;
+  if ok {
+    r = tun_put_in(&mut k, t, flags, p, heads, n);
+  }
+  bfree(p);
+  return r;
+}
+
+/// Fetches n bytes, from b or from the buffers of the list there, into p.
+fn tun_gather(k: &mut Kernel, pid: u64, p: &mut Bytes, b: u64, n: u64, list: bool) -> bool
+  requires kok(k) && pid < NPROC && n <= blen(p) && blen(p) <= TUN_BUF
+  ensures kok(k) && blen(p) == old(blen(p))
+{
+  if !list {
+    return tun_fetch(&mut k, pid, &mut p, 0, b, n);
+  }
+  if b > USER_BASE + USER_SIZE {
+    return false;
+  }
+  let l = blen(p);
+  let mut done = 0;
+  let mut i = 0;
+  while i < IOV_MAX && done < n
+    invariant i <= IOV_MAX && done <= n && n <= l && l <= TUN_BUF && blen(p) == l && b <= USER_BASE + USER_SIZE && kok(k)
+  {
+    let base = user_u64(&mut k.spaces, pid, b + 16 * i);
+    let size = user_u64(&mut k.spaces, pid, b + 16 * i + 8);
+    if !base.ok || !size.ok {
+      return false;
+    }
+    let m = smaller(n - done, size.v);
+    if !tun_fetch(&mut k, pid, &mut p, done, base.v, m) {
+      return false;
+    }
+    done = done + m;
+    i = i + 1;
+  }
+  return done == n;
+}
+
+/// Hands the packet p[heads..n] to device t, as its struct virtio_net_hdr
+/// (the end of the headers) asks. Returns n, or -errno.
+fn tun_put_in(k: &mut Kernel, t: u64, flags: u64, p: &Bytes, heads: u64, n: u64) -> u64
+  requires kok(k) && heads < n && n <= blen(p) && blen(p) <= TUN_BUF
+  ensures kok(k)
+{
+  let mut need = false;
+  let mut start = 0;
+  let mut coff = 0;
+  let mut gso = 0;
+  let mut v = 0;
+  if flags / TIFF_NO_PI % 2 == 0 {
+    v = 4;
+  }
+  if flags / TIFF_VNET_HDR % 2 == 1 && v + 10 <= heads {
+    let kind = cast[u64](bget(p, v + 1)) % 128;
+    need = bget(p, v) % 2 == 1;             // VIRTIO_NET_HDR_F_NEEDS_CSUM
+    start = cast[u64](load_le16(p, v + 6));
+    coff = cast[u64](load_le16(p, v + 8));
+    if kind == GSO_TCPV4 {
+      gso = cast[u64](load_le16(p, v + 4));
+    }
+    if kind > GSO_TCPV4 || (kind == GSO_TCPV4 && gso == 0) {
+      return EINVAL;                        // UDP and IPv6 segments
+    }
+  }
+  let e = nic_tun_in(&mut k.nic, t, p, heads, n - heads, TunAsk { need: need, start: start, coff: coff, gso: gso });
+  if e != 0 && e < 4096 {
+    return 18446744073709551615 - (e - 1);  // -e
+  }
+  return n;
+}
+
+/// The %d of the interface name in the first 16 transfer bytes becomes the
+/// first number that makes a name namespace ns does not have (an empty name
+/// is "tun%d"). False if there is none.
+fn tun_name(k: &mut Kernel, ns: u64) -> bool
+  requires kok(k)
+  ensures kok(k)
+{
+  if bget(k.fs.xfer, 0) == 0 {
+    bset(&mut k.fs.xfer, 0, 116);
+    bset(&mut k.fs.xfer, 1, 117);
+    bset(&mut k.fs.xfer, 2, 110);
+    bset(&mut k.fs.xfer, 3, 37);
+    bset(&mut k.fs.xfer, 4, 100);
+    bset(&mut k.fs.xfer, 5, 0);
+  }
+  let mut j = 0;
+  while j < 13 && bget(k.fs.xfer, j) != 37 && bget(k.fs.xfer, j) != 0
+    invariant j <= 13 && kok(k)
+  {
+    j = j + 1;
+  }
+  if bget(k.fs.xfer, j) != 37 {
+    return true;                            // no number asked for
+  }
+  if bget(k.fs.xfer, j + 1) != 100 || bget(k.fs.xfer, j + 2) != 0 {
+    return false;                           // only at the end
+  }
+  let mut d = 0;
+  while d < 100
+    invariant d <= 100 && j <= 13 && kok(k)
+  {
+    if d < 10 {
+      bset(&mut k.fs.xfer, j, cast[u8](48 + d));
+      bset(&mut k.fs.xfer, j + 1, 0);
+    } else {
+      bset(&mut k.fs.xfer, j, cast[u8](48 + d / 10));
+      bset(&mut k.fs.xfer, j + 1, cast[u8](48 + d % 10));
+    }
+    if nic_if_by_name(k.nic, ns, name_w(k.fs.xfer, 0, 16, 0), name_w(k.fs.xfer, 0, 16, 1)) >= IFN {
+      return true;
+    }
+    d = d + 1;
+  }
+  return false;
+}
+
+/// TUNSETIFF: struct ifreq, its flags after the name.
+fn tun_setiff(k: &mut Kernel, pid: u64, fd: u64, arg: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  let h = fd_ofd(k, pid, fd);
+  if h >= OFD_N {
+    return EBADF;
+  }
+  if of_get(k.ofd, h, 3) / 2 != 0 {
+    return EEXIST;                          // attached already
+  }
+  if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, pid, arg, &mut k.fs.xfer, IFREQ_SIZE) != IFREQ_SIZE {
+    return EFAULT;
+  }
+  let fl = cast[u64](load_le16(k.fs.xfer, 16));
+  if fl & (65535 - TIFF_TUN - TIFF_NO_PI - TIFF_ONE_QUEUE - TIFF_VNET_HDR - TIFF_EXCL) != 0 || fl % 2 == 0 {
+    return EINVAL;                          // IFF_TAP, IFF_MULTI_QUEUE, IFF_NAPI, ...
+  }
+  let ns = net_ns(k, pid);
+  let i = nic_if_by_name(k.nic, ns, name_w(k.fs.xfer, 0, 16, 0), name_w(k.fs.xfer, 0, 16, 1));
+  let admin = net_admin(k, pid);
+  if i < IFN {
+    if fl / TIFF_EXCL % 2 == 1 {
+      return EBUSY;
+    }
+    // One kept by TUNSETPERSIST: its owner's, if TUNSETOWNER said who.
+    let own = nic_tun_owner(k.nic, i);
+    if own != 0 && own != id_get(k.procs, pid, F_UID, true) + 1 && !admin {
+      return EPERM;
+    }
+  } else if !admin {
+    return EPERM;
+  } else if !tun_name(&mut k, ns) {
+    return EINVAL;
+  }
+  let w0 = name_w(k.fs.xfer, 0, 16, 0);
+  let w1 = name_w(k.fs.xfer, 0, 16, 1);
+  if w0 == 0 || ns >= NNET {
+    return EINVAL;
+  }
+  let keep = fl - fl / TIFF_EXCL % 2 * TIFF_EXCL;
+  let t = nic_tun_attach(&mut k.nic, ns, w0, w1, keep);
+  if t >= TUNS {
+    let e = t - TUNS;
+    if e >= 1 && e < 4096 {
+      return 18446744073709551615 - (e - 1);   // -e
+    }
+    return EINVAL;
+  }
+  of_set(&mut k.ofd, h, 3, of_get(k.ofd, h, 3) % 2 + 2 * (t + 1));
+  return tun_getiff(&mut k, pid, t, arg, keep);
+}
+
+/// The struct ifreq of device t to user address arg.
+fn tun_getiff(k: &mut Kernel, pid: u64, t: u64, arg: u64, flags: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  let x = nic_tun_word(k.nic, t, TU_IF);
+  if x == 0 || x > IFN {
+    return EBADFD;
+  }
+  lx_fill(&mut k, 0, IFREQ_SIZE);
+  ifr_name(&mut k, x - 1);
+  bset(&mut k.fs.xfer, 16, cast[u8](flags % 256));
+  bset(&mut k.fs.xfer, 17, cast[u8](flags / 256 % 256));
+  return lx_put_out(&mut k, pid, arg, IFREQ_SIZE);
+}
+
+/// The int at user address arg, or NO_RESULT.
+fn tun_int(k: &mut Kernel, pid: u64, arg: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, pid, arg, &mut k.fs.xfer, 4) != 4 {
+    return NO_RESULT;
+  }
+  return rd32(k.fs.xfer, 0);
+}
+
+/// ioctl(2) on /dev/net/tun.
+fn tun_ioctl(k: &mut Kernel, pid: u64, fd: u64, req: u64, arg: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  if req == TUNGETFEATURES {
+    xfer_u64(&mut k.fs.xfer, 0, TIFF_TUN + TIFF_NO_PI + TIFF_ONE_QUEUE + TIFF_VNET_HDR);
+    return lx_put_out(&mut k, pid, arg, 4);
+  }
+  if req == TUNSETIFF {
+    return tun_setiff(&mut k, pid, fd, arg);
+  }
+  let t = tun_fd(k, pid, fd);
+  if t >= TUNS || nic_tun_word(k.nic, t, TU_IF) == 0 {
+    return EBADFD;
+  }
+  if req == TUNGETIFF {
+    let mut fl = nic_tun_word(k.nic, t, TU_FLAGS);
+    if nic_tun_word(k.nic, t, TU_PERSIST) != 0 && fl / TIFF_PERSIST % 2 == 0 && fl < 65536 {
+      fl = fl + TIFF_PERSIST;
+    }
+    return tun_getiff(&mut k, pid, t, arg, fl);
+  }
+  if req == TUNSETPERSIST {
+    if arg == 0 {
+      nic_tun_set(&mut k.nic, t, TU_PERSIST, 0);
+    } else {
+      nic_tun_set(&mut k.nic, t, TU_PERSIST, 1);
+    }
+    return 0;
+  }
+  if req == TUNSETOWNER {
+    nic_tun_set(&mut k.nic, t, TU_OWNER, arg % 4294967296 + 1);
+    return 0;
+  }
+  if req == TUNSETOFFLOAD {
+    if arg > TUN_OFFLOADS {
+      return EINVAL;
+    }
+    return 0;                               // what is read is whole either way
+  }
+  if req == TUNSETNOCSUM || req == TUNSETDEBUG || req == TUNSETSNDBUF {
+    return 0;                               // nothing to set
+  }
+  if req == TUNGETSNDBUF {
+    xfer_u64(&mut k.fs.xfer, 0, 0x7FFFFFFF);
+    return lx_put_out(&mut k, pid, arg, 4);
+  }
+  if req == TUNGETVNETHDRSZ {
+    let mut v = 10;
+    if nic_tun_word(k.nic, t, TU_VNET) == 12 {
+      v = 12;
+    }
+    xfer_u64(&mut k.fs.xfer, 0, v);
+    return lx_put_out(&mut k, pid, arg, 4);
+  }
+  if req == TUNSETVNETHDRSZ {
+    let v = tun_int(&mut k, pid, arg);
+    if v == NO_RESULT {
+      return EFAULT;
+    }
+    if v != 10 && v != 12 {
+      return EINVAL;
+    }
+    nic_tun_set(&mut k.nic, t, TU_VNET, v);
+    return 0;
+  }
+  return EINVAL;
+}

@@ -162,6 +162,8 @@ the real programs, and `script` (util-linux, only for `compat-host`).
 - `go.txt`: the Go toolchain of the official `golang` image (`GO_IMAGE`), from
   a seventh disk (`godisk.py`), entered with `chroot`: Go programs are
   static, so the root holds only `/usr/local/go`. x86-64 only.
+  Its last case runs Tailscale: a tailnet of two nodes inside the guest, one
+  on a TUN device, with a control server of its own (`tailscale/`).
 - `ssh.txt`: Dropbear in the guest, with the host's Dropbear client logging
   in over QEMU's port forward. `alpine_tty.txt`: programs driven by
   keystrokes inside the Alpine root (tmux, Neovim, editing and building C).
