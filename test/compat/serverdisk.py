@@ -171,6 +171,9 @@ PACKAGES = (
      "6ea94c8a822551187cef0085073910eeae0a7525cfec4415171942c7019c68af"),
 )
 
+from ubuntu_arm64 import for_arch
+PACKAGES, MIRRORS = for_arch(PACKAGES, MIRRORS)   # COMPAT_ARCH=aarch64: the arm64 builds
+
 
 def sha256(path):
     h = hashlib.sha256()
@@ -225,6 +228,10 @@ def main():
     for link, to in (("lib", "usr/lib"), ("lib64", "usr/lib64"), ("bin", "usr/bin"), ("sbin", "usr/sbin")):
         if not os.path.lexists(f"{work}/root/{link}"):
             os.symlink(to, f"{work}/root/{link}")
+    # arm64: the program interpreter is /lib/ld-linux-aarch64.so.1, and /lib is a
+    # real directory there (systemd's files), so the link is made by hand.
+    if os.environ.get("COMPAT_ARCH") == "aarch64" and not os.path.lexists(f"{work}/root/lib/ld-linux-aarch64.so.1"):
+        os.symlink("../usr/lib/ld-linux-aarch64.so.1", f"{work}/root/lib/ld-linux-aarch64.so.1")
     for d in ("dev", "proc", "tmp", "etc", "var/log/nginx", "var/lib/nginx", "run"):
         os.makedirs(f"{work}/root/{d}", exist_ok=True)
     root = work + "/root.tar"
