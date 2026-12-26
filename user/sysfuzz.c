@@ -1251,7 +1251,16 @@ u64 elf_main(u64 *sp) {
             for (int k = 0; k < (nat ? 3 : 6); k++) { say(" "); say_hex(a[k]); }
             say("\n");
         }
-        if (nat) native(n, a[0], a[1], a[2]);
+        if (nat) {
+            u64 r = native(n, a[0], a[1], a[2]);
+            /* A native socket (41: UDP; 48 to 50: TCP) is nobody's and stays
+             * when its maker ends, and only root may close it: a few calls
+             * on it, and it goes before a later call gives root up. */
+            if ((n == 41 || (n >= 48 && n <= 50)) && r < 4096) {
+                for (int k = 0; k < 3; k++) native(n == 41 ? 42 + pick(4) : 51 + pick(5), r, a[1], a[2]);
+                native(n == 41 ? 46 : 53, r, 0, 0);
+            }
+        }
         else if (n == 59 || n == 322) {
             u64 c = lx_fork_then(n, a[0], a[1], a[2], a[3], a[4]);
             /* The program ends at once, unless what it inherited makes it
