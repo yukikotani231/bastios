@@ -159,9 +159,14 @@ fn fn_forget(k: &mut Kernel, pid: u64, from: u64, to: u64)
     invariant i <= FN_N && kok(k) && pid < NPROC && from <= to && to <= WPAGES
   {
     let first1 = wget(k.maps, fn_at(pid, i, 0));
-    let pages = wget(k.maps, fn_at(pid, i, 1));
-    let w = wget(k.maps, fn_at(pid, i, 2));
-    let off = wget(k.maps, fn_at(pid, i, 3));
+    let mut pages = 0;
+    let mut w = 0;
+    let mut off = 0;
+    if first1 != 0 {                      // most records are free, and every munmap comes here
+      pages = wget(k.maps, fn_at(pid, i, 1));
+      w = wget(k.maps, fn_at(pid, i, 2));
+      off = wget(k.maps, fn_at(pid, i, 3));
+    }
     if first1 != 0 && first1 - 1 <= WPAGES && pages <= WPAGES - (first1 - 1) && off <= 0xFFFFFFFFFFFF {
       let first = first1 - 1;
       let end = first + pages;

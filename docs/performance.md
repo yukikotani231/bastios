@@ -248,6 +248,39 @@ instructions on both. Where BastiOS is behind:
   directory block it added; it now adds up to 64 blocks with one write, a
   flush and one sector write that names them. TCG, one processor: `git`
   0.58 s to 0.51 s, `untar` 0.37 s to 0.30 s.
+- What was left of `untar` under KVM was waiting for reads. A read went to
+  the end of the disk's one queue, behind every write and flush of the batch
+  before it, and the file being read was fetched only once the reader had
+  run out of it, 33 blocks as two commands. Reads now have a queue of their
+  own that goes first, and a file read in a row is fetched ahead: 85 read
+  commands instead of 144, while the writes go on.
+- `apk` unpacks each file under a temporary name and renames them all at the
+  end. A rename committed the batch first if any name had been freed since
+  the last commit, the renames before it included, so that a power cut could
+  not leave two files under one name. Renames to names of their own now share
+  a commit. A removal still orders whatever is made or renamed after it, a
+  rename over a file still comes after everything before it, and taking a
+  name a rename gave up commits first. And `git`, which makes a directory for
+  each object, had a commit for each, because the slot of a removed link was
+  still noted as following another directory. Installing `git` and running it
+  makes 51 commits instead of 266, and 86 flushes instead of 327.
+- Counting the instructions of about a hundred system calls one by one
+  (`-icount`, one processor) showed calls that walked a whole table whatever
+  was in it: `link` and `unlink` on tmpfs took 450,000 instructions (18,000
+  now), and with 512 MiB of memory `statfs` 769,000 (7,000), `sysinfo`
+  773,000 (4,000) and `/proc/meminfo` 785,000 (19,000); `getrusage` 125,000
+  (41,000) and a `futex` wake 75,000 (3,200).
+  The tables now keep what the walk was for: tmpfs a link count and the last
+  link of each file, the pool its number of free pages (checked against the
+  bitmap when the kernel powers off), the disk the last link it found, and
+  the process table where its used rows end. A lookup of a name on the disk
+  begins with the directory the last one ended in, and a file made and
+  removed again and again under one name reuses its cell in the name index
+  instead of making the chain longer each time. Listing a directory of the
+  disk passes over the blocks of entries that hold none of its names.
+- `open` and `stat` walked the mount table to its end although it is mostly
+  empty, copied the path to follow links that were not there, and looked the
+  name up twice. They now look once when the name exists and is no link.
 
 ### Over a network card
 
@@ -541,8 +574,8 @@ machine, because they come from algorithms, not from emulation.
 3. **`stat`, `open` (3 to 8x).** Partly (2). `stat` also counted hard
    links by scanning all 1024 directory slots of the disk. It now scans
    only the slots the directory holds, which made `stat@disk` 4.9 times
-   faster (351 to 72 us, measured on e7b211b). On tmpfs, `ram_links` still scans all 128
-   nodes.
+   faster (351 to 72 us, measured on e7b211b). Both file systems now keep
+   what they need to answer without a scan.
 4. **TCP bulk (1.8x now, 14x before).** Each connection had 4 KiB buffers and no
    window scaling, loopback held eight frames, and a `read` or `write`
    moved at most 4 KiB. Connections now have 256 KiB rings of pages taken

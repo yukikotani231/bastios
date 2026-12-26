@@ -68,8 +68,9 @@ fn lk_waiter(k: &Kernel, g: u64) -> u64
   ensures result <= NPROC
 {
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC
   {
     let st = state(k.procs, p);
     if st != FREE && st != ZOMBIE && tgid(k.procs, p) == g && lk_wait_get(k.locks, p, 0) != 0

@@ -1143,7 +1143,11 @@ fn lx_open(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, flags: u64, mode: u6
     }
   }
   let link = flags & LO_PATH != 0 && flags & LO_NOFOLLOW != 0 && n <= XFER && proc_fd(k.procs, k.fs.xfer, n) != NO_RESULT;
-  let r = lx_open_n(&mut k, pid, n, flags, mode);
+  let mut f0 = NO_FILE;
+  if pf == 0 && flags & LO_CREAT == 0 {
+    f0 = found_f(k);                        // (O_CREAT may make files on the way: mq_fs_creat)
+  }
+  let r = lx_open_f(&mut k, pid, n, flags, mode, f0);
   if link && r < LXNFD {
     // Linux hands back the link itself; this follows it, and the description
     // remembers that it is no more than a handle (magic_target).
@@ -1158,6 +1162,15 @@ fn lx_open(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, flags: u64, mode: u6
 /// open of the path in the first n bytes of the transfer buffer.
 fn lx_open_n(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64) -> u64
   requires kok(k) && pid < NPROC && n <= FNAME_MAX
+  ensures kok(k)
+{
+  return lx_open_f(&mut k, pid, n, flags, mode, NO_FILE);
+}
+
+/// lx_open_n, for a caller that may have looked the name up already: f0 is
+/// the file it names, or NO_FILE if the caller cannot tell.
+fn lx_open_f(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64, f0: u64) -> u64
+  requires kok(k) && pid < NPROC && n <= FNAME_MAX && (f0 < HFILES || f0 == NO_FILE)
   ensures kok(k)
 {
   if n <= XFER {
@@ -1209,7 +1222,10 @@ fn lx_open_n(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64) -> u64
   }
   // Permissions (src/lxperm.bastio): on the file, for what the flags
   // ask; on its directory, for a new name.
-  let fh0 = vfs_lookup(&mut k.fs, n);
+  let mut fh0 = f0;
+  if f0 == NO_FILE {
+    fh0 = vfs_lookup(&mut k.fs, n);
+  }
   let kept = kept_meta_f(&mut k, n, fh0);
   if kept && flags & LO_NOATIME != 0 {
     let nm = meta_keep(&mut k, n, n);
@@ -2318,8 +2334,9 @@ fn wake_writers(procs: &mut Buf)
   ensures ptab_ok(procs)
 {
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && ptab_ok(procs)
+  let pe = procs_end(procs);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && ptab_ok(procs)
   {
     if state(procs, p) == CONWAIT {
       pset(&mut procs, p, F_STATE, READY);

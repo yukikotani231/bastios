@@ -1,0 +1,29 @@
+// Comparing spans of bytes, for the name lookups of the file systems.
+
+import "core/endian.bastio";
+
+/// Are a[i..i + n] and b[j..j + n] the same? What core/bytes.bastio's
+/// bytes_span_eq computes, eight bytes at a time and without its proof that
+/// it does: callers that need only memory safety use this one.
+fn span_same(a: &Bytes, i: u64, b: &Bytes, j: u64, n: u64) -> bool
+  requires i + n <= blen(a) && j + n <= blen(b)
+{
+  let mut q = 0;
+  while q + 8 <= n
+    invariant q <= n && i + n <= blen(a) && j + n <= blen(b)
+  {
+    if load_le64(a, i + q) != load_le64(b, j + q) {
+      return false;
+    }
+    q = q + 8;
+  }
+  while q < n
+    invariant q <= n && i + n <= blen(a) && j + n <= blen(b)
+  {
+    if bget(a, i + q) != bget(b, j + q) {
+      return false;
+    }
+    q = q + 1;
+  }
+  return true;
+}

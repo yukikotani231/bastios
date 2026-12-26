@@ -44,6 +44,7 @@ fn take_low_page(m: &mut Mem, i: u64) -> Frame
   ensures forall j: u64 :: j != i ==> get(m.bm, j) == old(get(m.bm, j))
 {
   m.bm = set(m.bm, i, 0);
+  m.nfree = one_less(m.nfree);
   return pool_take(&mut m.pool, i);
 }
 

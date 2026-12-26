@@ -1219,8 +1219,9 @@ fn sem_waiters(k: &Kernel, c: u64) -> u64
 {
   let mut cnt = 0;
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && cnt <= p
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && cnt <= p
   {
     let call = pget(k.procs, p, F_REGS + R_LXNR);
     if state(k.procs, p) != FREE && pget(k.procs, p, F_RESTART) != 0 && (call == LX_SEMOP || call == LX_SEMTIMEDOP) && pget(k.procs, p, F_IPCW) == c {
@@ -1433,8 +1434,9 @@ fn shm_nattch(k: &Kernel, slot: u64) -> u64
 {
   let mut c = 0;
   let mut p = 0;
-  while p < NPROC
-    invariant p <= NPROC && c <= p * SA_N && kok(k)
+  let pe = pid_end(k);
+  while p < pe
+    invariant p <= pe && pe <= NPROC && c <= p * SA_N && kok(k)
   {
     let mut a = 0;
     while a < SA_N

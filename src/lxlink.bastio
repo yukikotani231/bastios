@@ -87,6 +87,30 @@ fn lex_norm(src: &Bytes, sl: u64, dst: &mut Bytes, floor: u64) -> u64
   return o;
 }
 
+/// The handle k.found holds, or NO_FILE for none.
+fn found_f(k: &Kernel) -> u64
+  requires kok(k)
+  ensures result < HFILES || result == NO_FILE
+{
+  if k.found == 0 || k.found > HFILES {
+    return NO_FILE;
+  }
+  return k.found - 1;
+}
+
+/// What lx_follow does last, for a path of the file layer that no mount
+/// covers and that is its own logical name: ns_tr, ns_keep and cg_view.
+fn follow_end(k: &mut Kernel, pid: u64, n: u64) -> u64
+  requires kok(k) && pid < NPROC && n <= FNAME_MAX
+  ensures kok(k)
+  ensures result == NO_RESULT || result <= FNAME_MAX
+{
+  k.mns = set(k.mns, MNS_LRO, 0);
+  bytes_copy_span(&mut k.mstr, 0, k.fs.xfer, 0, n);
+  k.mns = set(k.mns, MNS_LPLEN, n);
+  return cg_view(&mut k, n, pid);           // the cgroup tree from the namespace's root (src/lxcgroup.bastio)
+}
+
 /// Follows the symbolic links in the normalized path in xfer[..n] (the
 /// last component's too when `last`), leaving the result there. Returns
 /// its length, or NO_RESULT (and k.perr) for a loop, a broken link, a
@@ -100,9 +124,42 @@ fn lx_follow(k: &mut Kernel, pid: u64, n: u64, last: bool, floor: u64) -> u64
   ensures kok(k)
   ensures result == NO_RESULT || result <= FNAME_MAX
 {
+  k.found = 0;
   if n > FNAME_MAX {
     k.perr = ENAMETOOLONG;
     return NO_RESULT;
+  }
+  // A name that exists and is not a link has only directories above it (a
+  // file is created through its parent, which this very function resolves;
+  // a directory or a link is not replaced while it has entries). So when no
+  // mount covers the path, and the whole name is a file in the file layer,
+  // the walk down its components would find directories and no link and
+  // end with the name it began with: it is skipped.
+  if last && n > 0 && !xfer_is(k.fs.xfer, 0, 5, "proc/") && ns_find(k, ns_of(k, pid), k.fs.xfer, n) >= MT_N {
+    let f = vfs_lookup(&mut k.fs, n);
+    if f != NO_FILE && !vfs_is_link(&mut k.fs, f) {
+      let cv = follow_end(&mut k, pid, n);
+      if cv == n {                          // (a longer name otherwise: not f's)
+        k.found = f + 1;
+      }
+      return cv;
+    }
+    if f == NO_FILE {
+      // Nor is there anything to follow on the way to a name that does not
+      // exist in a directory that does.
+      let mut t = n;
+      while t > 0 && bget(k.fs.xfer, t - 1) != 47
+        invariant t <= n && n <= FNAME_MAX && kok(k)
+      {
+        t = t - 1;
+      }
+      if t > 1 {
+        let pf = vfs_lookup(&mut k.fs, t - 1);
+        if pf != NO_FILE && vfs_is_dir(&mut k.fs, pf) {
+          return follow_end(&mut k, pid, n);
+        }
+      }
+    }
   }
   let mut p = k.lexb;                        // borrowed, not allocated: see Kernel.lexb
   k.lexb = balloc(0);
@@ -117,21 +174,6 @@ fn lx_follow(k: &mut Kernel, pid: u64, n: u64, last: bool, floor: u64) -> u64
   let mut e = 0;                            // where the component being looked at starts
   let mut hops = 0;
   let mut bad = false;
-  // A name that exists and is not a link has only directories above it (a
-  // file is created through its parent, which this very function resolves;
-  // a directory or a link is not replaced while it has entries). So when no
-  // mount covers the path, and the whole name is a file in the file layer,
-  // the walk down its components would find directories and no link and
-  // end here: the lookups above the last component are skipped.
-  if last && pl > 0 && ns_find(k, ns, p, pl) >= MT_N {
-    let tl = ns_tr(&mut k, ns, p, pl);
-    if tl != NO_RESULT && magic_link(&mut k, pid, tl) == NO_RESULT {
-      let f = vfs_lookup(&mut k.fs, tl);
-      if f != NO_FILE && !vfs_is_link(&mut k.fs, f) {
-        e = pl;
-      }
-    }
-  }
   while e < pl && !bad
     invariant e <= pl && pl <= FNAME_MAX && blen(p) == PATH_OUT && (blen(q) == SPLICE || blen(q) == 1) && kok(k)
   {

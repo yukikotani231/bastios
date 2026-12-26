@@ -6,14 +6,21 @@
 // running), or dirty (it holds data a queued or running write will put on
 // the disk). Reading and dirty slots are pinned: they cannot be evicted.
 //
-// The queue runs its operations in order, one device command at a time:
-// reads, writes, flushes (a barrier: everything before it is on the
-// medium when it finishes), and two that need no device: freeing a block
+// The device runs one command at a time. Writes, flushes (a barrier:
+// everything before it is on the medium when it finishes) and two
+// operations that need no device run in the order they were queued:
+// freeing a block
 // (handed back to the file system, which owns the free map) and the end
 // of a transaction (`done` becomes its number). A write call queues its
 // blocks, a flush, its directory block, a flush, its frees and its end,
 // so its directory entry is on the disk only after every block it points
 // at, and the blocks it replaced are reused only after that.
+//
+// Reads have a queue of their own and go first: somebody waits for a read,
+// and nobody waits for most writes. A read cannot miss a write queued
+// before it, because the block's slot answers lookups from the moment the
+// write is queued and no read of it is made. DQ_READS reads in a row, and
+// the oldest write or flush gets its turn.
 //
 // dq_pump moves the queue along without waiting; it is called whenever the
 // kernel polls devices, and by an idle processor while the queue is not
@@ -32,6 +39,9 @@ const NH: u64 = 4096;                 // hash buckets over the block numbers the
 const PLO_MAX: u64 = 1099511627776;   // 2^40: the most sectors before a file system's first (a partition's start)
 const NQ: u64 = 4096;                 // queued operations (a 32 MiB write is all queued before the first is on the disk)
 const QW: u64 = 3;                    // words per operation: kind, slot, block
+const NR: u64 = 1024;                 // queued reads
+const RW: u64 = 2;                    // words per read: slot, block
+const DQ_READS: u64 = 8;              // read commands in a row while a write waits
 const DQ_NONE: u64 = 18446744073709551615;
 const NOTAG: u64 = 18446744073709551615;   // a slot no lookup finds (a directory snapshot)
 const DQ_SPINS: u64 = 3200000000;     // dq_drain's patience (each poll a few dozen instructions: minutes of a slow disk; see VQ_WAIT_SPINS)
@@ -65,7 +75,11 @@ struct DiskQ {
   q: Buf,               // NQ operations, a ring
   r: Ring,              // the queue's head (the oldest operation) and count
                         // (operations queued, the one running included)
+  rq: Buf,              // NR reads, a ring
+  rr: Ring,             // its head and count (the running ones included)
+  turn: u64,            // read commands sent since the last one of `q`
   running: bool,        // the head operation is on the device
+  onr: bool,            // and it is the head of `rq`, not of `q`
   batch: u64,           // and with it the next batch - 1 reads or writes, of the blocks after its (blk_begin_n)
   since: u64,           // the tick it started
   hand: u64,            // the eviction clock's hand
@@ -87,7 +101,7 @@ spec fn dq_ok(q: &DiskQ) -> bool {
   q.nc >= NC_MIN && q.nc <= NC
   && blen(q.cache) == q.nc * CBLOCK && len(q.tag) == q.nc && len(q.st) == q.nc && len(q.q) == NQ * QW
   && len(q.hh) == NH && len(q.hn) == q.nc && len(q.hk) == q.nc
-  && ring_ok(q.r) && q.r.cap == NQ && q.hand < q.nc && q.batch >= 1 && q.batch <= VIO_BATCH && q.plo <= PLO_MAX
+  && ring_ok(q.r) && q.r.cap == NQ && len(q.rq) == NR * RW && ring_ok(q.rr) && q.rr.cap == NR && q.turn <= DQ_READS && q.hand < q.nc && q.batch >= 1 && q.batch <= VIO_BATCH && q.plo <= PLO_MAX
 }
 
 /// How many cache slots a machine with `pages` pages of memory gets: a
@@ -111,7 +125,7 @@ fn dq_new(nc: u64) -> DiskQ
   ensures dq_ok(result)
 {
   let mut q = DiskQ { nc: nc, cache: balloc(nc * CBLOCK), tag: alloc(nc), st: alloc(nc), hh: alloc(NH), hn: alloc(nc), hk: alloc(nc), q: alloc(NQ * QW),
-    r: ring_new(NQ), running: false, batch: 1, since: 0, hand: 0, next: 1, done: 0, moved: 0, dead: false, rd_blk: 0, rd_cmd: 0, rd_tk: 0, wr_blk: 0, wr_cmd: 0, wr_tk: 0,
+    r: ring_new(NQ), rq: alloc(NR * RW), rr: ring_new(NR), turn: 0, running: false, onr: false, batch: 1, since: 0, hand: 0, next: 1, done: 0, moved: 0, dead: false, rd_blk: 0, rd_cmd: 0, rd_tk: 0, wr_blk: 0, wr_cmd: 0, wr_tk: 0,
     fl_cmd: 0, fl_tk: 0, w_wakes: 0, w_tk: 0, w_last: 0, good: 0, plo: 0 };
   let mut i = 0;
   while i < nc
@@ -134,11 +148,12 @@ fn dq_free(q: DiskQ)
   free(q.hn);
   free(q.hk);
   free(q.q);
+  free(q.rq);
 }
 
 /// Has every queued operation finished?
 fn dq_idle(q: &DiskQ) -> bool {
-  return q.r.n == 0;
+  return q.r.n == 0 && q.rr.n == 0;
 }
 
 /// The disk failed: nothing more is sent to it. Transactions up to
@@ -355,7 +370,7 @@ fn dq_want(q: &mut DiskQ, b: u64) -> u64
   if dq_reading(q, b) {
     return q.nc;
   }
-  if q.r.n >= NQ {
+  if q.rr.n >= NR {
     return DQ_NONE;
   }
   let s = dq_slot(&mut q);
@@ -365,7 +380,9 @@ fn dq_want(q: &mut DiskQ, b: u64) -> u64
   q.tag = set(q.tag, s, b);
   dq_link(&mut q, s, b);
   q.st = set(q.st, s, CS_READING);
-  dq_push(&mut q, Q_READ, s, b);
+  let at = ring_push(&mut q.rr) * RW;
+  q.rq = set(q.rq, at, s);
+  q.rq = set(q.rq, at + 1, b);
   return q.nc;
 }
 
@@ -518,15 +535,24 @@ fn dq_count(q: &mut DiskQ, kind: u64, blocks: u64, since: u64, now: u64)
   }
 }
 
+/// No command runs any more; sleepers look again.
+fn dq_ran(q: &mut DiskQ)
+  requires dq_ok(q)
+  ensures dq_ok(q) && q.r.n == old(q.r.n) && q.rr.n == old(q.rr.n)
+{
+  q.running = false;
+  q.onr = false;
+  q.batch = 1;
+  q.moved = (q.moved % 0x4000000000000000) + 1;
+}
+
 /// Drops the head operation.
 fn dq_pop(q: &mut DiskQ)
   requires dq_ok(q) && q.r.n > 0
   ensures dq_ok(q)
 {
   ring_pop_n(&mut q.r, 1);
-  q.running = false;
-  q.batch = 1;
-  q.moved = (q.moved % 0x4000000000000000) + 1;
+  dq_ran(&mut q);
 }
 
 /// What a finished slot becomes: valid if a lookup can find it, else free.
@@ -541,12 +567,124 @@ fn dq_settle(q: &mut DiskQ, s: u64)
   }
 }
 
+/// A read of slot s failed: whoever waits for its block asks again.
+fn dq_unread(q: &mut DiskQ, s: u64)
+  requires dq_ok(q) && s < q.nc
+  ensures dq_ok(q) && q.rr.n == old(q.rr.n)
+{
+  q.st = set(q.st, s, CS_FREE);
+  q.tag = set(q.tag, s, NOTAG);
+}
+
+/// Did the running command finish? BIO_OK or an error (the disk is dead
+/// then), or BIO_RUNNING.
+fn dq_ended(q: &mut DiskQ, dev: &mut Blk, kind: u64, now: u64) -> u64
+  requires dq_ok(q) && blk_ok(dev)
+  ensures dq_ok(q) && blk_ok(dev) && q.r.n == old(q.r.n) && q.rr.n == old(q.rr.n)
+{
+  let r = blk_poll(&mut dev);
+  if r == BIO_RUNNING && !(now > q.since && now - q.since > DQ_TICKS) {
+    return BIO_RUNNING;
+  }
+  if r == BIO_OK {
+    dq_count(&mut q, kind, q.batch, q.since, now);
+    return BIO_OK;
+  }
+  // It failed, or never finished: give it up. In the second case the driver
+  // still counts it as running, so the device is given no more commands.
+  dq_kill(&mut q);
+  return BIO_FAILED;
+}
+
+/// dq_pump for the reads: ends the running one, or starts the next.
+fn dq_pump_read(q: &mut DiskQ, dev: &mut Blk, now: u64) -> u64
+  requires dq_ok(q) && blk_ok(dev) && q.rr.n > 0
+  ensures dq_ok(q) && blk_ok(dev)
+{
+  if q.running {
+    let r = dq_ended(&mut q, &mut dev, Q_READ, now);
+    if r == BIO_RUNNING {
+      return DQ_IDLE;
+    }
+    // The blocks of a batch (blk_begin_n) go to the slots of the reads it
+    // took: the head and those after it.
+    let n = q.batch;
+    let mut j = 0;
+    while j < n && q.rr.n > 0
+      invariant dq_ok(q) && blk_ok(dev) && n <= VIO_BATCH
+    {
+      let s = get(q.rq, ring_pop(&mut q.rr) * RW);
+      if s < q.nc {
+        if r != BIO_OK {
+          dq_unread(&mut q, s);
+        } else {
+          if n > 1 {
+            blk_fetch_n(&mut dev, j, &mut q.cache, s * CBLOCK);
+          } else {
+            blk_fetch(&mut dev, &mut q.cache, s * CBLOCK);
+          }
+          dq_settle(&mut q, s);
+        }
+      }
+      j = j + 1;
+    }
+    dq_ran(&mut q);
+    return DQ_MOVED;
+  }
+  let s = get(q.rq, q.rr.h * RW);
+  let b = get(q.rq, q.rr.h * RW + 1);
+  if q.dead || s >= q.nc || b >= 0x100000000000 {
+    if s < q.nc {
+      dq_unread(&mut q, s);
+    }
+    dq_kill(&mut q);
+    ring_pop_n(&mut q.rr, 1);
+    dq_ran(&mut q);
+    return DQ_MOVED;
+  }
+  // The reads queued after it of the blocks that follow b (read_ahead
+  // queues them so) go along in one request where the device can.
+  let mut want = 1;
+  let mut more = true;
+  while more && want < VIO_BATCH && want < q.rr.n
+    invariant want >= 1 && want <= VIO_BATCH && dq_ok(q)
+  {
+    let a2 = ((q.rr.h + want) % NR) * RW;
+    if get(q.rq, a2) < q.nc && get(q.rq, a2 + 1) == b + want {
+      want = want + 1;
+    } else {
+      more = false;
+    }
+  }
+  let n = blk_room(dev, q.plo + b * 8, want);
+  if n > 1 && blk_begin_n(&mut dev, q.plo + b * 8, n, false) {
+    q.batch = n;
+  } else if !blk_begin(&mut dev, BIO_READ, q.plo + b * 8, &mut q.cache, s * CBLOCK) {
+    dq_kill(&mut q);
+    return DQ_MOVED;                  // dropped on the next call
+  }
+  q.running = true;
+  q.onr = true;
+  q.since = now;
+  if q.turn < DQ_READS {
+    q.turn = q.turn + 1;
+  }
+  return DQ_MOVED;
+}
+
 /// Moves the queue along without waiting for the device. `now` is the
 /// tick count, to notice a command that never finishes.
 fn dq_pump(q: &mut DiskQ, dev: &mut Blk, now: u64) -> u64
   requires dq_ok(q) && blk_ok(dev)
   ensures dq_ok(q) && blk_ok(dev)
 {
+  let mut reads = q.onr;
+  if !q.running {
+    reads = q.r.n == 0 || q.turn < DQ_READS;
+  }
+  if reads && q.rr.n > 0 {
+    return dq_pump_read(&mut q, &mut dev, now);
+  }
   if q.r.n == 0 {
     return DQ_IDLE;
   }
@@ -555,59 +693,23 @@ fn dq_pump(q: &mut DiskQ, dev: &mut Blk, now: u64) -> u64
   let s = get(q.q, at + 1);
   let b = get(q.q, at + 2);
   if q.running {
-    let r = blk_poll(&mut dev);
-    if r == BIO_RUNNING {
-      if !(now > q.since && now - q.since > DQ_TICKS) {
-        return DQ_IDLE;
+    if dq_ended(&mut q, &mut dev, kind, now) == BIO_RUNNING {
+      return DQ_IDLE;
+    }
+    // The writes a batch took are the head and those after it.
+    let n = q.batch;
+    let mut j = 0;
+    while j < n && q.r.n > 0
+      invariant dq_ok(q) && blk_ok(dev)
+    {
+      let a2 = q.r.h * QW;
+      let s2 = get(q.q, a2 + 1);
+      if s2 < q.nc && get(q.q, a2) == Q_WRITE {
+        dq_settle(&mut q, s2);
       }
-      // It never finished: give it up. The driver still counts it as
-      // running, so the device is given no more commands.
+      dq_pop(&mut q);
+      j = j + 1;
     }
-    if r != BIO_OK {
-      dq_kill(&mut q);
-    }
-    if r == BIO_OK {
-      dq_count(&mut q, kind, q.batch, q.since, now);
-    }
-    if q.batch > 1 {
-      // A batched read (blk_begin_n): its blocks go to the slots of the
-      // reads it took, which are the head and the operations after it. A
-      // batched write only settles the slots it took.
-      let n = q.batch;
-      let mut j = 0;
-      while j < n && q.r.n > 0
-        invariant dq_ok(q) && blk_ok(dev)
-      {
-        let a2 = q.r.h * QW;
-        let s2 = get(q.q, a2 + 1);
-        if s2 < q.nc && get(q.q, a2) == Q_WRITE {
-          dq_settle(&mut q, s2);
-        } else if s2 < q.nc && get(q.q, a2) == Q_READ {
-          if r == BIO_OK {
-            blk_fetch_n(&mut dev, j, &mut q.cache, s2 * CBLOCK);
-            dq_settle(&mut q, s2);
-          } else {
-            q.st = set(q.st, s2, CS_FREE);
-            q.tag = set(q.tag, s2, NOTAG);
-          }
-        }
-        dq_pop(&mut q);
-        j = j + 1;
-      }
-      return DQ_MOVED;
-    }
-    if s < q.nc {
-      if kind == Q_READ && r == BIO_OK {
-        blk_fetch(&mut dev, &mut q.cache, s * CBLOCK);
-        dq_settle(&mut q, s);
-      } else if kind == Q_READ {
-        q.st = set(q.st, s, CS_FREE);
-        q.tag = set(q.tag, s, NOTAG);
-      } else if kind == Q_WRITE {
-        dq_settle(&mut q, s);
-      }
-    }
-    dq_pop(&mut q);
     return DQ_MOVED;
   }
   if kind == Q_FREE {
@@ -622,12 +724,9 @@ fn dq_pump(q: &mut DiskQ, dev: &mut Blk, now: u64) -> u64
     dq_pop(&mut q);
     return DQ_MOVED;
   }
-  // A device command. On a dead disk it is dropped (a read's slot freed).
+  // A device command. On a dead disk it is dropped.
   if q.dead || s >= q.nc || b >= 0x100000000000 {
-    if s < q.nc && kind == Q_READ {
-      q.st = set(q.st, s, CS_FREE);
-      q.tag = set(q.tag, s, NOTAG);
-    } else if s < q.nc && kind == Q_WRITE {
+    if s < q.nc && kind == Q_WRITE {
       dq_settle(&mut q, s);
     }
     dq_kill(&mut q);
@@ -635,36 +734,12 @@ fn dq_pump(q: &mut DiskQ, dev: &mut Blk, now: u64) -> u64
     return DQ_MOVED;
   }
   let mut op = BIO_FLUSH;
-  if kind == Q_READ {
-    op = BIO_READ;
-  } else if kind == Q_WRITE {
+  if kind == Q_WRITE {
     op = BIO_WRITE;
   }
-  if kind == Q_READ {
-    // The reads queued after it of the blocks that follow b (read_ahead
-    // queues them so) go along in one request where the device can.
-    let mut want = 1;
-    let mut more = true;
-    while more && want < VIO_BATCH && want < q.r.n
-      invariant want >= 1 && want <= VIO_BATCH && dq_ok(q)
-    {
-      let a2 = ((q.r.h + want) % NQ) * QW;
-      if get(q.q, a2) == Q_READ && get(q.q, a2 + 1) < q.nc && get(q.q, a2 + 2) == b + want {
-        want = want + 1;
-      } else {
-        more = false;
-      }
-    }
-    let n = blk_room(dev, q.plo + b * 8, want);
-    if n > 1 && blk_begin_n(&mut dev, q.plo + b * 8, n, false) {
-      q.running = true;
-      q.batch = n;
-      q.since = now;
-      return DQ_MOVED;
-    }
-  }
+  q.turn = 0;
   if kind == Q_WRITE {
-    // Likewise the writes queued after it of the blocks that follow b: one
+    // As for reads, the writes queued after it of the blocks that follow b: one
     // request takes them (each wait for the host costs a trip through its
     // I/O thread, so a file written in a row is written in few). No
     // barrier lies between them, so their order does not matter.

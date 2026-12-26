@@ -644,7 +644,7 @@ fn swap_out_space(k: &mut Kernel, g: u64, r: u64, from: u64, want: u64, stop: &m
                   invariant lp <= WSEG_PAGES && done <= want && seen <= SW_SCAN && kok(k) && pt_level(l3) == 3 && pt_leases(l3) == 0
                   invariant pt_level(mt) == 1 && pt_leases(mt) == 0 && g < NPROC && base == sg * WSEG_PAGES && sg < WNSEG
                 {
-                  let q = w_next(&mut l3, lp);
+                  let q = w_next(&mut l3, lp, WSEG_PAGES);
                   if q >= WSEG_PAGES {
                     lp = WSEG_PAGES;
                   } else {

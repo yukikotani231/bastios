@@ -484,8 +484,9 @@ fn idle_horizon(k: &Kernel) -> u64
 {
   let mut h = STRETCH_MAX;
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && kok(k)
   {
     let st = state(k.procs, p);
     if st == TIMEWAIT {
@@ -563,8 +564,9 @@ fn frame_waiters(k: &Kernel) -> bool
   requires kok(k)
 {
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && kok(k)
   {
     if state(k.procs, p) == SOCKWAIT && pget(k.procs, p, F_WAIT) != NO_RESULT {
       return true;
@@ -2034,8 +2036,14 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
   snd_free(&mut win, sys.k.snd, &mut sys.k.mem);
   hw_free(&mut ports, sys.k.hwc);
   usb_off(&mut devices.usb, &mut win, &mut sys.k.mem);
+  let nfree = count_free(sys.k.mem.bm);
+  if free_pages(sys.k.mem) != nfree {
+    puts(&mut sys.con, "BastiOS: the free page count is wrong: ");   // (free_pages, which statfs shows)
+    put_num(&mut sys.con, free_pages(sys.k.mem));
+    puts(&mut sys.con, "\r\n");
+  }
   puts(&mut sys.con, "BastiOS: ");
-  put_num(&mut sys.con, count_free(sys.k.mem.bm));
+  put_num(&mut sys.con, nfree);
   if sys.reboot {
     puts(&mut sys.con, " pages free at restart\r\n");
   } else {

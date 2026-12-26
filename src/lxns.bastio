@@ -1067,8 +1067,9 @@ fn mnt_ns_live(k: &Kernel, ns: u64) -> bool
     return true;
   }
   let mut q = 0;
-  while q < NPROC
-    invariant q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant q <= pe && pe <= NPROC && kok(k)
   {
     let s = pget(k.procs, q, F_STATE);
     if s != FREE && s != ZOMBIE && get(k.mns, q) == ns {
@@ -1304,9 +1305,10 @@ fn ns_at(k: &Kernel, ns: u64) -> u64
 {
   let n = lpath_len(k);
   let mut best = MT_N;
+  let hi = smaller(k.mt_hi, MT_N);
   let mut e = 0;
-  while e < MT_N
-    invariant e <= MT_N && best <= MT_N && kok(k) && n <= FNAME_MAX
+  while e < hi
+    invariant e <= hi && hi <= MT_N && best <= MT_N && kok(k) && n <= FNAME_MAX
   {
     if me_in(k, e, ns) && me_klen(k, e) == n && me_covers(k, e, k.mstr, n) && me_get(k, e, ME_FLAGS) % MT_RO != MK_ROOT {
       if best == MT_N || me_get(k, e, ME_SEQ) > me_get(k, best, ME_SEQ) {

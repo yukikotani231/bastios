@@ -575,7 +575,7 @@ fn dk_open(d: &mut DiskFs, ftab: &mut Buf, nopen: &mut Buf, pc: &mut PCache, mem
   requires disk_ok(d) && len(ftab) <= FTAB_LEN && nopen_ok(nopen) && row < FD_ROWS && p < n && n <= blen(x) && pc_ok(pc) && mem_ok(mem)
   ensures disk_ok(d) && len(ftab) <= FTAB_LEN && nopen_ok(nopen) && pc_ok(pc) && mem_ok(mem)
 {
-  let mut i = disk_find(d, x, p, n - p);
+  let mut i = disk_look(&mut d, x, p, n - p);
   if i < DSLOTS && disk_link_of(d, i) < DSLOTS {
     i = disk_link_of(d, i);
   }
@@ -1140,7 +1140,7 @@ fn dk_unlink(d: &mut DiskFs, nopen: &Buf, x: &Bytes, p: u64, n: u64, fs: u64) ->
   requires disk_ok(d) && nopen_ok(nopen) && p < n && n <= blen(x)
   ensures disk_ok(d)
 {
-  let e = disk_find(d, x, p, n - p);
+  let e = disk_look(&mut d, x, p, n - p);
   if e >= DSLOTS || dent_dir(d, e) {
     return false;
   }
@@ -1195,7 +1195,7 @@ fn vfs_find(v: &mut Vfs, n: u64) -> u64
   ensures result < HFILES || result == NO_FILE
 {
   if on_disk(v, n) {
-    let d = disk_find(v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX);
+    let d = disk_look(&mut v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX);
     if d >= DSLOTS {
       return NO_FILE;
     }
@@ -1203,7 +1203,7 @@ fn vfs_find(v: &mut Vfs, n: u64) -> u64
   }
   let lp = lo_pfx(&mut v, n);
   if lp != 0 {
-    let d = disk_find(v.lo, v.xfer, lp, n - lp);
+    let d = disk_look(&mut v.lo, v.xfer, lp, n - lp);
     if d >= DSLOTS {
       return NO_FILE;
     }
@@ -1277,10 +1277,10 @@ fn vfs_nlink(v: &mut Vfs, f: u64) -> u64
     return 1 + ram_links(&mut v.ram, t);
   }
   if t < NFILES + DSLOTS {
-    return 1 + disk_links(v.disk, t - NFILES);
+    return 1 + disk_links(&mut v.disk, t - NFILES);
   }
   if t < HFILES {
-    return 1 + disk_links(v.lo, t - LO0);
+    return 1 + disk_links(&mut v.lo, t - LO0);
   }
   return 1;
 }
@@ -1664,7 +1664,7 @@ fn parent_ok(v: &mut Vfs, n: u64) -> bool
     if k < DISK_PREFIX {
       return k == DISK_PREFIX - 1;      // directly in "disk"
     }
-    let d = disk_find(v.disk, v.xfer, DISK_PREFIX, k - DISK_PREFIX);
+    let d = disk_look(&mut v.disk, v.xfer, DISK_PREFIX, k - DISK_PREFIX);
     return d < DSLOTS && dent_dir(v.disk, d);
   }
   let lp = lo_pfx(&mut v, n);
@@ -1672,7 +1672,7 @@ fn parent_ok(v: &mut Vfs, n: u64) -> bool
     if k < lp {
       return k == lp - 1;               // directly in the mount's directory
     }
-    let d = disk_find(v.lo, v.xfer, lp, k - lp);
+    let d = disk_look(&mut v.lo, v.xfer, lp, k - lp);
     return d < DSLOTS && dent_dir(v.lo, d);
   }
   let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, k);
@@ -1689,14 +1689,14 @@ fn vfs_mkdir(v: &mut Vfs, n: u64) -> bool
     return false;
   }
   if on_disk(v, n) {
-    if disk_find(v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX) < DSLOTS {
+    if disk_look(&mut v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX) < DSLOTS {
       return false;
     }
     return disk_create(&mut v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX, true, v.now) < DSLOTS;
   }
   let lp = lo_pfx(&mut v, n);
   if lp != 0 {
-    if v.lo_ro || disk_find(v.lo, v.xfer, lp, n - lp) < DSLOTS {
+    if v.lo_ro || disk_look(&mut v.lo, v.xfer, lp, n - lp) < DSLOTS {
       return false;
     }
     let ok = disk_create(&mut v.lo, v.xfer, lp, n - lp, true, v.now) < DSLOTS;
@@ -1716,7 +1716,7 @@ fn vfs_rmdir(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
   ensures vfs_ok(v) && mem_ok(mem)
 {
   if on_disk(v, n) {
-    let d = disk_find(v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX);
+    let d = disk_look(&mut v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX);
     if d >= DSLOTS || !dent_dir(v.disk, d) || disk_has_children(v.disk, d) {
       return false;
     }
@@ -1724,7 +1724,7 @@ fn vfs_rmdir(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
   }
   let lp = lo_pfx(&mut v, n);
   if lp != 0 {
-    let d = disk_find(v.lo, v.xfer, lp, n - lp);
+    let d = disk_look(&mut v.lo, v.xfer, lp, n - lp);
     if d >= DSLOTS || !dent_dir(v.lo, d) || disk_has_children(v.lo, d) {
       return false;
     }
@@ -1931,11 +1931,20 @@ fn dk_skip(d: &DiskFs, p: u64, i: u64) -> u64
   requires disk_ok(d)
   ensures result >= i && (result <= DSLOTS || i > DSLOTS)
 {
+  let hi = smaller(d.slots, DSLOTS);
   let mut j = i;
-  while j < DSLOTS && j < d.slots && !(dent_used(d, j) && dent_parent(d, j) == p)
-    invariant j >= i && disk_ok(d) && (j <= DSLOTS || j == i)
+  while j < hi && !(dent_used(d, j) && dent_parent(d, j) == p)
+    invariant j >= i && disk_ok(d) && hi <= DSLOTS && (j <= DSLOTS || j == i)
   {
-    j = j + 1;
+    if j % DPB == 0 && pm_none(d, j, p) {
+      if hi - j > DPB {
+        j = j + DPB;
+      } else {
+        j = hi;
+      }
+    } else {
+      j = j + 1;
+    }
   }
   return j;
 }
@@ -2044,7 +2053,7 @@ fn vfs_rename(v: &mut Vfs, n: u64, m: u64, over: bool) -> bool
   let src_lo = lo_pfx(&mut v, n) != 0;
   let mut node = NO_FILE;
   if src_disk {
-    let d = disk_find(v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX);
+    let d = disk_look(&mut v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX);
     if d >= DSLOTS {
       return false;
     }
@@ -2054,7 +2063,7 @@ fn vfs_rename(v: &mut Vfs, n: u64, m: u64, over: bool) -> bool
     if lp == 0 || v.lo_ro {
       return false;
     }
-    let d = disk_find(v.lo, v.xfer, lp, n - lp);
+    let d = disk_look(&mut v.lo, v.xfer, lp, n - lp);
     if d >= DSLOTS {
       return false;
     }

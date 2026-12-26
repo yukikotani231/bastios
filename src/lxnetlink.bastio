@@ -26,8 +26,9 @@ fn ns_has_procs(k: &Kernel, s: u64, but: u64) -> bool
   requires kok(k)
 {
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC
   {
     let st = state(k.procs, p);
     if p != but && st != FREE && st != ZOMBIE && pget(k.procs, p, F_NETNS) == s {

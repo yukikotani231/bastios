@@ -118,8 +118,9 @@ fn lx_getpriority(k: &Kernel, pid: u64, which: u64, who: u64) -> u64
   let w = prio_who(k.procs, pid, which, who);
   let mut best = 40;
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && best <= 40
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && best <= 40
   {
     if prio_match(k.procs, p, which, w) {
       let n = nice_of(k.procs, p);
@@ -151,8 +152,9 @@ fn lx_setpriority(k: &mut Kernel, pid: u64, which: u64, who: u64, prio: u64) -> 
   let euid = id_get(k.procs, pid, F_UID, true);
   let mut r = ESRCH;
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && kok(k)
   {
     if prio_match(k.procs, p, which, w) {
       if !root && id_get(k.procs, p, F_UID, false) != euid && id_get(k.procs, p, F_UID, true) != euid {
