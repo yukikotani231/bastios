@@ -246,14 +246,18 @@ check("the locked holder keeps every page in memory", group_swap("sk") == 0, str
 check("the locked holder is alive", "up2" in run("kill -0 $lk && echo up$((1+1))"))
 run("kill -9 $big $lk; sleep 1; rmdir /sys/fs/cgroup/sk /sys/fs/cgroup/sa")
 # More than memory and swap together: the killer still ends the program.
-# memory.swap.max: nothing of a group at 0 goes to the swap file (the program that
-# wants more memory is killed instead, as there is nothing else to swap);
-# a group with a small limit gets no more into the swap file than that.
+# memory.swap.max: nothing of a group at 0 goes to the swap file. The holder in it
+# is exempt from the killer, and the other program wants more than the memory and
+# the swap that are free, so that one is killed although the holder's pages would
+# have made room. A group with a small limit gets no more into the swap file than
+# that.
 run("mkdir /sys/fs/cgroup/sl /sys/fs/cgroup/sm; echo 0 > /sys/fs/cgroup/sl/memory.swap.max; echo 2097152 > /sys/fs/cgroup/sm/memory.swap.max")
 hold("sl")
-t = run(f"/disk/mhog touch {SECOND}; echo rc=$?")
-used = meminfo("SwapTotal") - meminfo("SwapFree")
-check("a group with memory.swap.max 0 keeps its pages in memory", group_swap("sl") == 0 and "Out of memory: Killed process" in t, f"{group_swap('sl')} {t}")
+run("echo -1000 > /proc/$big/oom_score_adj")
+over = (meminfo("MemFree") + meminfo("SwapFree")) // 1024 + 2
+t = run(f"/disk/mhog touch {over}; echo rc=$?")
+check("a group with memory.swap.max 0 keeps its pages in memory", group_swap("sl") == 0 and "Out of memory: Killed process" in t and "rc=137" in t
+      and "holds" in run("kill -0 $big && echo hol''ds"), f"{group_swap('sl')} {t}")
 run("kill -9 $big; sleep 1")
 swap_empty()
 hold("sm")
