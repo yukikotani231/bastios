@@ -64,7 +64,7 @@ Other targets:
 | Processes | Ring 3 programs in their own address spaces, preemptive scheduling on every processor, threads that share an address space |
 | Linux programs | Static and dynamic x86-64 ELF executables against musl, static against glibc; much of the system call interface ([details](linux.md)) |
 | Files | In-memory file system, and a copy-on-write disk file system that keeps every write whole across a power cut |
-| Storage | USB stick, NVMe, virtio, SATA (AHCI) and legacy ATA disks |
+| Storage | USB stick, NVMe, virtio, SATA (AHCI), eMMC and SD card (SDHCI), and legacy ATA disks |
 | Network | virtio, Intel e1000 families, Realtek RTL8111/8168 and AWS ENA cards; DHCP, DNS, IPv4, IPv6, UDP, TCP, loopback, Unix sockets |
 | Users and login | Users and passwords with `login` and `su`, an SSH server (Dropbear) |
 | Userland | BusyBox shell, Alpine's `apk` in a `chroot`, Lua, Python, sqlite, git, a C compiler |

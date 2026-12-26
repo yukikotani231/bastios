@@ -4,6 +4,8 @@
  *                           churn it until killed
  *   mpc check DIR           check DIR and exit
  *   mpc grow DIR [N]        check DIR/g0.., then add numbered files up to N
+ *   mpc sync DIR [N]        N steps, each making something durable (below)
+ *   mpc sum DIR             the size and a hash of every file in it
  *
  * Worker k owns a set of files and directories, each with an identity
  * (k, id). A file's byte i is pat(k, id, i), never zero, so a block that is
@@ -621,10 +623,128 @@ static int big(const char *dir, int run)
     return 0;
 }
 
+/* For test/crashsim.py --workload sync: what fsync and sync have promised.
+ * Each step makes files and makes them durable in the ways programs do, says
+ * so ("mpc: at WHAT N") and waits for a line of input, so that the harness
+ * knows how much of the drive's log came before. Whatever a cut after that
+ * point leaves must hold them. Between, files nobody syncs come and go in the
+ * same directory. Identities are (0, N), and (1, N) for cfg. */
+static void at(const char *what, int n)
+{
+    char line[16];
+    printf("mpc: at %s %d\n", what, n);
+    fflush(stdout);
+    if (!fgets(line, sizeof line, stdin))
+        exit(3);
+}
+
+static void put(const char *path, int k, int id, long from, long len, int flags, int sync)
+{
+    static unsigned char buf[20000];
+    for (long i = 0; i < len; i++)
+        buf[i] = pat(k, id, from + i);
+    int fd = open(path, O_WRONLY | O_CREAT | flags, 0644);
+    if (fd < 0 || write(fd, buf, len) != len || (sync == 1 && fsync(fd)) || (sync == 2 && fdatasync(fd)))
+        problem("write or fsync failed", path);
+    close(fd);
+}
+
+static int syncs(const char *dir, int steps)
+{
+    char p[64], q[64];
+    if (chdir(dir) && (mkdir(dir, 0755) || chdir(dir)))
+        return 2;
+    int d = open(".", O_RDONLY | O_DIRECTORY);
+    for (int n = 0; n < steps && !bad; n++) {
+        long len = n % 4 == 3 ? 9000 : 100 + n;
+        /* Not synced: it may be there, or not. */
+        for (int j = 0; j < 3; j++) {
+            snprintf(p, sizeof p, "x%d", (n + j) % 7);
+            if (j == 1)
+                unlink(p);
+            else
+                put(p, 2, 0, 0, 50, O_TRUNC, 0);
+        }
+        /* A file written and synced, every fourth in a directory as new. */
+        if (n % 4 == 0) {
+            snprintf(q, sizeof q, "d%d", n);
+            mkdir(q, 0755);
+            snprintf(p, sizeof p, "d%d/f%d", n, n);
+        } else {
+            snprintf(p, sizeof p, "f%d", n);
+        }
+        put(p, 0, n, 0, len, O_TRUNC, 1);
+        at("file", n);
+        /* A file replaced whole: from here the old one or the new one. */
+        at("replace", n);
+        put("cfg.tmp", 1, n, 0, len, O_TRUNC, 1);
+        if (rename("cfg.tmp", "cfg"))
+            problem("rename", "cfg");
+        put("x7", 2, 0, 0, 50, O_TRUNC, 0);
+        if (fsync(d))
+            problem("fsync of a directory", dir);
+        at("replaced", n);
+        /* A log that grows, each record synced. */
+        put("log", 0, 0, n * 700L, 700, O_APPEND, 2);
+        at("log", n);
+        /* Made under one name, linked to another, the first removed. */
+        snprintf(p, sizeof p, "o%d", n);
+        put("t", 0, n, 0, len, O_TRUNC, n % 2);
+        if (link("t", p) || unlink("t"))
+            problem("link", p);
+        sync();
+        at("link", n);
+        /* A durable file removed: from here whole or gone, though the
+         * files made next may take its blocks. */
+        if (n >= 2) {
+            at("gone", n - 2);
+            snprintf(p, sizeof p, "o%d", n - 2);
+            snprintf(q, sizeof q, "f%d", n - 2);
+            if ((n - 2) % 4 == 0)
+                snprintf(q, sizeof q, "d%d/f%d", n - 2, n - 2);
+            if (unlink(p) || unlink(q))
+                problem("unlink", p);
+        }
+    }
+    printf("mpc: sync %s\n", bad ? "failed" : "done");
+    return bad;
+}
+
+static void sum(const char *dir, const char *rel)
+{
+    DIR *h = opendir(dir);
+    struct dirent *e;
+    while (h && (e = readdir(h))) {
+        char p[1024], r[1024];
+        struct stat st;
+        if (e->d_name[0] == '.')
+            continue;
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        snprintf(r, sizeof r, "%s%s", rel, e->d_name);
+        if (stat(p, &st))
+            problem("stat", p);
+        else if (S_ISDIR(st.st_mode)) {
+            strcat(r, "/");
+            sum(p, r);
+        } else {
+            unsigned h32 = 2166136261u;
+            unsigned char b[4096];
+            int n, fd = open(p, O_RDONLY);
+            while ((n = read(fd, b, sizeof b)) > 0)
+                for (int i = 0; i < n; i++)
+                    h32 = (h32 ^ b[i]) * 16777619u;
+            close(fd);
+            printf("mpc: sum %s %ld %u\n", r, (long)st.st_size, h32);
+        }
+    }
+    if (h)
+        closedir(h);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        printf("usage: mpc run|check DIR [WORKERS]\n");
+        printf("usage: mpc run|check|grow|big|sync|sum DIR [N]\n");
         return 2;
     }
     if (!strcmp(argv[1], "big"))
@@ -633,6 +753,13 @@ int main(int argc, char **argv)
         return grow(argv[2], argc > 3 ? atol(argv[3]) : 100000);
     if (!strcmp(argv[1], "check"))
         return check(argv[2]);
+    if (!strcmp(argv[1], "sum")) {
+        sum(argv[2], "");
+        printf("mpc: summed\n");
+        return 0;
+    }
+    if (!strcmp(argv[1], "sync"))
+        return syncs(argv[2], argc > 3 ? atoi(argv[3]) : 24);
     if (strcmp(argv[1], "run"))
         return 2;
     top = argv[2];

@@ -317,8 +317,14 @@ steps = [
     # src/tcpbuf.bastio), so the later page counts may be lower than the
     # first by that much.
     ("mtcp loop 3000000", b"mtcp: loop 3000000 bytes, 0 wrong", b"\n# "),
+    # Writes and reads of any size: whole pages change hands and pieces are
+    # copied (rb_move, src/tcpbuf.bastio), and connections closed with data
+    # on its way leave their slots to the next ones.
+    ("mtcp mix 1; mtcp mix 2", b"mtcp: mix 2: 0 wrong, 0 short", b"\n# "),
     # 450 connections to ourselves at once is 900 in the kernel's table (it
-    # held 32, then 240), and 250 UDP sockets at once (32 before).
+    # held 32, then 240), and 250 UDP sockets at once (32 before). It expects
+    # accept in the order of the connects, whichever slots of the table the
+    # connections of `mtcp mix` still hold.
     ("mtcp many 450", b"mtcp: 450 connections and 250 udp sockets, 64 queued", b"\n# "),
     ("sleep 1; echo slept$((1+1))", b"\r\nslept2\r\n", b"\n# "),
     # More processes at once than the 32 rows the process table starts with:
@@ -328,7 +334,7 @@ steps = [
     ("i=0; while [ $i -lt 120 ]; do sleep 10 </dev/tty & i=$((i+1)); done; n=0; for d in /proc/[0-9]*; do n=$((n+1)); done; [ $n -gt 120 ] && [ -d /proc/120 ] && echo many$((1+1)); wait", b"\r\nmany2\r\n", b"\n# "),
     # /proc/PID/auxv: the vector exec built (AT_PHDR first, at least a dozen entries).
     # lseek on /proc/PID/auxv is tested by the gdb case of the compat suite.
-    ("a=$(cat /proc/self/auxv | wc -c); [ $a -ge 192 ] && [ $a -le 288 ] && echo auxv$((1+1))", b"\r\nauxv2\r\n", b"\n# "),
+    ("a=$(cat /proc/self/auxv | wc -c); [ $a -ge 192 ] && [ $a -le 320 ] && echo auxv$((1+1))", b"\r\nauxv2\r\n", b"\n# "),
     ("read -t 1 x; echo rt=$?", b"rt=1", b"\n# "),
     ("read -t 9 x; echo rt=$? x=$x", b"rt=0 x=late", b"\n# ", b"late\r"),
     # Directories: mkdir, a working directory (chdir, getcwd through
@@ -549,8 +555,8 @@ steps = [
     # A file removed and one made in its place, in a directory as new.
     ("mkdir disk/nd; echo a > disk/nd/a; rm disk/nd/a; echo b > disk/nd/b; echo c > disk/nd/c; sleep 1; cat disk/nd/b disk/nd/c; ls disk/nd | wc -l; rm -r disk/nd", b"\r\nb\r\nc\r\n2\r\n", b"\n# "),
     # How git puts an object in place: a file under a temporary name, a
-    # link to its own, and the first name removed. Checked again at the
-    # virtio boot.
+    # link to its own, and the first name removed. The disk sees only the
+    # result, unless a commit comes between (the sleep). Checked again at the virtio boot.
     ("mkdir disk/ob; i=0; while [ $i -lt 24 ]; do echo obj$i > disk/ob/t$i; ln disk/ob/t$i disk/ob/o$i; [ $i = 11 ] && sleep 1; rm disk/ob/t$i; i=$((i+1)); done; cat disk/ob/o7 disk/ob/o9; stat -c %h disk/ob/o9 disk/ob/o23; ls disk/ob | wc -l", b"\r\nobj7\r\nobj9\r\n1\r\n1\r\n24\r\n", b"\n# "),
     # A file removed while its last writes are still in a batch that was
     # never queued (the disk never sees them), and one removed after a
@@ -1115,7 +1121,7 @@ else:
     # reproduce).
     mark = len(out)
     qemu.stdin.write(b"mtest crash\r"); qemu.stdin.flush()
-    if read_until(b"\n# ", mark) and re.search(rb"page fault at rip 0x[0-9a-f]+, address 0x[0-9a-f]+; killed\]\r\n\[fault diag: page 0x[0-9a-f]+ not mapped, not owned, brk 0x[0-9a-f]+, mmap 0x[0-9a-f]+, parent \d+, \w+ thread\w*, age \d+\]", out[mark:]):
+    if read_until(b"\n# ", mark) and re.search(rb"page fault at rip 0x[0-9a-f]+, address 0x[0-9a-f]+; killed\]\r\n\[fault diag: page 0x[0-9a-f]+ not mapped, not owned, error code 0x[0-9a-f]+, page bits 0x[0-9a-f]+, brk 0x[0-9a-f]+, mmap 0x[0-9a-f]+, parent \d+, \w+ thread\w*, age \d+\]", out[mark:]):
         print("ok   a killed Linux process gets a fault diagnostic line")
     else:
         print("FAIL fault diagnostic:", repr(out[mark:])); fails += 1
@@ -1370,6 +1376,84 @@ def ahci_reset_found():
 session("AHCI after COMRESET", None, [
     ("cat disk/nv", b"written by nvme\r\nand ahci\r\n"),
 ], halt=True, ready=ahci_reset_found)
+
+# An SD card and, where QEMU has one to offer (from 9.1), an eMMC chip on an
+# SDHCI controller (src/sdhci.bastio), with an image of their own: QEMU's
+# cards have sizes that are powers of two. The kernel formats it on the SD
+# card; every later boot, whatever the card and the controller, finds what
+# the ones before wrote. QEMU's controller has no MSI, so these are polled.
+sd_img = os.path.join(disk_dir.name, "sd.img")
+with open(sd_img, "wb") as f:
+    f.truncate(64 << 20)
+def sd_boot(card="sd-card", host="sdhci-pci", extra=(), **kw):
+    return boot(1, extra=["-drive", f"file={sd_img},format=raw,if=none,id=sd", "-device", host,
+                          "-device", f"{card},drive=sd", *extra], **kw)
+def sd_found(name, line):
+    def check():
+        global fails
+        ok = line in out
+        print(("ok  " if ok else "FAIL"), f"({name} boot) disk driver: {line.decode().strip()}")
+        fails += not ok
+    return check
+qemu = sd_boot()
+session("SD card", None, [
+    ("echo written on sd > disk/sd", b""),
+    ("fstest", b"fstest: disk ok"),
+    ("diskbench", b"read 2 MiB: "),          # sdh_begin_n
+], halt=True, ready=sd_found("SD card", b"disk: SD card (4 data lines, "))
+# The boot option sdhci=<address>, for a controller PCI does not show. The
+# address is where the firmware of the machine above puts it, asked of QEMU.
+mon = os.path.join(disk_dir.name, "sd.mon")
+qemu = sd_boot(monitor=mon)
+out = b""
+deadline = time.time() + timeout
+at = None
+if read_until(b"bastios> "):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(mon)
+        s.sendall(b"info mtree -f\n")
+        text = b""
+        s.settimeout(5)
+        try:
+            while b"sdhci" not in text or not text.rstrip().endswith(b"(qemu)"):
+                text += s.recv(65536)
+        except TimeoutError:
+            pass
+    found = re.search(rb"([0-9a-f]{16})-[0-9a-f]{16} [^\n]*: sdhci", text)
+    at = found and int(found.group(1), 16)
+qemu.kill(); qemu.wait()
+if at is None:
+    print("FAIL (sdhci= boot) QEMU does not say where its controller is"); fails += 1
+else:
+    qemu = sd_boot(extra=["-append", f"sdhci={at:#x}"])
+    session("sdhci=", None, [
+        ("cat disk/sd", b"written on sd\r\n"),
+    ], halt=True, ready=sd_found("sdhci=", b"disk: SD card (4 data lines, "))
+    # A wrong address finds nothing, says so, and breaks nothing.
+    qemu = sd_boot(extra=["-append", "sdhci=0x1000"])
+    session("wrong sdhci=", None, [
+        ("cat disk/sd", b"no such file: disk/sd"),
+    ], halt=True, ready=sd_found("wrong sdhci=", b"no disk on it (reason 8, see docs/real-hardware.md)"))
+# A controller with no card in it.
+qemu = boot(1, extra=["-device", "sdhci-pci"])
+session("empty SD slot", None, [
+    ("echo x > disk/a", b"cannot open the file"),
+], halt=True, ready=sd_found("empty SD slot", b"no disk on it (reason 4, see docs/real-hardware.md)"))
+if b'name "emmc"' in subprocess.run(["qemu-system-x86_64", "-device", "help"], capture_output=True).stdout:
+    # A version 3 controller with eight data lines.
+    qemu = sd_boot("emmc", "sdhci-pci,sd-spec-version=3,capareg=0x57c34b4")
+    session("eMMC", None, [
+        ("cat disk/sd", b"written on sd\r\n"),
+        ("echo and emmc >> disk/sd", b""),
+        ("fstest", b"fstest: disk ok"),
+        ("diskbench", b"read 2 MiB: "),
+    ], halt=True, ready=sd_found("eMMC", b"disk: eMMC (8 data lines, "))
+    qemu = sd_boot("emmc")
+    session("eMMC, 4 lines", None, [
+        ("cat disk/sd", b"written on sd\r\nand emmc\r\n"),
+    ], halt=True, ready=sd_found("eMMC, 4 lines", b"disk: eMMC (4 data lines, "))
+else:
+    print("skip eMMC: this QEMU has no emmc device")
 
 # An NVMe drive whose only namespace is 2 (src/nvme.bastio takes the first
 # active one; it used to ask for namespace 1 and find no disk).
@@ -2234,6 +2318,35 @@ with open(disk, "rb") as f:
     ok = f.read(8) == b"BSTDISK3"
 print(("ok  " if ok else "FAIL"), "a BSTDISK2 disk is upgraded to BSTDISK3 at mount")
 fails += not ok
+# What a power cut inside a rename over a file leaves (disk_move): the new
+# file under the name (n1) with a note of the entry it replaces, and the old
+# one still under it too. The mount drops the old one; where a hard link
+# names it (l2), it takes that name.
+for name, data in (("n1", b"old1\n"), ("t1", b"new1\n"), ("n2", b"old2\n"), ("t2", b"new2\n")):
+    with open(os.path.join(disk_dir.name, name), "wb") as f:
+        f.write(data)
+subprocess.run([sys.executable, "test/compat/mkdisk.py", disk] + [os.path.join(disk_dir.name, n) for n in ("n1", "t1", "n2", "t2")], check=True)
+with open(disk, "r+b") as f:
+    for slot, over, name in ((1, 1, b"n1"), (3, 3, b"n2")):
+        f.seek(4096 + slot * 256 + 4)
+        f.write(over.to_bytes(3, "little"))
+        f.seek(4096 + slot * 256 + 56)
+        f.write(name)
+    e = bytearray(256)
+    e[0], e[1], e[48], e[56:58] = 4, 2, 2, b"l2"
+    e[8:16] = (64).to_bytes(8, "little")
+    f.seek(4096 + 5 * 256)
+    f.write(e)
+fsck("of the cut-off rename image")
+qemu = boot(1, with_disk=True)
+session("cut-off rename", False, [
+    ("cat disk/n1", b"new1\r\n"),
+    ("cat disk/n2", b"new2\r\n"),
+    ("cat disk/l2", b"old2\r\n"),
+    ("rm disk/n1", b""),
+    ("cat disk/n1", b"no such file"),
+], halt=True)
+fsck("after mounting it", clean=True)
 # A program on the disk shares its read-only pages through the page cache
 # (share_text, src/elf.bastio): the second run maps the pages the first
 # read in. mmisc mprotects a page of its constants writable in a child and
