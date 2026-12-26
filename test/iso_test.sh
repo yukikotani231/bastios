@@ -2810,6 +2810,18 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             good = emptypx != winpx and backpx == winpx
             print(("ok  " if good else "FAIL"), f"({name}) Ctrl-Alt-2 shows another desktop and Ctrl-Alt-1 brings the windows back ({winpx}, {emptypx}, {backpx})")
             fails += not good
+            # Ctrl-Alt-End opens the power dialog; Escape closes it again.
+            monitor("sendkey ctrl-alt-end")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            dlg = screen_text_at(px, w, (w - 408) // 2 + 124, (h - 96) // 2 + 14, 20, 1)[0]
+            monitor("sendkey esc")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            gone = screen_text_at(px, w, (w - 408) // 2 + 124, (h - 96) // 2 + 14, 20, 1)[0]
+            good = dlg == "Power off or restart" and gone != dlg
+            print(("ok  " if good else "FAIL"), f"({name}) Ctrl-Alt-End opens the power dialog and Escape closes it ({dlg!r}, {gone!r})")
+            fails += not good
             monitor("sendkey ctrl-alt-shift-2")
             time.sleep(1.0)
             w, h, px = screendump()
@@ -3898,8 +3910,19 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
         print(("ok  " if good else "FAIL"), f"({name}) {line!r}")
         fails += not good
     if ok:
-        q.stdin.write(b"halt\r"); q.stdin.flush()
-        until(b"pages free at power off", 0)
+        if not diag and not usb:
+            # The power dialog of bwm powers the machine off: P chooses Power off.
+            q.stdin.write(b"bwm -n\r"); q.stdin.flush()
+            time.sleep(4)
+            monitor("sendkey ctrl-alt-end")
+            time.sleep(1.0)
+            monitor("sendkey p")
+            got = until(b"pages free at power off", 0)
+            print(("ok  " if got else "FAIL"), f"({name}) P in the power dialog of bwm powers the machine off")
+            fails += not got
+        if not (not diag and not usb and got):
+            q.stdin.write(b"halt\r"); q.stdin.flush()
+            until(b"pages free at power off", 0)
         booted = re.search(rb"BastiOS 0.2: (\d+) pages of memory", out)
         off = re.search(rb"BastiOS: (\d+) pages free at power off", out)
         good = booted and off and booted.group(1) == off.group(1) and int(booted.group(1)) > 10000

@@ -15,6 +15,7 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- bwm: Power off... in the launcher menu, Ctrl-Alt-End and Alt-F4 on an empty desktop open a dialog to restart or power off the machine from the desktop.
 - bwm: four desktops. Ctrl-Alt-1 to 4 (or a click on the number in the task bar) show one, Ctrl-Alt-Shift-1 to 4 send the focused window to one.
 - `pread64` on a `/proc` file reads its text from the offset and keeps the descriptor's position (it was `EBADF`; `maps` and `smaps`, read from a cursor, still are). The .NET runtime reads `/proc/PID/stat` this way, and `dotnet` stopped in `Process.StartTime`.
 - bterm: clipboard history. The four selections before the current one are kept in `/tmp/bwm.clip.1` to `.4`, and Alt-Shift-1 to Alt-Shift-4 paste them.
