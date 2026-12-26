@@ -2243,6 +2243,7 @@ fn terminate(k: &mut Kernel, mmu: &Mmu, who: u64, code0: u64)
       k.sys = set(k.sys, SYS_REAP, sat_add(get(k.sys, SYS_REAP), 1));
       if np != 0 && np != c {
         pset(&mut k.procs, c, F_PARENT, np);
+        pset(&mut k.procs, c, F_XSIG, 0);     // SIGCHLD: the signal clone chose was for the parent that ended
         if state(k.procs, c) == ZOMBIE {
           wake_waiters(&mut k, np);           // its wait4 collects the zombie
           child_ended(&mut k, np, c);

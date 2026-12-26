@@ -374,6 +374,7 @@ fn lx_execve(k: &mut Kernel, mmu: &Mmu, pid: u64, dirfd: u64, path: u64, argv: u
     tm_vdso(&mut k, pid);                 // its new vDSO page starts out for the first time namespace
   }
   ptimer_clear(&mut k, pid);              // execve deletes POSIX timers
+  xsig_exec(&mut k, pid);
   exec_ids(&mut k, pid, ids, hide);
   match take_fpu(&mut k.fpus, pid) {
     Fpu::None => {},

@@ -606,6 +606,13 @@ t_esp: without IPsec the datagram is echoed
   + t_espudp: the same kind of packet as plain ESP (protocol 50) is not taken by an association that wants UDP
   + t_espudp: with a bit of the ciphertext changed it is not
   + t_espudp: without IPsec the datagram is echoed
+t_exitsig: clone's caller gets the exit signal it chose
+t_exitsig: the parent of a sibling (CLONE_PARENT) gets SIGCHLD
+t_exitsig: a child that runs a new program ends with SIGCHLD
+t_exitsig: a parent that runs a new program gets SIGCHLD
+t_exitsig: a new parent gets SIGCHLD
+t_exitsig: a PID namespace's init makes no siblings
+t_exitsig: clone3 takes no exit signal for a sibling
 t_fanotify: a child's event comes to its directory
 t_fanotify: the content classes are accepted, both at once are refused, and a permission mask is refused
 t_fanotify: a directory mark with FAN_EVENT_ON_CHILD

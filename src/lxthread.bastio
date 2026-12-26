@@ -564,6 +564,9 @@ fn lx_clone_proc(k: &mut Kernel, mmu: &Mmu, pid: u64, flags: u64, stack: u64, pt
     if par == 0 || par >= NPROC {
       return EINVAL;                        // init has no parent to share
     }
+    if nsk_of(k, NSK_PID, pid) != 0 && get(k.mns, nsk_at(NSK_VPID, tgid(k.procs, pid))) == 1 {
+      return EINVAL;                        // nor has a PID namespace's, inside it
+    }
   }
   if flags & CLONE_PIDFD != 0 {
     // The descriptor is the parent's, so one must be free; it cannot share
@@ -603,7 +606,11 @@ fn lx_clone_proc(k: &mut Kernel, mmu: &Mmu, pid: u64, flags: u64, stack: u64, pt
   if c == 0 || c >= NPROC {
     return c;
   }
-  if flags % 256 != SIGCHLD {
+  if flags & CLONE_PARENT != 0 {
+    // Its parent did not make it: it hears what it would of the caller, not
+    // a signal the caller picks.
+    pset(&mut k.procs, c, F_XSIG, pget(k.procs, tgid(k.procs, pid), F_XSIG));
+  } else if flags % 256 != SIGCHLD {
     pset(&mut k.procs, c, F_XSIG, flags % 256 + 1);   // the exit signal the parent gets
   }
   if flags & CLONE_FS != 0 {
@@ -794,6 +801,26 @@ fn traced_end(k: &mut Kernel, q: u64, tw: u64, code: u64)
   }
   if is_linux(k.procs, tr) {
     post_raw(&mut k, tr, SIGCHLD, chld_word(q, 1, code), 0, false);   // CLD_EXITED
+  }
+}
+
+/// Process pid runs a new program: it ends with SIGCHLD, and so do its
+/// children, whose exit signals it chose as the old program. The new one may
+/// have more rights (a set-user-ID one), and is not theirs to signal.
+fn xsig_exec(k: &mut Kernel, pid: u64)
+  requires kok(k) && 1 <= pid && pid < NPROC
+  ensures kok(k)
+{
+  pset(&mut k.procs, pid, F_XSIG, 0);
+  let cap = smaller(len(k.procs) / STRIDE, k.pid_hi);     // past it, every process is FREE
+  let mut c = 1;
+  while c < cap
+    invariant 1 <= c && cap <= NPROC && kok(k)
+  {
+    if pget(k.procs, c, F_PARENT) == pid {
+      pset(&mut k.procs, c, F_XSIG, 0);
+    }
+    c = c + 1;
   }
 }
 
@@ -1667,7 +1694,7 @@ fn lx_clone3_read(k: &mut Kernel, pid: u64, va: u64, size: u64) -> Clone3
   }
   let low = flags.v % 0x100000000;
   let clear = flags.v / 0x100000000;
-  if clear >= 2 || low % 256 != 0 || exit_signal.v >= 256 || (clear == 1 && low & CLONE_SIGHAND != 0) {
+  if clear >= 2 || low % 256 != 0 || exit_signal.v >= 256 || (low & CLONE_PARENT != 0 && exit_signal.v != 0) || (clear == 1 && low & CLONE_SIGHAND != 0) {
     return none;
   }
   // As Linux checks: CLONE_SIGHAND needs CLONE_VM, CLONE_THREAD needs
