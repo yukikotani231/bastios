@@ -237,9 +237,11 @@ build/user/%.bin: build/user/%.elf
 KSRCS := $(wildcard src/*.bastio src/x86_64/arch/*.bastio src/x86_64/default/extra/*.bastio) src/font8x8.bin src/font16.bin
 KFILES := $(wildcard files/*)
 
-# src/main.bastio imports the rest.
+# src/main.bastio imports the rest. --ref-params passes a shared borrow of a
+# struct as a const pointer rather than a copy: a copy of the Kernel is 5.9 KB,
+# and a path lookup made several.
 build/kernel.c: $(KSRCS) $(KFILES) $(UBINS) $(BASTIOC) | build
-	$(BASTIOC) --lib $(BASTIOLIB) --lib src/x86_64/default --lib src/x86_64 --lib src --target kernel -o $@ src/main.bastio
+	$(BASTIOC) --lib $(BASTIOLIB) --lib src/x86_64/default --lib src/x86_64 --lib src --target kernel --ref-params -o $@ src/main.bastio
 
 build/bastioc1.c: $(BASTIOC0) $(wildcard $(BASTIOLIB)/stage1/*.bastio) | build
 	$(BASTIOC0) --emit-c -o $@ $(BASTIOLIB)/stage1/bastioc1.bastio
@@ -371,7 +373,7 @@ $(INSTALL_DIR)/lib/extra/initextra.bastio: tools/mkinitextra.py $(INSTALL_FILES)
 # Proved and compiled again with the installer's files; the proof cache
 # makes that only the file table.
 $(INSTALL_DIR)/kernel.c: $(KSRCS) $(KFILES) $(UBINS) $(BASTIOC) $(INSTALL_DIR)/lib/extra/initextra.bastio
-	$(BASTIOC) --lib $(BASTIOLIB) --lib $(INSTALL_DIR)/lib --lib src/x86_64/default --lib src/x86_64 --lib src --target kernel -o $@ src/main.bastio
+	$(BASTIOC) --lib $(BASTIOLIB) --lib $(INSTALL_DIR)/lib --lib src/x86_64/default --lib src/x86_64 --lib src --target kernel --ref-params -o $@ src/main.bastio
 
 $(INSTALL_DIR)/kernel.o: $(INSTALL_DIR)/kernel.c
 	$(CC) $(CFLAGS) $(RETPOLINE) -c -o $@ $<
