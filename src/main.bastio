@@ -649,7 +649,10 @@ fn linux_trap(s: &mut Sys, cpu: &mut Cpu, mmu: &Mmu, p: u64) -> u64
   }
   ino_before(&mut s.k, p);                // src/lxinotify.bastio
   let nr = pget(s.k.procs, p, F_REGS + R_LXNR);
-  let what = linux_syscall(&mut s.con, &mut s.k, mmu, p);
+  let mut what = linux_syscall(&mut s.con, &mut s.k, mmu, p);
+  if what == KEEP && oom_call(&mut s.k, &mut s.con, p, nr) {
+    what = lx_retry(&mut s.k, p, nr);     // out of memory: again once there is some (src/oom.bastio)
+  }
   ino_after(&mut s.k, p);
   let ended = tsc_now(s.k.tsc, s.k.ns, cpu);
   if ended > began {

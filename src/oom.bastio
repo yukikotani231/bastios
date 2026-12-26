@@ -22,7 +22,10 @@
 //
 // What this does not do: kill for memory the kernel itself holds (its heap
 // is separate and a shortage there still halts, src/proc.bastio), or for a
-// system call that finds no page (that call returns ENOMEM, as before).
+// system call that finds no page for something it makes (that call returns
+// ENOMEM, as before). One that finds no page for the caller's own buffer,
+// which has not been written yet or is still shared after a fork, does what
+// the fault would (oom_call).
 //
 // What is trusted: nothing new. The victim is ended by the signal path every
 // SIGKILL takes.
@@ -168,6 +171,32 @@ fn oom_kill(k: &mut Kernel, v: u64)
     }
     r = r + 1;
   }
+}
+
+/// Whether call n does nothing when it answers EFAULT, so it can be made
+/// again: the reads and writes, the sends and receives, and the questions.
+fn oom_again(n: u64) -> bool {
+  return n == LX_READ || n == LX_WRITE || n == LX_PREAD64 || n == LX_PWRITE64 || n == LX_READV || n == LX_WRITEV
+    || n == LX_PREADV || n == LX_PWRITEV || n == LX_PREADV2 || n == LX_PWRITEV2 || n == LX_SENDTO || n == LX_RECVFROM
+    || n == LX_STAT || n == LX_FSTAT || n == LX_LSTAT || n == LX_NEWFSTATAT || n == LX_STATX || n == LX_STATFS || n == LX_FSTATFS
+    || n == LX_POLL || n == LX_PPOLL || n == LX_FUTEX || n == LX_GETCWD || n == LX_READLINK || n == LX_READLINKAT
+    || n == LX_GETDENTS || n == LX_GETDENTS64 || n == LX_CLOCK_GETTIME || n == LX_GETTIMEOFDAY || n == LX_GETRANDOM || n == LX_UNAME;
+}
+
+/// Process p's call n is over. If it answered EFAULT with no page free, a
+/// buffer that is the caller's may have had no page to go to: that is no
+/// error of the program's, which a fault on the same page would not see.
+/// Finds memory as oom_fault does, and says whether to make the call again.
+/// (With a bad address the second answer, with a page free, is EFAULT.)
+fn oom_call(k: &mut Kernel, con: &mut Con, p: u64, n: u64) -> bool
+  requires kok(k) && con_ok(con) && 1 <= p && p < NPROC
+  ensures kok(k) && con_ok(con)
+{
+  if pget(k.procs, p, F_REGS + R_RAX) != EFAULT || !oom_again(n) {
+    return false;
+  }
+  let oo = oom_fault(&mut k, &mut con, p, true);
+  return oo == OOM_RETRY || oo == OOM_WAIT;
 }
 
 /// Process p faulted and nothing could map the page. If that is because no

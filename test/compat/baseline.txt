@@ -840,6 +840,7 @@ t_ipc: fstat on an open FIFO shows the file lstat shows
 t_ipc: isatty(0)
 t_ipc: mkfifo
 t_ipc: pipe
+t_ipc: a zero-length read of an empty pipe is 0 at once
 t_ipc: pipe across fork
 t_ipc: pipe holds 64 KiB, then EAGAIN
 t_ipc: pipe2
@@ -1405,6 +1406,9 @@ t_nsioctl: namespace files have a device of their own (nsfs), shared by all of t
 t_nsioctl: a zombie has no namespace links to open
 t_nsioctl: a thread's directory has namespace links, /proc has none
 t_nsioctl: an inner user namespace's parent is the outer one, seen from outside only
+t_oomcall: read into a page that was not written yet
+t_oomcall: getrandom into a page shared with a child
+t_oomcall: a bad address is still EFAULT
 t_pidapi: clone with CLONE_VM|CLONE_VFORK|CLONE_PIDFD stores a pidfd
 t_pidapi: waitid(P_PIDFD) on it reports the child's status
 t_pidapi: clone3 CLONE_PIDFD and CLONE_PARENT_SETTID at one address is EINVAL

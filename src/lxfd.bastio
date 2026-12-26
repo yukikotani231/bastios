@@ -2154,6 +2154,9 @@ fn pipe_read1(k: &mut Kernel, pid: u64, p: u64, va: u64, n: u64) -> u64
   ensures kok(k)
   ensures lx_count_or_fail(result, n)
 {
+  if n == 0 {
+    return 0;                               // at once, whatever the pipe holds
+  }
   let mut r = pipe_ring(k.pipes, p);
   let count = r.n;
   if count == 0 {
@@ -2161,9 +2164,6 @@ fn pipe_read1(k: &mut Kernel, pid: u64, p: u64, va: u64, n: u64) -> u64
       return 0;                             // every writer has gone
     }
     return EAGAIN;                          // (a FIFO no writer has opened yet waits for one)
-  }
-  if n == 0 {
-    return 0;
   }
   let want = smaller(smaller(n, count), XFER);
   pipe_ring_out(&mut k, p, 0, r.h, want);

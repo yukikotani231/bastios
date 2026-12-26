@@ -255,6 +255,9 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 
 ### Fixed
+- `clone`'s exit signal is for the parent that chose it: a sibling (`CLONE_PARENT`) has its maker's, and a new program in the child or the parent, or a new parent, makes it `SIGCHLD`. A program could end the one that started it, whoever that ran as.
+- A system call that finds no page for the caller's buffer while memory is full waits for the out-of-memory killer, as a fault does, and goes on. It answered `EFAULT`, which ended a shell when another program filled the memory.
+- `read` of 0 bytes from an empty pipe returns 0 at once.
 - Security: an ordinary user can no longer use up the tables all processes share (open files, processes, unix, UDP, TCP and netlink sockets, pseudo-terminals, epoll, timers, inotify, io_uring, AF_ALG, message queues, semaphores, keys, seccomp filters, Landlock rulesets, namespaces and their mounts) so that root gets none: the last eighth of each needs `CAP_SYS_RESOURCE`. `RLIMIT_NPROC` also counts threads and what `vfork` and `posix_spawn` make, which went past it.
 - An `io_uring` ring is freed when no descriptor leads to it any more. It was kept while its process lived, and taken from a child that had inherited it when that process ended.
 - Security: descriptors in flight over a unix socket that nobody can receive any more are closed: those of sockets sent over each other (or one over itself) and then closed, of a listener closed with connections it had not accepted, and of a message whose buffers were bad. They stayed allocated until power off, so any user could use up the machine's 128 socket channels and 4096 open files.
