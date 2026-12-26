@@ -260,6 +260,7 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Fixed
 - A file could vanish from the disk: in a directory made less than about 0.1 s earlier, a file made in the slot of one just removed (`mkdir d; echo a > d/a; rm d/a; echo b > d/b`) was gone after the next commit. The commit holds back the entries of a new directory until the directory itself is on the disk, and it noted such a slot twice and restored it as free. `test/compat/progs/t_fsmodel.c` checks random file operations against a model and finds it.
+- `mmap` gives cached file pages back (and swaps some out) before it says ENOMEM, as a page fault already did. A `MAP_SHARED` mapping of a file takes its pages from the page cache, so on a machine whose free memory had gone to cached file data it failed although the cache could have made room. A shared mapping that runs out of pages part way also gives back the pages and address space it had taken.
 - An RTC alarm (`RTC_WKALM_RD`, `RTC_ALM_READ`, `/sys/class/rtc/rtc0/wakealarm`) reads back the time it was set for. It was stored as a kernel wall-clock second and turned back into clock time on each read; the CMOS clock and the kernel's wall clock turn their seconds at different moments, so a read in part of a second gave a time 1 s off.
 - The real-time share (95%) counts its period in the processor's own ticks, not the bootstrap processor's: under an emulator on a busy host a processor's ticks lag, and its non-real-time threads then got no turn at all while a `SCHED_FIFO` thread spun.
 
