@@ -397,6 +397,31 @@ t_file: a write of many unaligned blocks is not short
 t_file: two hundred attributes on one file
 t_hintdyn: after an mmap hint far below the mmap area, a large mapping still finds room
 t_hintdyn: an mmap hint far below the mmap area leaves libc's pages out of the space mmap hands out
+t_inet6: a listener on :: gets a port
+t_inet6: it accepts a connection to ::1
+t_inet6: whose peer is ::1
+t_inet6: and whose own address is ::1
+t_inet6: it accepts a connection to 127.0.0.1
+t_inet6: whose peer is ::ffff:127.0.0.1
+t_inet6: and whose own address is ::ffff:127.0.0.1
+t_inet6: an AF_INET6 socket connects to a mapped address
+t_inet6: /proc/net/tcp6 lists the listener
+t_inet6: ::1 and 127.0.0.1 are different addresses to bind the same port on
+t_inet6: a listener on ::1 is not reached at 127.0.0.1
+t_inet6: a listener on :: cannot have the port of one on ::1
+t_inet6: a UDP socket connects to ::1
+t_inet6: a datagram arrives from ::1
+t_inet6: a connected socket takes no datagram from anyone else
+t_inet6: and the ones from its peer
+t_inet6: /proc/net/udp6 lists the socket on ::1
+t_inet6: AF_UNSPEC takes the peer away
+t_inet6: a datagram nobody takes is ECONNREFUSED
+t_inet6: an address length too short for sockaddr_in6 is EINVAL
+t_inet6: binding to an address that is not ours is EADDRNOTAVAIL
+t_inet6: an AF_INET socket refuses an IPv6 address
+t_inet6: getaddrinfo takes ::1
+t_inet6: a passive lookup gives an address of each family
+t_inet6: /proc/net/if_inet6 lists ::1
 t_inotify: /proc/sys/fs/inotify/max_queued_events
 t_inotify: /proc/sys/fs/inotify/max_user_instances
 t_inotify: /proc/sys/fs/inotify/max_user_watches
