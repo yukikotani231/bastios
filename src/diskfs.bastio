@@ -87,12 +87,14 @@
 import "blk.bastio";
 import "diskq.bastio";
 import "smaller.bastio";
+import "span.bastio";
 import "core/endian.bastio";
 import "core/bitmap.bastio";
 import "core/csum.bastio";
 import "core/bytes.bastio";
 
 const READ_AHEAD: u64 = 32;           // blocks fetched at once when a file is read in a row (one command: VIO_BATCH)
+const MD_MAX: u64 = 256;               // the longest directory path disk_look remembers
 const LK_BYTES: u64 = 4096;            // the flags of disk_links' filter (DiskFs.lkb)
 const DSLOTS: u64 = 262144;           // directory entries, at most (16384 directory blocks: 512 named by the superblock, the rest by extension blocks)
 const BATCH_MAX: u64 = 256;              // blocks a batch of writes makes before it commits, at most (disk_write)
@@ -227,11 +229,16 @@ struct DiskFs {
   plo: u64,             // the file system's first sector on the device: 0 for a whole disk, the start of the BastiOS partition of a GPT otherwise (a multiple of BSECT, at most PLO_MAX)
   raw: bool,            // mounted with no file system, left for raw sector access (the boot option `install`)
   links: bool,          // a hard link entry may exist: false lets disk_links skip counting them
+  pm: Bytes,            // 8 bytes a directory block: bit p % 64 is set once an entry of directory p was put in it (pm_note), so that listing p passes over the other blocks (pm_none). Blocks past its end are not known
+  md: Bytes,            // the path of the directory last found (mdl bytes, MD_MAX at most; 0: none), and
+  mdl: u64,
+  mdp: u64,             // its entry, for disk_look: one name after another in a directory finds it once. Any directory that is removed or renamed clears it
+  lkl: u64,             // the last entry made a hard link: where disk_link_to looks first
   lkb: Bytes,           // LK_BYTES flags: byte t % LK_BYTES is set once an entry t may have had a hard link made to it, so that disk_links can tell most files have none without counting
 }
 
 spec fn disk_ok(d: &DiskFs) -> bool {
-  blk_ok(d.dev) && d.plo <= PLO_MAX && d.dcap >= DIR_START && d.dcap <= DIR_BLOCKS && blen(d.dir) == d.dcap * BLOCK && d.slots <= d.dcap * DPB && blen(d.sb) == BLOCK && blen(d.lkb) == LK_BYTES && d.ecap >= EXT_START && d.ecap <= EXT_MAX && blen(d.ext) == d.ecap * BLOCK && d.next <= d.ecap && blen(d.sec) == SECTOR && blen(d.root) == BLOCK && blen(d.sp) == BLOCK
+  blk_ok(d.dev) && d.plo <= PLO_MAX && d.dcap >= DIR_START && d.dcap <= DIR_BLOCKS && blen(d.dir) == d.dcap * BLOCK && d.slots <= d.dcap * DPB && blen(d.sb) == BLOCK && blen(d.lkb) == LK_BYTES && blen(d.md) == MD_MAX && d.ecap >= EXT_START && d.ecap <= EXT_MAX && blen(d.ext) == d.ecap * BLOCK && d.next <= d.ecap && blen(d.sec) == SECTOR && blen(d.root) == BLOCK && blen(d.sp) == BLOCK
     && blen(d.la) == BLOCK && blen(d.lb) == BLOCK && blen(d.data) == BLOCK && blen(d.d2) == BLOCK && dq_ok(d.q)
     && bits_ok(d.used) && d.blocks <= d.used.n && d.used.n <= MAX_BLOCKS && d.slots <= DSLOTS
     && len(d.pb) == BATCH_MAX && len(d.ob) == OB_MAX && d.pn <= d.bmax && d.on <= d.bmax + 8 && d.bmax <= BATCH_MAX && d.bmax >= BATCH_LOW && d.pw <= DSLOTS && d.free0 <= DSLOTS
@@ -821,6 +828,7 @@ fn dir_room(d: &mut DiskFs, blocks: u64) -> bool
   d.dir = nd;
   d.dcap = n;
   bfree(prev);
+  pm_build(&mut d);
   return true;
 }
 
@@ -1407,7 +1415,7 @@ fn disk_mount(dev: Blk, mode: u64, cslots: u64) -> DiskFs
   }
   let mut d = DiskFs { dev: dev, dir: balloc(DIR_START * BLOCK), dcap: DIR_START, sb: balloc(BLOCK), ext: balloc(EXT_START * BLOCK), ecap: EXT_START, next: 0, sec: balloc(SECTOR), root: balloc(BLOCK), sp: balloc(BLOCK),
     la: balloc(BLOCK), lb: balloc(BLOCK), data: balloc(BLOCK), d2: balloc(BLOCK), q: dq_new(nc), ra_root: 0, ra_at: 0, ra_next: 0, txn: 0, pw: 0, mr: 0, ma: 0, pb: alloc(BATCH_MAX), pn: 0, bmax: bmax, ob: alloc(OB_MAX), on: 0, pt: 0, pd: alloc(PD_MAX), pdn: 0, pf: alloc(PD_MAX), pdd: alloc(PDD_MAX), pddn: 0, pde: alloc(PDE_MAX), pden: 0, pek: alloc(PDE_MAX), ppt: 0, pr: 0, tick: 0,
-    used: bits_new(n), blocks: 0, slots: 0, hint: DATA_B0, ix: balloc(0), ixn: 0, fr: alloc(FR_MAX), frn: 0, dead: alloc(DEAD_MAX), deadn: 0, left: 0, spare: 0, vac: 0, vt: alloc(VAC_MAX), ixmin: ixmin, free0: 0, foreign: false, links: true, lkb: balloc(LK_BYTES), psz: total, plo: 0, raw: mode == DM_RAW };
+    used: bits_new(n), blocks: 0, slots: 0, hint: DATA_B0, ix: balloc(0), ixn: 0, fr: alloc(FR_MAX), frn: 0, dead: alloc(DEAD_MAX), deadn: 0, left: 0, spare: 0, vac: 0, vt: alloc(VAC_MAX), ixmin: ixmin, free0: 0, foreign: false, links: true, pm: balloc(0), md: balloc(MD_MAX), mdl: 0, mdp: 0, lkl: DSLOTS, lkb: balloc(LK_BYTES), psz: total, plo: 0, raw: mode == DM_RAW };
   if mode == DM_RAW {
     return d;
   }
@@ -1575,6 +1583,7 @@ fn disk_mount(dev: Blk, mode: u64, cslots: u64) -> DiskFs
   d.slots = slots;
   d.links = seen;
   ix_rebuild(&mut d);
+  pm_build(&mut d);
   return d;
 }
 
@@ -1600,6 +1609,8 @@ fn disk_unmount_now(d: DiskFs) -> Blk
   bfree(d.ext);
   bfree(d.ix);
   bfree(d.lkb);
+  bfree(d.md);
+  bfree(d.pm);
   bfree(d.sec);
   bfree(d.root);
   bfree(d.sp);
@@ -1769,6 +1780,9 @@ fn dent_clear(d: &mut DiskFs, i: u64)
   if cast[u64](dent_byte(d, i, E_NLEN)) > DNAME_HEAD && dent_cont(d, i) {
     dent_setb(&mut d, i + 1, E_KIND, 0);
   }
+  if dent_byte(d, i, E_KIND) == 2 {
+    d.mdl = 0;                        // a directory goes: disk_look's may be it
+  }
   dent_setb(&mut d, i, E_KIND, 0);
 }
 
@@ -1828,6 +1842,46 @@ fn dent_set(d: &mut DiskFs, i: u64, f: u64, x: u64)
 {
   if i < d.dcap * DPB {
     put_u64(&mut d.dir, i * DENT + f, x);
+    if f == E_PARENT {
+      pm_note(&mut d.pm, i, x);
+    }
+  }
+}
+
+/// Notes in pm (DiskFs.pm) that entry i is in directory p.
+fn pm_note(pm: &mut Bytes, i: u64, p: u64)
+  ensures blen(pm) == old(blen(pm))
+{
+  let at = i / DPB * 8;
+  if at < blen(pm) && blen(pm) - at >= 8 {
+    store_le64(&mut pm, at, load_le64(pm, at) | (1 << (p % 64)));
+  }
+}
+
+/// Does the directory block of entry i surely hold no entry of directory p?
+fn pm_none(d: &DiskFs, i: u64, p: u64) -> bool {
+  let at = i / DPB * 8;
+  if at >= blen(d.pm) || blen(d.pm) - at < 8 {
+    return false;
+  }
+  return (load_le64(d.pm, at) >> (p % 64)) % 2 == 0;
+}
+
+/// Builds pm from the directory: at mount, and when the room for the
+/// directory grows. Without memory for it nothing is passed over.
+fn pm_build(d: &mut DiskFs)
+  requires disk_ok(d)
+  ensures disk_ok(d) && d.dcap == old(d.dcap) && d.slots == old(d.slots)
+{
+  let prev = d.pm;
+  d.pm = try_balloc(d.dcap * 8);
+  bfree(prev);
+  let mut i = 0;
+  while i < d.slots && i < DSLOTS
+    invariant i <= DSLOTS && disk_ok(d) && d.dcap == old(d.dcap) && d.slots == old(d.slots)
+  {
+    pm_note(&mut d.pm, i, dent_get(d, i, E_PARENT));
+    i = i + 1;
   }
 }
 
@@ -1871,14 +1925,14 @@ fn dent_named(d: &DiskFs, i: u64, name: &Bytes, from: u64, n: u64) -> bool
     return false;
   }
   if n <= DNAME_HEAD {
-    return bytes_span_eq(d.dir, i * DENT + E_NAME, name, from, n);
+    return span_same(d.dir, i * DENT + E_NAME, name, from, n);
   }
   if !dent_cont(d, i) {
     return false;
   }
   assert (i + 1) * DENT + DENT <= blen(d.dir);
-  return bytes_span_eq(d.dir, i * DENT + E_NAME, name, from, DNAME_HEAD)
-    && bytes_span_eq(d.dir, (i + 1) * DENT + E_XNAME, name, from + DNAME_HEAD, n - DNAME_HEAD);
+  return span_same(d.dir, i * DENT + E_NAME, name, from, DNAME_HEAD)
+    && span_same(d.dir, (i + 1) * DENT + E_XNAME, name, from + DNAME_HEAD, n - DNAME_HEAD);
 }
 
 // The index of names. A directory with more than IX_MIN entries has a hash
@@ -1894,32 +1948,49 @@ fn dent_named(d: &DiskFs, i: u64, name: &Bytes, from: u64, n: u64) -> bool
 fn ix_cell(d: &DiskFs, c: u64) -> u64
   requires disk_ok(d) && blen(d.ix) == IX_BYTES && c < IX_CELLS
 {
-  return cast[u64](bget(d.ix, 4 * c)) + cast[u64](bget(d.ix, 4 * c + 1)) * 256
-    + cast[u64](bget(d.ix, 4 * c + 2)) * 65536 + cast[u64](bget(d.ix, 4 * c + 3)) * 16777216;
+  return cast[u64](load_le32(d.ix, 4 * c));
 }
 
 fn ix_put(d: &mut DiskFs, c: u64, v: u64)
   requires disk_ok(d) && blen(d.ix) == IX_BYTES && c < IX_CELLS && v <= DSLOTS
   ensures disk_ok(d)
 {
-  bset(&mut d.ix, 4 * c, cast[u8](v % 256));
-  bset(&mut d.ix, 4 * c + 1, cast[u8](v / 256 % 256));
-  bset(&mut d.ix, 4 * c + 2, cast[u8](v / 65536 % 256));
-  bset(&mut d.ix, 4 * c + 3, cast[u8](v / 16777216 % 256));
+  store_le32(&mut d.ix, 4 * c, cast[u32](v));
 }
 
-/// The first cell to look at for the name m[from..from + n] in directory p.
-fn ix_hash(p: u64, m: &Bytes, from: u64, n: u64) -> u64
+/// h with m[from..from + n] mixed in, eight bytes at a time.
+fn ix_mix(h0: u64, m: &Bytes, from: u64, n: u64) -> u64
   requires from + n <= blen(m)
-  ensures result < IX_CELLS
 {
-  let mut h = wrap_mul(wrap_add(p, 1), 0x9E3779B97F4A7C15);
+  let mut h = h0;
   let mut j = 0;
+  while j + 8 <= n
+    invariant j <= n && from + n <= blen(m)
+  {
+    h = wrap_mul(h ^ load_le64(m, from + j), 0x9E3779B97F4A7C15);
+    h = h ^ (h >> 32);
+    j = j + 8;
+  }
   while j < n
     invariant j <= n && from + n <= blen(m)
   {
     h = wrap_mul(h ^ cast[u64](bget(m, from + j)), 0x100000001B3);
     j = j + 1;
+  }
+  return h;
+}
+
+/// The first cell to look at for the name m[from..from + n] in directory p.
+/// (Its first DNAME_HEAD bytes and the rest are mixed in apart, as an entry
+/// holds them.)
+fn ix_hash(p: u64, m: &Bytes, from: u64, n: u64) -> u64
+  requires from + n <= blen(m)
+  ensures result < IX_CELLS
+{
+  let a = smaller(n, DNAME_HEAD);
+  let mut h = ix_mix(wrap_mul(wrap_add(p, 1), 0x9E3779B97F4A7C15), m, from, a);
+  if n > a {
+    h = ix_mix(h, m, from + a, n - a);
   }
   return (h ^ (h >> 32)) % IX_CELLS;
 }
@@ -1930,22 +2001,23 @@ fn ix_hash_ent(d: &DiskFs, p: u64, i: u64, n: u64) -> u64
   requires disk_ok(d) && i < DSLOTS && n <= DNAME_MAX
   ensures result < IX_CELLS
 {
-  if n <= DNAME_HEAD && i < d.slots {
-    assert (i + 1) * DENT <= blen(d.dir);
-    return ix_hash(p, d.dir, i * DENT + E_NAME, n);
+  if i >= d.slots {
+    return 0;
   }
-  let mut h = wrap_mul(wrap_add(p, 1), 0x9E3779B97F4A7C15);
-  let mut j = 0;
-  while j < n
-    invariant j <= n && n <= DNAME_MAX
-  {
-    h = wrap_mul(h ^ cast[u64](dname_byte(d, i, j)), 0x100000001B3);
-    j = j + 1;
+  assert (i + 1) * DENT <= blen(d.dir);
+  let a = smaller(n, DNAME_HEAD);
+  let mut h = ix_mix(wrap_mul(wrap_add(p, 1), 0x9E3779B97F4A7C15), d.dir, i * DENT + E_NAME, a);
+  if n > a && i + 1 < d.slots {
+    assert (i + 2) * DENT <= blen(d.dir);
+    h = ix_mix(h, d.dir, (i + 1) * DENT + E_XNAME, n - a);
   }
   return (h ^ (h >> 32)) % IX_CELLS;
 }
 
-/// Gives live entry i (i < d.slots) a cell.
+/// Gives live entry i (i < d.slots) a cell: the first on its name's way that
+/// is empty, already i's, or left by an entry that is gone. So a program that
+/// makes and removes one name again and again (a lock file) does not leave a
+/// longer way behind each time.
 fn ix_add(d: &mut DiskFs, i: u64)
   requires disk_ok(d) && i < DSLOTS
   ensures disk_ok(d)
@@ -1963,15 +2035,24 @@ fn ix_add(d: &mut DiskFs, i: u64)
   }
   let mut c = ix_hash_ent(d, dent_parent(d, i), i, n);
   let mut t = 0;
-  while t < IX_CELLS && ix_cell(d, c) != 0
+  while t < IX_CELLS
     invariant t <= IX_CELLS && c < IX_CELLS && blen(d.ix) == IX_BYTES && disk_ok(d)
   {
+    let v = ix_cell(d, c);
+    if v == 0 {
+      ix_put(&mut d, c, i + 1);
+      d.ixn = smaller(d.ixn + 1, IX_MAX);
+      return;
+    }
+    if v == i + 1 {
+      return;
+    }
+    if v > DSLOTS || !dent_live(d, v - 1) {
+      ix_put(&mut d, c, i + 1);
+      return;
+    }
     c = (c + 1) % IX_CELLS;
     t = t + 1;
-  }
-  if t < IX_CELLS {
-    ix_put(&mut d, c, i + 1);
-    d.ixn = d.ixn + 1;
   }
 }
 
@@ -2076,10 +2157,14 @@ fn disk_has_children(d: &DiskFs, p: u64) -> bool
   while i < d.slots
     invariant i <= d.slots && d.slots <= DSLOTS
   {
-    if dent_live(d, i) && dent_parent(d, i) == p {
-      return true;
+    if i % DPB == 0 && pm_none(d, i, p) {
+      i = smaller(i + DPB, d.slots);
+    } else {
+      if dent_live(d, i) && dent_parent(d, i) == p {
+        return true;
+      }
+      i = i + 1;
     }
-    i = i + 1;
   }
   return false;
 }
@@ -2116,6 +2201,44 @@ fn disk_find(d: &DiskFs, name: &Bytes, from: u64, n: u64) -> u64
     s = e + 1;
   }
   return DSLOTS;
+}
+
+/// disk_find, remembering the directory: a call that follows for a name in
+/// the same one starts there.
+fn disk_look(d: &mut DiskFs, name: &Bytes, from: u64, n: u64) -> u64
+  requires disk_ok(d) && from + n <= blen(name)
+  ensures disk_ok(d) && result <= DSLOTS
+{
+  let end = from + n;
+  let mut k = end;
+  while k > from && bget(name, k - 1) != 47
+    invariant from <= k && k <= end && end <= blen(name)
+  {
+    k = k - 1;
+  }
+  if k == end {
+    return DSLOTS;                    // no last component
+  }
+  if k == from {
+    return disk_child(d, DTOP, name, from, n);
+  }
+  let m = k - 1 - from;               // the directory: name[from..from + m]
+  if m == 0 {
+    return DSLOTS;
+  }
+  if m > MD_MAX || m != d.mdl || !span_same(d.md, 0, name, from, m) {
+    let p = disk_find(d, name, from, m);
+    if p >= DSLOTS || !dent_dir(d, p) {
+      return DSLOTS;
+    }
+    if m > MD_MAX {
+      return disk_child(d, p, name, k, end - k);
+    }
+    bytes_copy_span(&mut d.md, 0, name, from, from + m);
+    d.mdl = m;
+    d.mdp = p;
+  }
+  return disk_child(d, d.mdp, name, k, end - k);
 }
 
 /// Notes that a rename gave up the name with hash h (ix_hash), which the disk
@@ -2212,6 +2335,9 @@ fn disk_link_to(d: &DiskFs, t: u64) -> u64
   if !d.links || bget(d.lkb, t % LK_BYTES) == 0 {
     return DSLOTS;
   }
+  if d.lkl < DSLOTS && disk_link_of(d, d.lkl) == t {
+    return d.lkl;
+  }
   let mut i = 0;
   while i < d.slots
     invariant i <= d.slots && d.slots <= DSLOTS
@@ -2233,23 +2359,35 @@ fn lk_mark(d: &mut DiskFs, t: u64)
   bset(&mut d.lkb, t % LK_BYTES, 1);
 }
 
-/// How many hard links name entry t, besides its own name.
-fn disk_links(d: &DiskFs, t: u64) -> u64
+/// How many hard links name entry t, besides its own name. A count that
+/// finds no link behind t's flag takes the flag down, so that a file whose
+/// link is gone (each object git writes) is counted for once, not at every
+/// stat.
+fn disk_links(d: &mut DiskFs, t: u64) -> u64
   requires disk_ok(d)
+  ensures disk_ok(d)
   ensures result <= DSLOTS
 {
   if !d.links || bget(d.lkb, t % LK_BYTES) == 0 {
     return 0;
   }
   let mut c = 0;
+  let mut held = false;                     // a link to an entry that shares t's flag
   let mut i = 0;
   while i < d.slots
     invariant i <= d.slots && d.slots <= DSLOTS && c <= i
   {
-    if disk_link_of(d, i) == t {
+    let l = disk_link_of(d, i);
+    if l == t {
       c = c + 1;
     }
+    if l < DSLOTS && l % LK_BYTES == t % LK_BYTES {
+      held = true;
+    }
     i = i + 1;
+  }
+  if !held {
+    bset(&mut d.lkb, t % LK_BYTES, 0);
   }
   return c;
 }
@@ -2264,12 +2402,12 @@ fn same_name(d: &DiskFs, i: u64, t: u64) -> bool
   if i >= d.dcap * DPB || t >= d.dcap * DPB {
     return false;
   }
-  if !bytes_span_eq(d.dir, i * DENT + E_NAME, d.dir, t * DENT + E_NAME, DENT - E_NAME) {
+  if !span_same(d.dir, i * DENT + E_NAME, d.dir, t * DENT + E_NAME, DENT - E_NAME) {
     return false;
   }
   if cast[u64](dent_byte(d, i, E_NLEN)) > DNAME_HEAD {
     return dent_cont(d, i) && dent_cont(d, t) && i + 1 < d.dcap * DPB && t + 1 < d.dcap * DPB
-      && bytes_span_eq(d.dir, (i + 1) * DENT + E_XNAME, d.dir, (t + 1) * DENT + E_XNAME, DNAME_MAX - DNAME_HEAD);
+      && span_same(d.dir, (i + 1) * DENT + E_XNAME, d.dir, (t + 1) * DENT + E_XNAME, DNAME_MAX - DNAME_HEAD);
   }
   return true;
 }
@@ -2503,6 +2641,7 @@ fn disk_entry(d: &mut DiskFs, name: &Bytes, from: u64, n: u64, dir: bool, link: 
         dent_setb(&mut d, i, E_KIND, cast[u8](K_LINK));
         dent_set(&mut d, i, E_LINK, link);
         d.links = true;
+        d.lkl = i;
         lk_mark(&mut d, link);
       } else {
         dent_setb(&mut d, i, E_KIND, 1);
@@ -2559,6 +2698,7 @@ fn disk_move(d: &mut DiskFs, i: u64, name: &Bytes, from: u64, n: u64, over: u64)
   // together, after the data. Any other kind is written at once.
   let lazy = i < DSLOTS && dent_byte(d, i, E_KIND) == 1;
   if !lazy {
+    d.mdl = 0;                        // disk_look's directory may be i, or under it
     disk_drain(&mut d);               // queued writes reach the disk first
   }
   if !dent_live(d, i) {

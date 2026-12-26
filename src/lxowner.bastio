@@ -17,8 +17,9 @@ fn owner_there(k: &Kernel, ty: u64, id: u64) -> bool
     return 1 <= id && id < NPROC && state(k.procs, id) != FREE && state(k.procs, id) != ZOMBIE && is_linux(k.procs, id);
   }
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && kok(k)
   {
     if state(k.procs, p) != FREE && state(k.procs, p) != ZOMBIE && is_linux(k.procs, p) && pgid_of(k.procs, p) == id {
       return true;
@@ -190,8 +191,9 @@ fn sigio_send(k: &mut Kernel, h: u64)
     return;
   }
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && kok(k) && 1 <= s && s <= NSIG
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && kok(k) && 1 <= s && s <= NSIG
   {
     let live = state(k.procs, p) != FREE && state(k.procs, p) != ZOMBIE && is_linux(k.procs, p);
     let hit = (ty == F_OWNER_PGRP + 1 && pgid_of(k.procs, p) == id) || (ty != F_OWNER_PGRP + 1 && p == id);

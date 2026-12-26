@@ -166,15 +166,16 @@ fn lx_sysinfo(k: &mut Kernel, pid: u64, va: u64) -> u64
 {
   let mut procs = 0;
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && procs < p && kok(k) && pid < NPROC
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && procs < p && kok(k) && pid < NPROC
   {
     if state(k.procs, p) != FREE {
       procs = procs + 1;
     }
     p = p + 1;
   }
-  let nfree = count_free(k.mem.bm);
+  let nfree = free_pages(k.mem);
   xfer_zero(&mut k, SYSINFO_SIZE);
   // Uptime rounds up, as Linux's does, so that it is never less than /proc/uptime's
   // seconds rounded up; and it is the caller's time namespace's.
@@ -235,7 +236,7 @@ fn lx_statfs(k: &mut Kernel, pid: u64, va: u64, magic: u64, mflags: u64, lim: u6
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
-  let nfree = count_free(k.mem.bm);
+  let nfree = free_pages(k.mem);
   xfer_zero(&mut k, STATFS_SIZE);
   xfer_u64(&mut k.fs.xfer, 0, magic);             // f_type
   xfer_u64(&mut k.fs.xfer, 8, 4096);              // f_bsize
@@ -763,8 +764,9 @@ fn lx_setsid(k: &mut Kernel, pid: u64) -> u64
   // EPERM when a process group with the caller's id exists: the caller
   // leads one, or left one that still has members.
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && ptab_ok(k.procs)
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && ptab_ok(k.procs)
   {
     if state(k.procs, p) != FREE && pgid_of(k.procs, p) == pid {
       return EPERM;
@@ -809,8 +811,9 @@ fn lx_setpgid(k: &mut Kernel, pid: u64, target: u64, g: u64) -> u64
     // The group must already exist in t's session.
     let mut found = false;
     let mut p = 1;
-    while p < NPROC
-      invariant 1 <= p && p <= NPROC && ptab_ok(k.procs)
+    let pe = pid_end(k);
+    while p < pe
+      invariant 1 <= p && p <= pe && pe <= NPROC && ptab_ok(k.procs)
     {
       if state(k.procs, p) != FREE && pgid_of(k.procs, p) == want && sid_of(k.procs, p) == sid_of(k.procs, t) {
         found = true;

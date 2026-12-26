@@ -315,8 +315,9 @@ fn pty_hangup(k: &mut Kernel, p: u64)
     return;
   }
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && kok(k)
   {
     if is_linux(k.procs, q) && sid_of(k.procs, q) == sid {
       post_sig(&mut k, q, SIGHUP);
@@ -334,8 +335,9 @@ fn pty_signal(k: &mut Kernel, g: u64, s: u64)
     return;
   }
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && kok(k)
   {
     if is_linux(k.procs, q) && pgid_of(k.procs, q) == g {
       post_sig(&mut k, q, s);

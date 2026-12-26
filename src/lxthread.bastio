@@ -94,8 +94,9 @@ fn holder(k: &mut Kernel, g: u64) -> u64
   ensures kok(k) && result < NPROC
 {
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && kok(k)
   {
     if in_group(k.procs, q, g) && has_space(&mut k.spaces, q) {
       return q;
@@ -132,8 +133,9 @@ fn group_free(k: &mut Kernel, p: u64) -> bool
   }
   let g = tgid(k.procs, p);
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && kok(k)
   {
     if in_group(k.procs, q, g) && state(k.procs, q) == KILLED {
       return false;
@@ -303,8 +305,9 @@ fn thread_free(k: &mut Kernel, mmu: &Mmu, q: u64, g: u64)
   drop_fpu(&mut k.mem, take_fpu(&mut k.fpus, q));
   lx_fd_close_all(&mut k, q, false);
   let mut c = 1;
-  while c < NPROC
-    invariant 1 <= c && c <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while c < pe
+    invariant 1 <= c && c <= pe && pe <= NPROC && kok(k)
   {
     if pget(k.procs, c, F_PARENT) == q && state(k.procs, c) != FREE {
       pset(&mut k.procs, c, F_PARENT, g);
@@ -345,8 +348,9 @@ fn group_end(k: &mut Kernel, mmu: &Mmu, p: u64) -> u64
   }
   let mut busy = false;
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && kok(k)
   {
     if q != p && in_group(k.procs, q, g) {
       let st = state(k.procs, q);
@@ -367,8 +371,9 @@ fn group_end(k: &mut Kernel, mmu: &Mmu, p: u64) -> u64
     let moved = group_move(&mut k, mmu, h, g);
   }
   let mut r = 1;
-  while r < NPROC
-    invariant 1 <= r && r <= NPROC && kok(k)
+  let pe2 = pid_end(k);
+  while r < pe2
+    invariant 1 <= r && r <= pe2 && pe2 <= NPROC && kok(k)
   {
     if r != g && in_group(k.procs, r, g) {
       thread_free(&mut k, mmu, r, g);
@@ -811,8 +816,9 @@ fn thread_exec(k: &mut Kernel, mmu: &Mmu, pid: u64) -> u64
   }
   let mut busy = false;
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && kok(k)
   {
     if q != pid && in_group(k.procs, q, pid) {
       let st = state(k.procs, q);
@@ -1039,8 +1045,9 @@ fn futex_rt_first(k: &Kernel, pid: u64, g: u64, addr: u64) -> u64
   let mut bp = 0;
   let mut bat = 0;
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && best < NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && best < NPROC && kok(k)
   {
     if q != pid && (futex_waiting(k.procs, q, g, addr) || futex_polling(k.procs, q, g, addr)) {
       let r = rt_prio(k.procs, q);
@@ -1083,8 +1090,9 @@ fn futex_wake(k: &mut Kernel, pid: u64, addr: u64, n: u64) -> u64
   }
   let mut woken = 0;
   let mut q = 1;
-  while q < NPROC && first + woken < n
-    invariant 1 <= q && q <= NPROC && woken < q && kok(k)
+  let pe = pid_end(k);
+  while q < pe && first + woken < n
+    invariant 1 <= q && q <= pe && pe <= NPROC && woken < q && kok(k)
   {
     if q != pid && futex_wake_one(&mut k, q, g, addr) {
       woken = woken + 1;
@@ -1104,8 +1112,9 @@ fn futex_requeue(k: &mut Kernel, pid: u64, addr: u64, to: u64, n: u64) -> u64
   let g = futex_group(k.procs, pid, addr);
   let mut moved = 0;
   let mut q = 1;
-  while q < NPROC && moved < n
-    invariant 1 <= q && q <= NPROC && moved <= n && moved < q && kok(k)
+  let pe = pid_end(k);
+  while q < pe && moved < n
+    invariant 1 <= q && q <= pe && pe <= NPROC && moved <= n && moved < q && kok(k)
   {
     // A timed waiter between two tries (futex_polling) keeps the key it
     // finds in F_FUTEX on its next try (lx_futex), so it moves too.

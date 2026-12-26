@@ -130,8 +130,9 @@ fn nsk_live(k: &Kernel, kind: u64, id: u64) -> bool
     return true;
   }
   let mut q = 0;
-  while q < NPROC
-    invariant q <= NPROC && kok(k) && kind < NSK_N
+  let pe = pid_end(k);
+  while q < pe
+    invariant q <= pe && pe <= NPROC && kok(k) && kind < NSK_N
   {
     let s = pget(k.procs, q, F_STATE);
     if s != FREE && s != ZOMBIE && get(k.mns, nsk_at(kind, q)) == id {
@@ -1092,8 +1093,9 @@ fn kpid_of(k: &Kernel, obs: u64, v: u64) -> u64
     return NPROC;
   }
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && kok(k)
   {
     if v != 0 && pget(k.procs, q, F_STATE) != FREE && vp_in(k, q, o) == v {
       return q;
@@ -1173,8 +1175,9 @@ fn pidns_init(k: &Kernel, pid: u64) -> u64
     return 0;
   }
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && kok(k)
   {
     let s = pget(k.procs, q, F_STATE);
     if q != pid && s != FREE && s != ZOMBIE && nsk_of(k, NSK_PID, q) == o && get(k.mns, nsk_at(NSK_VPID, q)) == 1 {
@@ -1201,8 +1204,9 @@ fn pidns_exit(k: &mut Kernel, pid: u64)
     k.mns = set(k.mns, MNS_PN + s * PN_W + 2, 1);
   }
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && kok(k)
   {
     let st = pget(k.procs, q, F_STATE);
     if q != pid && st != FREE && st != ZOMBIE && pn_within(k, nsk_of(k, NSK_PID, q), o) {

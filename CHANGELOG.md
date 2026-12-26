@@ -262,6 +262,7 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 ### Changed
 - Reads from the disk go ahead of queued writes and flushes, and a file read in a row is fetched ahead of the reader (32 blocks, in one command).
 - Renaming or making a file commits the batch before it only when it takes a name a rename gave up since the last commit, or something was removed since then, not after any rename. So after a power cut some of the renames of the last 100 ms may be there and others not, in any combination, as files made then always could; a rename over a file comes after everything before it. `apk` renames each file it unpacks, and committed once for each.
+- Calls that walked a whole table no longer do: `link` and `unlink` on tmpfs, `statfs`, `sysinfo`, `/proc/meminfo`, `getrusage`, `futex` wake, `kill`, `munmap`, making and removing one name on the disk many times, and listing a directory of a disk with many files. `open` and `stat` look a name up once instead of twice.
 
 ### Fixed
 - `accept` returns connections in the order they were made, as on Linux. It took the lowest free slot of the kernel's table, so after other connections had come and gone a later one could be handed out first.

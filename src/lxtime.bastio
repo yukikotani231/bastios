@@ -167,8 +167,9 @@ fn sleepers_due(k: &mut Kernel)
   let now = k.ns;
   let mut left = false;
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && kok(k)
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && kok(k)
   {
     if state(k.procs, p) == TIMEWAIT {
       let w = pget(k.procs, p, F_RESTART);
@@ -746,8 +747,9 @@ fn post_proc_wv(k: &mut Kernel, p: u64, s: u64, word: u64, value: u64)
     let g = tgid(k.procs, p);
     let mut q = 1;
     let mut found = false;
-    while q < NPROC && !found
-      invariant 1 <= q && q <= NPROC && 1 <= at && at < NPROC && kok(k)
+    let pe = pid_end(k);
+    while q < pe && !found
+      invariant 1 <= q && q <= pe && pe <= NPROC && 1 <= at && at < NPROC && kok(k)
     {
       let st = state(k.procs, q);
       if st != FREE && st != ZOMBIE && tgid(k.procs, q) == g && !has_sig(pget(k.procs, q, F_SIGMASK), s) {
@@ -766,8 +768,9 @@ fn post_proc_wv(k: &mut Kernel, p: u64, s: u64, word: u64, value: u64)
       // Threads in sigtimedwait are asleep and look again; the first to run
       // takes the signal off the leader (sig_adopt).
       let mut q = 1;
-      while q < NPROC
-        invariant 1 <= q && q <= NPROC && kok(k)
+      let pe2 = pid_end(k);
+      while q < pe2
+        invariant 1 <= q && q <= pe2 && pe2 <= NPROC && kok(k)
       {
         if q != l && state(k.procs, q) == TIMEWAIT && tgid(k.procs, q) == tgid(k.procs, p) {
           pset(&mut k.procs, q, F_STATE, READY);

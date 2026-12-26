@@ -26,9 +26,11 @@ spec fn tracks(bm: &Buf, pool: &Pool) -> bool {
 }
 
 // The allocator: the bitmap and the pool it tracks, kept together. room[g]
-// is at least the number of free pages in group g, and nfree about the
-// number in the whole pool (a driver that takes its pages from the bitmap
-// itself leaves both too high).
+// is at least the number of free pages in group g (a driver that takes a
+// page itself, take_low_page, leaves it too high), and nfree the number in
+// the whole pool: free_pages, so that a statfs or /proc/meminfo need not
+// count the bitmap. Nothing proves the two agree; the power off counts and
+// says so if they do not.
 struct Mem { bm: Buf, pool: Pool, low: u64, room: Buf, nfree: u64 }
 
 spec fn mem_ok(m: &Mem) -> bool {
@@ -129,6 +131,18 @@ fn find_free(m: &mut Mem) -> u64
   return i;
 }
 
+/// The free pages, as kept by the functions that take and give them.
+fn free_pages(m: &Mem) -> u64
+  requires mem_ok(m)
+  ensures result <= len(m.bm)
+{
+  if m.nfree > len(m.bm) {
+    return len(m.bm);
+  }
+  return m.nfree;
+}
+
+/// The free pages, counted one by one.
 fn count_free(bm: &Buf) -> u64
   ensures result <= len(bm)
 {

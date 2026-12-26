@@ -456,8 +456,11 @@ fn src_named(k: &mut Kernel, pid: u64, n: u64) -> Src
     return Src { file: false, prog: prog, f: suid, size: slen(prog_image(prog)), nh: 0 };
   }
   k.perr = ENOENT;
-  let f = vfs_lookup(&mut k.fs, n);
   let raw = vfs_find(&mut k.fs, n);
+  let mut f = raw;
+  if raw != NO_FILE {
+    f = vfs_target(&mut k.fs, raw);         // (vfs_lookup, without looking the name up twice)
+  }
   if f == NO_FILE {
     if dir_at(&mut k, n) != NO_FILE {
       k.perr = EACCES;                      // a directory
@@ -1200,7 +1203,7 @@ fn lx_stat(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, buf: u64, follow: bo
     }
   }
   let pf = proc_node(k, n);
-  let mut m = path_meta(&mut k, n);
+  let mut m = path_meta_f(&mut k, n, found_f(k));
   if !follow && pf != 0 && is_ns_file(pf) {
     m = nsf_link_meta(pf);                  // lstat: the /proc/PID/ns link itself
   }
@@ -1245,6 +1248,15 @@ fn path_meta(k: &mut Kernel, n: u64) -> Meta
   requires kok(k) && n <= FNAME_MAX
   ensures kok(k)
 {
+  return path_meta_f(&mut k, n, NO_FILE);
+}
+
+/// path_meta, for a caller that may have looked the name up already: f0 is
+/// the file it names, or NO_FILE if the caller cannot tell.
+fn path_meta_f(k: &mut Kernel, n: u64, f0: u64) -> Meta
+  requires kok(k) && n <= FNAME_MAX && (f0 < HFILES || f0 == NO_FILE)
+  ensures kok(k)
+{
   let none = Meta { ok: false, mode: 0, size: 0, ino: 0, mtime: 0, own: 0 };
   let dev = dev_at(k.fs.xfer, n);
   if dev >= DEV_PTS && dev < DEV_PTS + PTY_N && !pty_live(k, dev - DEV_PTS) {
@@ -1266,7 +1278,7 @@ fn path_meta(k: &mut Kernel, n: u64) -> Meta
   if pf != 0 {
     return proc_file_meta(k, pf);
   }
-  let dl = dir_look(&mut k, n);
+  let dl = dir_look_with(&mut k, n, f0 != NO_FILE, f0);
   if dl.d != NO_FILE {
     return dir_meta(&mut k, dl.d);
   }
