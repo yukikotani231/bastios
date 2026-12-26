@@ -48,7 +48,7 @@ _s.bind(("127.0.0.1", 0))
 tcp_port = _s.getsockname()[1]
 _s.close()
 
-def boot(cpus, with_disk=False, virtio=False, nvme=False, nvme4k=False, ahci=False, net=False, subnet=None, card="virtio-net-pci", monitor=None, extra=(), qemu_bin="qemu-system-x86_64", kernel_path=None):
+def boot(cpus, with_disk=False, virtio=False, nvme=False, nvme4k=False, ahci=False, net=False, subnet=None, card="virtio-net-pci", usbnet=False, monitor=None, extra=(), qemu_bin="qemu-system-x86_64", kernel_path=None):
     drive = ["-drive", f"file={disk},format=raw,if=ide,index=0"] if with_disk else []
     if virtio:
         # The same disk as a virtio block device (src/virtio.bastio): sectors
@@ -76,6 +76,10 @@ def boot(cpus, with_disk=False, virtio=False, nvme=False, nvme4k=False, ahci=Fal
     # A virtio network card on QEMU's user-mode network (src/net.bastio).
     nic = ["-netdev", f"user,id=n0,hostfwd=udp:127.0.0.1:{udp_port}-:7,hostfwd=udp:127.0.0.1:{udp_port2}-:7000,hostfwd=tcp:127.0.0.1:{tcp_port}-:7001",
            "-device", f"{card},netdev=n0"] if net else ["-nic", "none"]
+    if usbnet and net:
+        # A USB network adapter (CDC ECM, src/xhci.bastio) behind QEMU's xHCI controller.
+        nic = ["-netdev", f"user,id=n0,hostfwd=udp:127.0.0.1:{udp_port}-:7,hostfwd=udp:127.0.0.1:{udp_port2}-:7000,hostfwd=tcp:127.0.0.1:{tcp_port}-:7001",
+               "-device", "qemu-xhci,id=xhci", "-device", "usb-net,netdev=n0,bus=xhci.0"]
     # (Without -nic none QEMU adds an e1000 of its own, which the kernel
     # would now drive.)
     if subnet:
@@ -1512,6 +1516,31 @@ for card in ("e1000e", "igb"):
     session(card, None, [
         ("ping", b"reply from 10.0.2.2"),
     ], halt=True, ready=family_ready(card))
+
+# A USB network adapter (CDC ECM, src/xhci.bastio) on QEMU's xHCI controller:
+# the stack sees it as a card whose frames the controller's poll moves. It
+# must get a DHCP lease and have a ping answered.
+def usbnet_ready():
+    global fails
+    ok = b"net: usb, mac 40:54:00:12:34:56" in out
+    print(("ok  " if ok else "FAIL"), "(usb-net boot) adapter found")
+    fails += not ok
+    t0 = time.time()
+    leased = False
+    while not leased and time.time() - t0 < 20:
+        mark = len(out)
+        qemu.stdin.write(b"ifconfig\r"); qemu.stdin.flush()
+        read_until(b"bastios> ", mark)
+        leased = b"(DHCP)" in out[mark:]
+        if not leased:
+            time.sleep(0.5)
+    print(("ok  " if leased else "FAIL"), f"(usb-net boot) DHCP lease ({time.time() - t0:.1f}s)")
+    fails += not leased
+qemu = boot(1, net=True, usbnet=True)
+session("usb-net", None, [
+    ("ping", b"reply from 10.0.2.2"),
+    ("ping 10.0.2.3", b"reply from 10.0.2.3"),
+], halt=True, ready=usbnet_ready)
 
 # An AWS ENA instead (src/ena.bastio). QEMU has no such card: the model in
 # tools/qemu-ena stands for it, in the QEMU build that script makes (QEMU_ENA

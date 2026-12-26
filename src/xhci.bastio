@@ -67,6 +67,9 @@
 //   sp.ctx  0: slot 6's device context; 2048: its control ring
 //   sp.pg   0: the serial port's bulk OUT ring; 1024: its IN ring;
 //           2048: the bytes being sent; 2560: the packet received
+//   nt.rings 0: the network adapter's bulk OUT ring; 1024: its IN ring;
+//           2048: the frame being sent
+//   nt.buf  0: the frame received
 //
 // and the scratchpad pages the controller asks for (`sps`: Intel's want 34
 // or so; QEMU's none), taken from the pool wherever they are free.
@@ -81,8 +84,8 @@ import "blkconst.bastio";
 import "navkeys.bastio";
 
 const XHCI_CLASS: u64 = 0x0C0330;      // serial bus controller, USB, xHCI
-const XHCI_PAGES: u64 = 13;
-const USB_AT: u64 = 32;                // the controller's pages: 32 .. 44
+const XHCI_PAGES: u64 = 15;
+const USB_AT: u64 = 32;                // the controller's pages: 32 .. 46
 const XHCI_SLOTS: u64 = 6;             // the keyboard's, the mouse's, the disk's, the serial port's, and two hubs'
 const MQ_N: u64 = 16;                  // mouse and key event packets kept, not yet taken
 const XHCI_DEPTH: u64 = 2;             // hubs followed: one on a root port, and one on that
@@ -98,6 +101,10 @@ const SER_IN_RING: u64 = 1024;         // in the serial page: the bulk OUT ring 
 const SER_TX_BUF: u64 = 2048;          // the bytes being sent (at most SER_TX_MAX),
 const SER_RX_BUF: u64 = 2560;          // and the packet received (at most SER_RX_MAX)
 const SER_TX_MAX: u64 = 512;
+const NET_IN_RING: u64 = 1024;         // in the network page: the bulk OUT ring is at 0, the IN ring here,
+const NET_TX_BUF: u64 = 2048;          // and the frame being sent (at most NET_MAX bytes); the frame received is at 0 of the second page
+const NET_MAX: u64 = 1600;             // the longest frame sent
+const NET_RX_LEN: u64 = 2048;          // the length of each transfer queued on the IN endpoint
 const SER_RX_MAX: u64 = 512;
 const RAW_AT: u64 = 3072;              // the control-transfer data area
 const RAW_LEN: u64 = 1024;
@@ -199,6 +206,26 @@ struct SerPort {
   dead: bool,         // did a transfer fail? The port is then ignored
 }
 
+/// A USB Ethernet adapter (CDC ECM: one frame per bulk transfer): a frame
+/// at a time is kept queued on its bulk IN endpoint and is waiting in `buf`
+/// from the transfer's end until `xhci_net_take` copies it out, which then
+/// queues the next; one frame at a time is on the OUT endpoint.
+struct NetPort {
+  rings: Dma,         // the bulk OUT ring, the bulk IN ring and the frame being sent
+  buf: Dma,           // the frame received
+  slot: u8,
+  in_dci: u64,
+  out_dci: u64,
+  in_at: u64,         // the IN and OUT rings' positions
+  out_at: u64,
+  mps: u64,           // the OUT endpoint's packet size
+  mac: u64,           // the adapter's address (0 if none was read)
+  rxn: u64,           // the length of the frame waiting in buf, 0 if none
+  on: bool,           // is there an adapter?
+  tx_busy: bool,      // is a frame on the OUT ring?
+  dead: bool,         // did a transfer fail? The adapter is then ignored
+}
+
 struct Xhci {
   regs: Mmio,
   dcbaa: Dma, cmd: Dma, evt: Dma, ctx: Dma, ctx2: Dma, inp: Dma, ep0: Dma, intr: Dma,
@@ -256,6 +283,7 @@ struct Xhci {
   bop: u64,           // what it is: BIO_READ, BIO_WRITE or BIO_FLUSH
   irq: bool,          // do events raise an interrupt (MSI-X)?
   sp: SerPort,         // the serial port
+  nt: NetPort,         // the network adapter
 }
 
 spec fn xhci_ok(x: &Xhci) -> bool {
@@ -400,6 +428,19 @@ fn evt_step(x: &mut Xhci) -> u64
         x.sp.tx_busy = false;
         if cc != CC_SUCCESS && cc != CC_SHORT {
           x.sp.dead = true;
+        }
+        return EV_TAKEN;
+      }
+    }
+    if x.nt.on && s == cast[u64](x.nt.slot) {
+      if e == x.nt.in_dci {
+        net_rx(&mut x, cc, cast[u64](x.ev_s & 0xFFFFFF));
+        return EV_TAKEN;
+      }
+      if e == x.nt.out_dci {
+        x.nt.tx_busy = false;
+        if cc != CC_SUCCESS && cc != CC_SHORT {
+          x.nt.dead = true;
         }
         return EV_TAKEN;
       }
@@ -660,8 +701,10 @@ fn dev_attach(x: &mut Xhci, p: u64, route: u64, tt: u64, speed: u64, depth: u64)
   }
   // The vendor, to tell an FTDI adapter (whose interface is vendor-specific).
   let mut vid = 0;
+  let mut ncfg = 1;
   if xhci_control(&mut x, s, 0x0012000001000680, 18, true) {
     vid = raw(&mut x, 8) + raw(&mut x, 9) * 256;
+    ncfg = raw(&mut x, 17);
   }
   // The configuration: a boot keyboard or boot mouse interface and its
   // interrupt IN endpoint, or a SCSI bulk-only mass-storage interface and
@@ -694,6 +737,17 @@ fn dev_attach(x: &mut Xhci, p: u64, route: u64, tt: u64, speed: u64, depth: u64)
   let mut spin = 0;
   let mut spout = 0;
   let mut in_ser = false;
+  let mut nface = 256;                // a CDC ECM control interface's number,
+  let mut nmac = 0;                   // its address's string index,
+  let mut ndat = 256;                 // the data interface,
+  let mut nalt = 0;                   // the setting of it that has the endpoints,
+  let mut calt = 0;                   // (the setting of the interface being read)
+  let mut nin = 0;
+  let mut nout = 0;
+  let mut npin = 0;
+  let mut npout = 0;
+  let mut in_net = false;
+  let mut rndis = false;              // an RNDIS function (not a serial port, whatever its data interface says)
   let mut i = 0;
   let mut in_kbd = false;
   let mut in_mouse = false;
@@ -704,6 +758,7 @@ fn dev_attach(x: &mut Xhci, p: u64, route: u64, tt: u64, speed: u64, depth: u64)
     invariant miface <= 256 && ein < 16 && eout < 16 && mpin < 2048 && mpout < 2048
     invariant sface <= 256 && cface <= 256 && skind <= SER_ACM && sin < 16 && sout < 16 && spin < 2048 && spout < 2048
     invariant riface <= 256 && rep < 16 && rmps < 2048 && rival <= 255
+    invariant nface <= 256 && nmac <= 255 && ndat <= 256 && nalt <= 255 && calt <= 255 && nin < 16 && nout < 16 && npin < 2048 && npout < 2048
   {
     let dl = raw(&mut x, i);
     let ty = raw(&mut x, i + 1);
@@ -733,13 +788,30 @@ fn dev_attach(x: &mut Xhci, p: u64, route: u64, tt: u64, speed: u64, depth: u64)
           cface = raw(&mut x, i + 2);
         }
         let inum = raw(&mut x, i + 2);
-        in_ser = ((class == 255 && vid == 0x0403) || class == 10) && x.sp.kind == SER_NONE && (sface == 256 || sface == inum);
+        calt = raw(&mut x, i + 3);
+        if class == 2 && sub == 2 && proto == 255 {
+          rndis = true;
+        }
+        if class == 2 && sub == 6 && nface == 256 && !x.nt.on {
+          nface = inum;
+        }
+        in_net = class == 10 && nface < 256 && !x.nt.on && (ndat == 256 || ndat == inum);
+        if in_net {
+          ndat = inum;
+        }
+        in_ser = ((class == 255 && vid == 0x0403) || class == 10) && x.sp.kind == SER_NONE && (sface == 256 || sface == inum) && nface == 256 && !rndis;
         if in_ser {
           sface = inum;
           skind = SER_FTDI;
           if class == 10 {
             skind = SER_ACM;
           }
+        }
+      } else if ty == 36 {
+        // A class-specific interface descriptor: the CDC Ethernet function's
+        // gives the string of the address.
+        if raw(&mut x, i + 2) == 15 && nmac == 0 && dl >= 4 {
+          nmac = raw(&mut x, i + 3);
         }
       } else if ty == 5 {
         let addr = raw(&mut x, i + 2);
@@ -764,6 +836,16 @@ fn dev_attach(x: &mut Xhci, p: u64, route: u64, tt: u64, speed: u64, depth: u64)
             mpout = size;
           }
         }
+        if in_net && attr == 2 {
+          if addr >= 128 && nin == 0 {
+            nin = addr & 15;
+            npin = size;
+            nalt = calt;
+          } else if addr < 128 && nout == 0 {
+            nout = addr & 15;
+            npout = size;
+          }
+        }
         if in_ser && attr == 2 {
           if addr >= 128 && sin == 0 {
             sin = addr & 15;
@@ -783,11 +865,97 @@ fn dev_attach(x: &mut Xhci, p: u64, route: u64, tt: u64, speed: u64, depth: u64)
   if miface < 256 && ein != 0 && eout != 0 && mpin != 0 && mpout != 0 {
     return msd_setup(&mut x, s, p, route, tt, speed, config, miface, ein, eout, mpin, mpout);
   }
+  if nface < 256 && ndat < 256 && nin != 0 && nout != 0 && npin != 0 && npout != 0 {
+    return net_setup(&mut x, s, p, route, tt, speed, config, nface, ndat, nalt, nmac, nin, nout, npin, npout);
+  }
   if sface < 256 && sin != 0 && sout != 0 && spin != 0 && spout != 0 {
     return ser_setup(&mut x, s, p, route, tt, speed, config, skind, cface, sin, sout, spin, spout);
   }
   if hub && depth < XHCI_DEPTH {
     return hub_setup(&mut x, s, p, route, tt, speed, depth, config);
+  }
+  // Nothing in the first configuration: an adapter with more of them (RNDIS
+  // or a vendor's first, CDC ECM after) may have the function in another.
+  if ncfg > 1 && !x.nt.on {
+    return net_find(&mut x, s, p, route, tt, speed, ncfg);
+  }
+  return dev_detach(&mut x, s);
+}
+
+/// Looks for a CDC ECM function in configurations 1 to ncfg - 1 (at most
+/// three) of the device on slot s, whose first configuration had nothing
+/// the driver uses, and sets it up (net_setup) if there is one, else gives
+/// the slot back.
+fn net_find(x: &mut Xhci, s: u64, p: u64, route: u64, tt: u64, speed: u64, ncfg: u64) -> bool
+  requires xhci_ok(x) && 1 <= s && s <= XHCI_SLOTS && p < 256 && speed < 16 && route < 256 && tt < 65536 && ncfg <= 255
+  ensures xhci_ok(x)
+{
+  let mut c = 1;
+  while c < ncfg && c < 4
+    invariant xhci_ok(x) && c >= 1
+  {
+    if xhci_control(&mut x, s, 0x0200000002000680 + c * 65536, 512, true) {
+      let total = raw(&mut x, 2) + raw(&mut x, 3) * 256;
+      let config = raw(&mut x, 5);
+      let mut nface = 256;
+      let mut nmac = 0;
+      let mut ndat = 256;
+      let mut nalt = 0;
+      let mut calt = 0;
+      let mut nin = 0;
+      let mut nout = 0;
+      let mut npin = 0;
+      let mut npout = 0;
+      let mut in_net = false;
+      let mut i = 0;
+      while i < total && i < 512
+        invariant xhci_ok(x) && nface <= 256 && nmac <= 255 && ndat <= 256 && nalt <= 255 && calt <= 255
+        invariant nin < 16 && nout < 16 && npin < 2048 && npout < 2048
+      {
+        let dl = raw(&mut x, i);
+        let ty = raw(&mut x, i + 1);
+        if dl < 2 {
+          i = 512;
+        } else {
+          if ty == 4 {
+            let class = raw(&mut x, i + 5);
+            let sub = raw(&mut x, i + 6);
+            let inum = raw(&mut x, i + 2);
+            calt = raw(&mut x, i + 3);
+            if class == 2 && sub == 6 && nface == 256 {
+              nface = inum;
+            }
+            in_net = class == 10 && nface < 256 && (ndat == 256 || ndat == inum);
+            if in_net {
+              ndat = inum;
+            }
+          } else if ty == 36 {
+            if raw(&mut x, i + 2) == 15 && nmac == 0 && dl >= 4 {
+              nmac = raw(&mut x, i + 3);
+            }
+          } else if ty == 5 && in_net {
+            let addr = raw(&mut x, i + 2);
+            let attr = raw(&mut x, i + 3) & 3;
+            let size = (raw(&mut x, i + 4) + raw(&mut x, i + 5) * 256) & 0x7FF;
+            if attr == 2 {
+              if addr >= 128 && nin == 0 {
+                nin = addr & 15;
+                npin = size;
+                nalt = calt;
+              } else if addr < 128 && nout == 0 {
+                nout = addr & 15;
+                npout = size;
+              }
+            }
+          }
+          i = i + dl;
+        }
+      }
+      if nface < 256 && ndat < 256 && nin != 0 && nout != 0 && npin != 0 && npout != 0 {
+        return net_setup(&mut x, s, p, route, tt, speed, config, nface, ndat, nalt, nmac, nin, nout, npin, npout);
+      }
+    }
+    c = c + 1;
   }
   return dev_detach(&mut x, s);
 }
@@ -867,8 +1035,9 @@ fn hub_setup(x: &mut Xhci, s: u64, p: u64, route: u64, tt: u64, speed: u64, dept
   let had_mouse = x.mlive;
   let had_msd = x.msd;
   let had_ser = x.sp.kind;
+  let had_net = x.nt.on;
   k = 1;
-  while k <= n && (!x.live || !x.mlive || x.msd == MSD_NONE || x.sp.kind == SER_NONE)
+  while k <= n && (!x.live || !x.mlive || x.msd == MSD_NONE || x.sp.kind == SER_NONE || !x.nt.on)
     invariant xhci_ok(x) && k >= 1 && n <= 15
   {
     if hub_status(&mut x, s, k) & 1 != 0 && hub_feature(&mut x, s, k, HUB_RESET, true) {
@@ -907,7 +1076,7 @@ fn hub_setup(x: &mut Xhci, s: u64, p: u64, route: u64, tt: u64, speed: u64, dept
     }
     k = k + 1;
   }
-  if x.live == had_kbd && x.mlive == had_mouse && x.msd == had_msd && x.sp.kind == had_ser {
+  if x.live == had_kbd && x.mlive == had_mouse && x.msd == had_msd && x.sp.kind == had_ser && x.nt.on == had_net {
     return dev_detach(&mut x, s);
   }
   return true;
@@ -1245,6 +1414,234 @@ fn xhci_ser_send(x: &mut Xhci, src: &Bytes, n: u64) -> u64
   xw(&mut x, x.db + cast[u64](x.sp.slot) * 4, cast[u32](x.sp.out_dci));
   x.sp.tx_busy = true;
   return m;
+}
+
+// ---------------------------------------------------------------- network adapter
+
+/// The value of a hexadecimal digit (an ASCII character), 16 if it is none.
+fn hex_digit(c: u64) -> u64
+  ensures result <= 16
+{
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55;
+  }
+  if c >= 97 && c <= 102 {
+    return c - 87;
+  }
+  return 16;
+}
+
+/// The byte of two hexadecimal digits at offsets `at` and `at + 2` of the
+/// last control transfer's data (UTF-16 characters), 256 if they are none.
+fn net_hex_byte(x: &mut Xhci, at: u64) -> u64
+  requires xhci_ok(x) && at < 4096
+  ensures xhci_ok(x) && result <= 256
+{
+  let h = hex_digit(raw(&mut x, at));
+  let l = hex_digit(raw(&mut x, at + 2));
+  if h >= 16 || l >= 16 {
+    return 256;
+  }
+  return h * 16 + l;
+}
+
+/// The address in the string descriptor `idx` (twelve hexadecimal digits in
+/// UTF-16, as a CDC Ethernet function's iMACAddress holds it): its six bytes
+/// as a number, first byte highest, or 0 if the string is not that.
+fn net_mac(x: &mut Xhci, s: u64, idx: u64) -> u64
+  requires xhci_ok(x) && 1 <= s && s <= XHCI_SLOTS && idx < 256
+  ensures xhci_ok(x) && result < 281474976710656
+{
+  if idx == 0 || !xhci_control(&mut x, s, 0x80 | (6 << 8) | ((0x300 + idx) << 16) | (0x0409 << 32) | (26 << 48), 26, true) {
+    return 0;
+  }
+  if raw(&mut x, 1) != 3 || raw(&mut x, 0) < 26 {
+    return 0;
+  }
+  let b0 = net_hex_byte(&mut x, 2);
+  let b1 = net_hex_byte(&mut x, 6);
+  let b2 = net_hex_byte(&mut x, 10);
+  let b3 = net_hex_byte(&mut x, 14);
+  let b4 = net_hex_byte(&mut x, 18);
+  let b5 = net_hex_byte(&mut x, 22);
+  if b0 >= 256 || b1 >= 256 || b2 >= 256 || b3 >= 256 || b4 >= 256 || b5 >= 256 {
+    return 0;
+  }
+  return ((((b0 * 256 + b1) * 256 + b2) * 256 + b3) * 256 + b4) * 256 + b5;
+}
+
+/// The network adapter on slot s (a CDC ECM function: control interface
+/// `cif`, data interface `dif` with its bulk endpoints in alternate setting
+/// `alt`, the address in string `mi`): the configuration, the setting that
+/// has the endpoints, the address, a packet filter that lets the frames to
+/// us and the broadcasts in, and one transfer queued on the IN endpoint.
+fn net_setup(x: &mut Xhci, s: u64, p: u64, route: u64, tt: u64, speed: u64, config: u64, cif: u64, dif: u64, alt: u64,
+  mi: u64, ein: u64, eout: u64, mpin: u64, mpout: u64) -> bool
+  requires xhci_ok(x) && 1 <= s && s <= XHCI_SLOTS && p < 256 && speed < 16 && route < 256 && tt < 65536
+  requires config <= 255 && cif < 256 && dif < 256 && alt < 256 && mi < 256
+  requires 1 <= ein && ein < 16 && 1 <= eout && eout < 16 && mpin < 2048 && mpout < 2048
+  ensures xhci_ok(x)
+{
+  if mpout == 0 || !xhci_control(&mut x, s, (config << 16) | 0x0900, 0, false) {
+    return dev_detach(&mut x, s);
+  }
+  if alt != 0 && !xhci_control(&mut x, s, (dif << 32) | (alt << 16) | 0x0B01, 0, false) {
+    return dev_detach(&mut x, s);
+  }
+  let mac = net_mac(&mut x, s, mi);
+  let dout = eout * 2;
+  let din = ein * 2 + 1;
+  let mut top = dout;
+  if din > top {
+    top = din;
+  }
+  zero_page(&mut x.inp, 0, RAW_AT);
+  zero_page(&mut x.nt.rings, 0, 4096);
+  x.nt.out_at = 1;
+  x.nt.in_at = 1;
+  let ba = dma_phys(x.nt.rings);
+  let ia = ba + NET_IN_RING;
+  ictx(&mut x, 0, 1, cast[u32](1 | (1 << dout) | (1 << din)));
+  ictx(&mut x, 1, 0, cast[u32](route | (speed << 20) | (top << 27)));
+  ictx(&mut x, 1, 1, cast[u32](p << 16));
+  ictx(&mut x, 1, 2, cast[u32](tt));
+  ictx(&mut x, dout + 1, 1, cast[u32](6 + 2 * 8 + (mpout << 16)));   // 3 retries, bulk OUT
+  ictx(&mut x, dout + 1, 2, cast[u32](ba & 0xFFFFFFFF) | 1);
+  ictx(&mut x, dout + 1, 3, cast[u32](ba >> 32));
+  ictx(&mut x, dout + 1, 4, 1024);
+  ictx(&mut x, din + 1, 1, cast[u32](6 + 6 * 8 + (mpin << 16)));     // 3 retries, bulk IN
+  ictx(&mut x, din + 1, 2, cast[u32](ia & 0xFFFFFFFF) | 1);
+  ictx(&mut x, din + 1, 3, cast[u32](ia >> 32));
+  ictx(&mut x, din + 1, 4, 1024);
+  let pa = dma_phys(x.inp);
+  if !xhci_command(&mut x, pa, cast[u32](TRB_CONFIGURE * 1024 + s * 16777216)) {
+    return dev_detach(&mut x, s);
+  }
+  // SET_ETHERNET_PACKET_FILTER: directed, broadcast and all multicast.
+  xhci_control(&mut x, s, (cif << 32) | (0x000E << 16) | 0x4321, 0, false);
+  x.nt.slot = cast[u8](s);
+  x.nt.in_dci = din;
+  x.nt.out_dci = dout;
+  x.nt.mps = mpout;
+  x.nt.mac = mac;
+  x.nt.rxn = 0;
+  x.nt.tx_busy = false;
+  x.nt.dead = false;
+  x.nt.on = true;
+  net_in_queue(&mut x);
+  return true;
+}
+
+/// Queues one transfer on the adapter's IN endpoint, for the next frame.
+fn net_in_queue(x: &mut Xhci)
+  requires xhci_ok(x)
+  ensures xhci_ok(x)
+{
+  let a = dma_phys(x.nt.buf);
+  x.nt.in_at = trb_put(&mut x.nt.rings, NET_IN_RING, x.nt.in_at % (RING_N * 2), a, cast[u32](NET_RX_LEN), cast[u32](TRB_NORMAL * 1024 + 32 + 4));  // IOC, ISP
+  xw(&mut x, x.db + cast[u64](x.nt.slot) * 4, cast[u32](x.nt.in_dci % 32));
+}
+
+/// A transfer on the adapter's IN endpoint ended with completion code cc,
+/// `left` bytes short of NET_RX_LEN: the frame waits in `buf` (an empty
+/// packet is dropped and the next transfer queued).
+fn net_rx(x: &mut Xhci, cc: u64, left: u64)
+  requires xhci_ok(x)
+  ensures xhci_ok(x)
+{
+  if cc != CC_SUCCESS && cc != CC_SHORT {
+    x.nt.dead = true;
+    return;
+  }
+  let got = NET_RX_LEN - smaller(left, NET_RX_LEN);
+  if got == 0 {
+    net_in_queue(&mut x);
+  } else {
+    x.nt.rxn = got;
+  }
+}
+
+/// Takes the events that are waiting (a few at most), which moves the
+/// adapter's frames: those that arrived, and the end of the one sent.
+fn xhci_net_step(x: &mut Xhci)
+  requires xhci_ok(x)
+  ensures xhci_ok(x)
+{
+  let mut n = 0;
+  while n < 8 && x.nt.on && evt_step(&mut x) != 0
+    invariant xhci_ok(x)
+  {
+    n = n + 1;
+  }
+}
+
+/// The adapter's address, or 0 if there is no adapter (an address that
+/// could not be read is replaced by a made-up one, locally administered).
+fn xhci_net_mac(x: &Xhci) -> u64
+  requires xhci_ok(x)
+  ensures result < 281474976710656
+{
+  if !x.nt.on {
+    return 0;
+  }
+  if x.nt.mac == 0 {
+    return 0x02B450000001;
+  }
+  return x.nt.mac % 281474976710656;
+}
+
+/// Takes the frame that has arrived, if any, into `out` at offset `at`
+/// (NET_RX_LEN bytes must fit there) and queues the next transfer: its
+/// length, or 0.
+fn xhci_net_take(x: &mut Xhci, out: &mut Bytes, at: u64) -> u64
+  requires xhci_ok(x) && at + NET_RX_LEN <= blen(out)
+  ensures xhci_ok(x) && blen(out) == old(blen(out)) && result <= NET_RX_LEN
+{
+  if !x.nt.on || x.nt.dead || x.nt.rxn == 0 {
+    return 0;
+  }
+  let n = smaller(x.nt.rxn, NET_RX_LEN);
+  dma_to_bytes(&mut out, at, &mut x.nt.buf, 0, n);
+  x.nt.rxn = 0;
+  net_in_queue(&mut x);
+  return n;
+}
+
+/// Sends the n bytes of src from offset `at` (at most NET_MAX) as one frame,
+/// padded to 60 bytes and, if that makes a whole number of packets, by a
+/// byte more (an ECM frame ends with a short packet): true if the adapter
+/// took it, false if the last frame is still being sent or there is no
+/// adapter (a dead adapter takes and drops them).
+fn xhci_net_put(x: &mut Xhci, src: &Bytes, at: u64, n: u64) -> bool
+  requires xhci_ok(x) && n <= NET_MAX && at + n <= blen(src)
+  ensures xhci_ok(x)
+{
+  if !x.nt.on || x.nt.tx_busy || n == 0 {
+    return false;
+  }
+  if x.nt.dead {
+    return true;
+  }
+  bytes_to_dma(&mut x.nt.rings, NET_TX_BUF, src, at, n);
+  let mut len = n;
+  while len < 60
+    invariant xhci_ok(x) && (len <= 60 || len == n) && n <= len && n <= NET_MAX
+  {
+    dma_write8(&mut x.nt.rings, NET_TX_BUF + len, 0);
+    len = len + 1;
+  }
+  if x.nt.mps > 0 && len % x.nt.mps == 0 {
+    dma_write8(&mut x.nt.rings, NET_TX_BUF + len, 0);
+    len = len + 1;
+  }
+  let b = dma_phys(x.nt.rings);
+  x.nt.out_at = trb_put(&mut x.nt.rings, 0, x.nt.out_at % (RING_N * 2), b + NET_TX_BUF, cast[u32](len), cast[u32](TRB_NORMAL * 1024 + 32));   // IOC
+  xw(&mut x, x.db + cast[u64](x.nt.slot) * 4, cast[u32](x.nt.out_dci % 32));
+  x.nt.tx_busy = true;
+  return true;
 }
 
 // ---------------------------------------------------------------- bulk-only transport
@@ -1824,7 +2221,7 @@ fn ports_settle(x: &mut Xhci)
 /// hubs below them. `live` says whether there is a keyboard, `mlive` a
 /// mouse and `msd` a disk; with none, the controller is left reset.
 fn xhci_new(regs: Mmio, m: &mut Mem, f0: Frame, f1: Frame, f2: Frame, f3: Frame, f4: Frame, f5: Frame, f6: Frame,
-  f7: Frame, f8: Frame, f9: Frame, f10: Frame, f11: Frame, f12: Frame) -> Xhci
+  f7: Frame, f8: Frame, f9: Frame, f10: Frame, f11: Frame, f12: Frame, f13: Frame, f14: Frame) -> Xhci
   requires mmio_base(regs) % 4096 == 0 && mmio_len(regs) <= XHCI_MAX_LEN && mmio_len(regs) >= 0x2000
   requires mem_ok(m)
   ensures xhci_ok(result) && mem_ok(m)
@@ -1839,7 +2236,8 @@ fn xhci_new(regs: Mmio, m: &mut Mem, f0: Frame, f1: Frame, f2: Frame, f3: Frame,
     msd: MSD_NONE, ds: 0, dout: 0, din: 0, iface: 0, out_at: 1, in_at: 1, tag: 0, plo: 0, sectors: 0,
     busy: false, stage: 0, done: false, dcc: 0, bop: 0, irq: false,
     sp: SerPort { ctx: dma_lend(f11), pg: dma_lend(f12), kind: SER_NONE, slot: 0, in_dci: 0, out_dci: 0, in_at: 1, out_at: 1, e0: 1, mps: 0, q: balloc(SQ_N), qn: 0,
-      wait: false, tx_busy: false, dead: false } };
+      wait: false, tx_busy: false, dead: false },
+    nt: NetPort { rings: dma_lend(f13), buf: dma_lend(f14), slot: 0, in_dci: 0, out_dci: 0, in_at: 1, out_at: 1, mps: 0, mac: 0, rxn: 0, on: false, tx_busy: false, dead: false } };
   let cap = cast[u64](xr(&mut x, 0) & 255);
   let hcs1 = cast[u64](xr(&mut x, 4));
   let hcs2 = cast[u64](xr(&mut x, 8));
@@ -1898,7 +2296,7 @@ fn xhci_new(regs: Mmio, m: &mut Mem, f0: Frame, f1: Frame, f2: Frame, f3: Frame,
   // The first boot keyboard, boot mouse and mass-storage device on a root
   // port, or on a hub.
   let mut p = 1;
-  while p <= x.ports && p < 256 && (!x.live || !x.mlive || x.msd == MSD_NONE || x.sp.kind == SER_NONE)
+  while p <= x.ports && p < 256 && (!x.live || !x.mlive || x.msd == MSD_NONE || x.sp.kind == SER_NONE || !x.nt.on)
     invariant xhci_ok(x) && p >= 1
   {
     let speed = port_up(&mut x, p);
@@ -1907,7 +2305,7 @@ fn xhci_new(regs: Mmio, m: &mut Mem, f0: Frame, f1: Frame, f2: Frame, f3: Frame,
     }
     p = p + 1;
   }
-  if !x.live && !x.mlive && x.msd != MSD_ON && x.sp.kind == SER_NONE {
+  if !x.live && !x.mlive && x.msd != MSD_ON && x.sp.kind == SER_NONE && !x.nt.on {
     xhci_halt(&mut x);
   }
   return x;
@@ -1941,6 +2339,8 @@ fn xhci_free(x: Xhci, m: &mut Mem) -> Mmio
   give_page(&mut m, dma_take(d.ctx3));
   give_page(&mut m, dma_take(d.sp.ctx));
   give_page(&mut m, dma_take(d.sp.pg));
+  give_page(&mut m, dma_take(d.nt.rings));
+  give_page(&mut m, dma_take(d.nt.buf));
   bfree(d.sp.q);
   bfree(d.keys);
   bfree(d.q);
@@ -2147,7 +2547,7 @@ fn xhci_poll(x: &mut Xhci) -> u64
   requires xhci_ok(x)
   ensures xhci_ok(x) && (result <= 256 || (result >= MOUSE_PKT && result < 2 * MOUSE_PKT) || (result >= SER_PKT && result < SER_PKT + 256))
 {
-  if !x.live && !x.mlive && x.sp.kind == SER_NONE {
+  if !x.live && !x.mlive && x.sp.kind == SER_NONE && !x.nt.on {
     return 256;
   }
   let mut n = 0;
@@ -2258,6 +2658,25 @@ fn usb_ser_send(u: &mut Usb, src: &Bytes, n: u64) -> u64
   }
 }
 
+/// Is there a USB network adapter on the controller?
+fn usb_net_on(u: &Usb) -> bool {
+  match u {
+    Usb::None => { return false; },
+    Usb::Xhci(x) => { return x.nt.on; },
+  }
+}
+
+/// The address of the USB network adapter, or 0 if there is none.
+fn usb_net_mac(u: &Usb) -> u64
+  requires usb_ok(u)
+  ensures result < 281474976710656
+{
+  match u {
+    Usb::None => { return 0; },
+    Usb::Xhci(x) => { return xhci_net_mac(x); },
+  }
+}
+
 /// MSD_NONE, MSD_UNUSED or MSD_ON: is there a USB disk, and is it the disk?
 fn usb_msd(u: &Usb) -> u64 {
   match u {
@@ -2336,9 +2755,11 @@ fn usb_new(pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, at: u64, lo: u64, hi
   let f10 = take_low_page(&mut m, at + 10);
   let f11 = take_low_page(&mut m, at + 11);
   let f12 = take_low_page(&mut m, at + 12);
+  let f13 = take_low_page(&mut m, at + 13);
+  let f14 = take_low_page(&mut m, at + 14);
   let regs = mmio_claim(&mut win, bar, size);
-  let mut x = xhci_new(regs, &mut m, f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12);
-  if !x.live && !x.mlive && x.msd != MSD_ON && x.sp.kind == SER_NONE {
+  let mut x = xhci_new(regs, &mut m, f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14);
+  if !x.live && !x.mlive && x.msd != MSD_ON && x.sp.kind == SER_NONE && !x.nt.on {
     mmio_release(&mut win, xhci_free(x, &mut m));
     return Usb::None;
   }

@@ -382,6 +382,7 @@ fn next_job(s: &mut Sys, cpu: &mut Cpu, mmu: &mut Mmu, from: u64, poll: bool) ->
   rng_stir(&mut s.k, cpu);
   if poll {
     nic_feed(&mut s.k.nic, &mut s.k.mem);
+    nic_net_exchange_blk(&mut s.k.nic, &mut s.k.fs.disk.dev);   // a USB adapter on the disk's controller
     nic_poll(&mut s.k.nic);
     net_wake(&mut s.k);
     tty_intr(&mut s.con, &mut s.k);
@@ -1315,6 +1316,15 @@ fn exchange(s: &mut Sys, tx: &mut Bytes, gx: &mut Bytes, rx: &Bytes, rn: u64, mx
   return smaller(n, 65535) + smaller(stn, CHUNK) * 65536;
 }
 
+/// Under the kernel lock, for `pump`: moves the frames of a USB network
+/// adapter on the console devices' controller between it and the stack.
+fn net_term(s: &mut Sys, u: &mut Usb)
+  requires sys_ok(s) && usb_ok(u)
+  ensures sys_ok(s) && usb_ok(u)
+{
+  nic_net_exchange_usb(&mut s.k.nic, &mut u);
+}
+
 /// Under the kernel lock, for `pump`: the USB serial port took n of the
 /// bytes it was handed in the last round.
 fn ser_ack(s: &mut Sys, n: u64)
@@ -1372,6 +1382,9 @@ fn pump(t: &mut Term, s: &Lock[Sys], pend: &Atomic[u64])
         bset(&mut mx, mn + 3, cast[u8](p % 256));
         mn = mn + 4;
       }
+    }
+    if usb_net_on(t.usb) {
+      locked(s, net_term, &mut t.usb);
     }
     let r = locked(s, exchange, &mut tx, &mut gx, rx, rn, mx, mn, sx, sn, sacc, &mut stx, cad, pend);
     let tn = r % 65536;
@@ -1734,6 +1747,7 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
   // keyboard may be out of reach behind one (no driver yet).
   let uh = uhci_survey(&mut ports, &mut pci, acpi_lo, acpi_hi);
   let mut usb = usb_find(&mut pci, &mut m, &mut win, USB_AT, fb_lo, fb_hi, msi, V_DISK);
+  let unet_mac = usb_net_mac(usb);       // a USB network adapter's address: it may end up on the disk's controller
   let usb_lo = usb_base(usb);
   let usb_hi = usb_top(usb);
   let usb_disk = usb_msd(usb);
@@ -1847,6 +1861,8 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
   // The network card, if any: nine pages after the disk's four (an e1000
   // takes seventeen).
   let mut nic = nic_new(&mut ports, &mut pci, &mut m, &mut win, 4, dev_lo, dev_hi, acpi_lo, acpi_hi, fb_lo, fb_hi, usb_lo, usb_hi, dk_lo, dk_hi, snd_l, snd_h, msi, vm_where);
+  // With no card on the bus, a USB network adapter is the network.
+  nic = nic_with_usb(nic, unet_mac);
   // An e1000 has no MSI: its line goes through the 8259 (vectors 32-47,
   // acknowledged like the timer's), unless it shares the timer's, the
   // keyboard's, the cascade or COM1's.
@@ -1867,6 +1883,8 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
       puts(&mut con, "net: e1000, mac ");
     } else if nic_ena(nic) {
       puts(&mut con, "net: ena, mac ");
+    } else if nic_usbnet(nic) {
+      puts(&mut con, "net: usb, mac ");
     } else {
       puts(&mut con, "net: virtio, mac ");
     }
@@ -1894,7 +1912,7 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
     put_num(&mut con, nic_why(nic));
     puts(&mut con, ", see docs/cloud.md)\r\n");
   } else if !nic_live(nic) {
-    puts(&mut con, "net: none (drivers: virtio, e1000, rtl8168 and ena only)\r\n");
+    puts(&mut con, "net: none (drivers: virtio, e1000, rtl8168, ena and USB CDC ECM only)\r\n");
   }
   // The hardware report, with the boot option `diag` (src/info.bastio),
   // after a line for each thing the boot log above says nothing about.

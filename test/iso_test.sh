@@ -10,16 +10,18 @@ set -u
 cd "$(dirname "$0")/.."
 OVMF=${OVMF:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
+OVMF32=${OVMF32:-/usr/share/OVMF/OVMF32_CODE_4M.fd}
+OVMF32_VARS=${OVMF32_VARS:-/usr/share/OVMF/OVMF32_VARS_4M.fd}
 if ! command -v xorriso >/dev/null; then
   echo "SKIP iso: xorriso missing"
   exit 0
 fi
 make -s build/bastios.iso || exit 1
 
-python3 - "$OVMF" "$OVMF_VARS" <<'PY'
+python3 - "$OVMF" "$OVMF_VARS" "$OVMF32" "$OVMF32_VARS" <<'PY'
 import json, os, re, select, shutil, socket, subprocess, sys, tempfile, time
 
-ovmf, ovmf_vars = sys.argv[1], sys.argv[2]
+ovmf, ovmf_vars, ovmf32, ovmf32_vars = sys.argv[1:5]
 font = open("src/font8x8.bin", "rb").read()
 glyphs = {}
 for c in range(32, 127):
@@ -3968,6 +3970,12 @@ elif os.path.exists(ovmf) and os.path.exists(ovmf_vars):
         shutil.copy(ovmf_vars, vars_copy)
         run("UEFI, USB keyboard, NVMe", ["-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
                                          "-drive", f"if=pflash,format=raw,file={vars_copy}"], usb=True, nvme=True)
+    if part("b") and os.path.exists(ovmf32) and os.path.exists(ovmf32_vars):
+        # 32-bit UEFI firmware (many Atom tablets and the first LattePanda):
+        # Limine's BOOTIA32.EFI starts the 64-bit kernel through Multiboot 2.
+        shutil.copy(ovmf32_vars, vars_copy)
+        run("UEFI, 32-bit firmware", ["-drive", f"if=pflash,format=raw,readonly=on,file={ovmf32}",
+                                      "-drive", f"if=pflash,format=raw,file={vars_copy}"])
     if part("c"):
         shutil.copy(ovmf_vars, vars_copy)
         run("UEFI, from a USB stick", ["-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
