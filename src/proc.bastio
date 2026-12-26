@@ -974,12 +974,23 @@ const MNS_IO: u64 = MNS_TM + TM_N * TM_W;
 // Owners of cgroup namespaces: CO_N pairs (namespace id, owner) from MNS_CO.
 const CO_N: u64 = 32;
 const MNS_CO: u64 = MNS_IO + IO_N * 2;
-const MNS_LEN: u64 = MNS_CO + CO_N * 2;
-const XAB: u64 = 4096 + MT_N * 512 + 4096;     // where k.mstr keeps the key descriptions begin (the extended attributes have k.xab)
+// The layers of overlay mounts (src/lxovl.bastio): OVS_N slots of OVS_W words
+// from MNS_OV, the last serial number given, and the whiteout a call has
+// taken away for now (how to mark a directory made there, 0: none; the
+// length of its path).
+const OVS_N: u64 = 192;
+const OVS_W: u64 = 5;
+const MNS_OV: u64 = MNS_CO + CO_N * 2;
+const MNS_OVS: u64 = MNS_OV + OVS_N * OVS_W;
+const MNS_OVP: u64 = MNS_OVS + 1;
+const MNS_OVPL: u64 = MNS_OVS + 2;
+const MNS_LEN: u64 = MNS_OVS + 3;
+const OVB_LEN: u64 = 0x40000;                   // k.ovb: the paths of the layers of all overlay mounts, allocated by the first one
+const XAB: u64 = 4096 + MT_N * 512 + 2 * 4096;     // where k.mstr keeps the key descriptions begin (the extended attributes have k.xab)
 const XAB_LEN: u64 = 256 * 320;                 // k.xab: XA_N rows of XA_ROW bytes (src/lxxattr.bastio), allocated by the first attribute
 const KDB: u64 = XAB;                 // where k.mstr keeps the key descriptions: KEY_N rows of KDESC bytes (src/lxkeys.bastio)
 const KPB: u64 = KDB + KEY_N * KDESC;              // then KP_N payload slots of KPAY bytes
-const MSTR_LEN: u64 = KPB + KP_N * KPAY;   // the last lookup's logical path, then a key and a source per mount, then a path kept by ovl_stash
+const MSTR_LEN: u64 = KPB + KP_N * KPAY;   // the last lookup's logical path, then a key and a source per mount, then the paths kept by ovl_stash and ovl_uncover
 const AT_FDCWD: u64 = 0xFFFFFF9C;     // -100, as the int it is
 
 // Linux signal actions: per process, 64 signals of 4 words each (handler,
@@ -1301,6 +1312,7 @@ struct Kernel {
   swp: Buf,             // the swap area's bookkeeping, empty without one (src/swap.bastio)
   mstr: Bytes,          // the mounts' paths, and the logical path of the last lookup
   xab: Bytes,           // the extended attributes' names and values: empty until the first is set, then XAB_LEN bytes
+  ovb: Bytes,           // the paths of the layers of overlay mounts: empty until the first one, then OVB_LEN bytes (src/lxovl.bastio)
   naps: bool,           // a process may be in TIMEWAIT: false lets sleepers_wake skip its scan
   undo_hi: u64,         // one past the highest SEM_UNDO entry ever made (undo_find): no later one is in use (sem_exit and undo_clear stop there)
   mt_hi: u64,           // one past the highest mount entry ever given to a namespace (me_set): no later one is in use
@@ -1389,7 +1401,7 @@ fn traced_by(k: &Kernel, p: u64, t: u64) -> bool
 }
 
 spec fn kok(k: &Kernel) -> bool {
-  mem_ok(k.mem) && spaces_ok(k.spaces) && fpus_ok(k.fpus) && ptab_ok(k.procs) && qok(k.q) && lineok(k.line) && len(k.lxfd) <= LXFD_LEN && len(k.ofd) == OFD_LEN && len(k.pipes) == PIPES_LEN && vlen(k.pipebuf) <= NPIPES && vfs_ok(k.fs) && nic_ok(k.nic) && len(k.sigact) <= SIGACT_LEN && len(k.cwd) <= CWD_LEN && len(k.croot) <= CWD_LEN && len(k.dpath) <= DPATH_LEN && len(k.cwdx) <= CWDX_LEN && len(k.crootx) <= CWDX_LEN && len(k.dpathx) <= DPATHX_LEN && len(k.alarms) == ALARMS_LEN && len(k.sigsave) <= SIGSAVE_LEN && len(k.evt) <= EVT_LEN && len(k.ux) == UX_LEN && blen(k.uxb) == UXB_LEN && blen(k.algb) == ALGB_LEN && (blen(k.lexb) == PATH_OUT || blen(k.lexb) == 0) && maps_ok(k.maps) && len(k.lazy) == LAZY_LEN && len(k.anon) == ANON_LEN && len(k.holes) == HOLES_LEN && len(k.locks) == LK_LEN && len(k.wv) == WV_LEN && len(k.loops) == LOOP_LEN && len(k.sdp) == SD_LEN && len(k.ptys) == PTY_LEN && blen(k.ptyb) == PTYB_LEN && len(k.ipc) == IPC_LEN && blen(k.ipcb) == IPCB_LEN && len(k.sys) == SYS_LEN && len(k.rng) == RNG_LEN && len(k.inet6) == OFD_N && snd_ok(k.snd) && hw_ok(k.hwc) && blen(k.mice) == MICE_LEN && blen(k.gfx) == GFX_LEN && len(k.mns) == MNS_LEN && blen(k.mstr) == MSTR_LEN && (blen(k.xab) == 0 || blen(k.xab) == XAB_LEN)
+  mem_ok(k.mem) && spaces_ok(k.spaces) && fpus_ok(k.fpus) && ptab_ok(k.procs) && qok(k.q) && lineok(k.line) && len(k.lxfd) <= LXFD_LEN && len(k.ofd) == OFD_LEN && len(k.pipes) == PIPES_LEN && vlen(k.pipebuf) <= NPIPES && vfs_ok(k.fs) && nic_ok(k.nic) && len(k.sigact) <= SIGACT_LEN && len(k.cwd) <= CWD_LEN && len(k.croot) <= CWD_LEN && len(k.dpath) <= DPATH_LEN && len(k.cwdx) <= CWDX_LEN && len(k.crootx) <= CWDX_LEN && len(k.dpathx) <= DPATHX_LEN && len(k.alarms) == ALARMS_LEN && len(k.sigsave) <= SIGSAVE_LEN && len(k.evt) <= EVT_LEN && len(k.ux) == UX_LEN && blen(k.uxb) == UXB_LEN && blen(k.algb) == ALGB_LEN && (blen(k.lexb) == PATH_OUT || blen(k.lexb) == 0) && maps_ok(k.maps) && len(k.lazy) == LAZY_LEN && len(k.anon) == ANON_LEN && len(k.holes) == HOLES_LEN && len(k.locks) == LK_LEN && len(k.wv) == WV_LEN && len(k.loops) == LOOP_LEN && len(k.sdp) == SD_LEN && len(k.ptys) == PTY_LEN && blen(k.ptyb) == PTYB_LEN && len(k.ipc) == IPC_LEN && blen(k.ipcb) == IPCB_LEN && len(k.sys) == SYS_LEN && len(k.rng) == RNG_LEN && len(k.inet6) == OFD_N && snd_ok(k.snd) && hw_ok(k.hwc) && blen(k.mice) == MICE_LEN && blen(k.gfx) == GFX_LEN && len(k.mns) == MNS_LEN && blen(k.mstr) == MSTR_LEN && (blen(k.xab) == 0 || blen(k.xab) == XAB_LEN) && (blen(k.ovb) == 0 || blen(k.ovb) == OVB_LEN)
     && (k.shm is Store::Table ==> (pt_level(k.shm.Table) == 2 && pt_leases(k.shm.Table) == 0))
     && (k.txt is Store::Table ==> (pt_level(k.txt.Table) == 2 && pt_leases(k.txt.Table) == 0))
 }

@@ -80,6 +80,7 @@ import "lxmount.bastio";
 import "lxmountapi.bastio";
 import "lxlandlock.bastio";
 import "lxns.bastio";
+import "lxovl.bastio";
 import "lxnsk.bastio";
 import "lxuser.bastio";
 import "lxcgroup.bastio";
@@ -650,6 +651,9 @@ fn linux_trap(s: &mut Sys, cpu: &mut Cpu, mmu: &Mmu, p: u64) -> u64
   ino_before(&mut s.k, p);                // src/lxinotify.bastio
   let nr = pget(s.k.procs, p, F_REGS + R_LXNR);
   let what = linux_syscall(&mut s.con, &mut s.k, mmu, p);
+  if get(s.k.mns, MNS_OVP) != 0 {
+    ovl_settle(&mut s.k);                 // a name made over a whiteout, or not (src/lxovl.bastio)
+  }
   ino_after(&mut s.k, p);
   let ended = tsc_now(s.k.tsc, s.k.ns, cpu);
   if ended > began {
@@ -2077,6 +2081,7 @@ fn main(ports: &mut Ports, win: &mut MmioSpace, pool: &mut Pool, mmu: &mut Mmu, 
   free(sys.k.swp);
   bfree(sys.k.mstr);
   bfree(sys.k.xab);
+  bfree(sys.k.ovb);
   pool = sys.k.mem.pool;
   // Off, or a restart. QEMU's isa-debug-exit device (tests) exits at once,
   // with status 33; elsewhere the port is unused.

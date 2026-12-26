@@ -14,6 +14,11 @@
 // /bin, the built-in programs) cannot hold any: EOPNOTSUPP to set,
 // ENODATA to read.
 
+// trusted.overlay.opaque and user.overlay.opaque with the value "y", on a
+// directory, are not in the table: they mark the directory opaque for
+// overlay mounts (src/lxovl.bastio), and are bits of its mode word, so
+// they last as long as the directory does.
+
 import "lxmisc.bastio";
 
 const LX_SETXATTR: u64 = 188;            // 188 .. 199: set, get, list,
@@ -212,14 +217,85 @@ fn xa_space(nm: &Bytes, nl: u64) -> u64
   return 0;
 }
 
+/// The mark that attribute nm is on directory h (T_OPQ_T or T_OPQ_U), or 0
+/// if nm is no such attribute or h no directory.
+fn xa_opq(k: &mut Kernel, h: u64, nm: &Bytes, nl: u64) -> u64
+  requires kok(k) && nl <= blen(nm)
+  ensures kok(k) && (result == 0 || result == T_OPQ_T || result == T_OPQ_U)
+{
+  let mut w = 0;
+  if bytes_span_eq_str(nm, 0, nl, "trusted.overlay.opaque") {
+    w = T_OPQ_T;
+  } else if bytes_span_eq_str(nm, 0, nl, "user.overlay.opaque") {
+    w = T_OPQ_U;
+  }
+  if w == 0 || !vfs_is_dir(&mut k.fs, h) {
+    return 0;
+  }
+  return w;
+}
+
+/// Has directory h the mark w (from xa_opq)?
+fn xa_opq_has(k: &mut Kernel, h: u64, w: u64) -> bool
+  requires kok(k)
+  ensures kok(k) && (!result || w != 0)
+{
+  if w == 0 {
+    return false;
+  }
+  let t = vfs_node_type(&mut k.fs, h);
+  return t == w || t == T_OPQ_BOTH;
+}
+
+/// Writes the name s and a NUL to the transfer buffer at `at`; returns where
+/// they end.
+fn xa_name_put(k: &mut Kernel, at: u64, s: Str) -> u64
+  requires kok(k) && at <= XA_NAME
+  ensures kok(k) && result <= at + XA_NAME
+{
+  let n = smaller(slen(s), XA_NAME - 1);
+  let mut i = 0;
+  while i < n
+    invariant i <= n && n <= slen(s) && n < XA_NAME && at <= XA_NAME && kok(k)
+  {
+    bset(&mut k.fs.xfer, at + i, sget(s, i));
+    i = i + 1;
+  }
+  bset(&mut k.fs.xfer, at + n, 0);
+  return at + n + 1;
+}
+
 /// The handle form `form` (0 path, 1 path without following links, 2 fd)
-/// names: a file layer handle, HFILES, or NO_RESULT (k.perr says why).
-fn xa_target(k: &mut Kernel, pid: u64, form: u64, a: u64) -> u64
+/// names: a file layer handle, HFILES, or NO_RESULT (k.perr says why). A
+/// call that only reads (`rd`) copies nothing up in an overlay mount and
+/// does not mind a read-only one.
+fn xa_target(k: &mut Kernel, pid: u64, form: u64, a: u64, rd: bool) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
   if form == 2 {
     return fd_handle(&mut k, pid, a);
+  }
+  if rd {
+    let mut n = NO_RESULT;
+    if form == 0 {
+      n = lx_path_at(&mut k, pid, AT_FDCWD, a);
+    } else {
+      n = lx_path_at_nf(&mut k, pid, AT_FDCWD, a);
+    }
+    if n == NO_RESULT {
+      return NO_RESULT;
+    }
+    let f = node_at(&mut k, n);
+    if f != NO_FILE {
+      return f;
+    }
+    let m = path_meta(&mut k, n);
+    if m.ok {
+      return HFILES;
+    }
+    k.perr = ENOENT;
+    return NO_RESULT;
   }
   return meta_target_at(&mut k, pid, AT_FDCWD, a, form == 0);
 }
@@ -257,6 +333,30 @@ fn xa_set(k: &mut Kernel, pid: u64, h: u64, nm: &Bytes, nl: u64, va: u64, vl: u6
   let t = m.mode % 65536 / 4096 * 4096;
   if sp == 1 && (t == T_LINK || t == T_FIFO || t == T_CHR || t == T_BLK || t == T_SOCK) {
     return EPERM;                         // user. attributes are for files and directories only
+  }
+  let ow = xa_opq(&mut k, h, nm, nl);
+  if ow != 0 {
+    let had = xa_opq_has(&mut k, h, ow);
+    if vl == 1 {
+      if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, pid, va, &mut k.fs.xfer, 1) != 1 {
+        return EFAULT;
+      }
+      if bget(k.fs.xfer, 0) == 121 {
+        if had && flags == 1 {
+          return EEXIST;
+        }
+        if !had && flags == 2 {
+          return ENODATA_X;
+        }
+        if !vfs_set_opaque(&mut k.fs, h, ow, true) {
+          return EIO;
+        }
+        return 0;
+      }
+    }
+    if had {
+      vfs_set_opaque(&mut k.fs, h, ow, false);   // any other value: kept in the table, and no mark
+    }
   }
   let mut e = xa_find(k, h, nm, nl);
   if e < XA_N && flags == 1 {
@@ -322,6 +422,16 @@ fn xa_get(k: &mut Kernel, pid: u64, h: u64, nm: &Bytes, nl: u64, va: u64, size: 
   if h >= HFILES {
     return ENODATA_X;
   }
+  let ow = xa_opq(&mut k, h, nm, nl);
+  if xa_opq_has(&mut k, h, ow) {
+    if size > 0 {
+      bset(&mut k.fs.xfer, 0, 121);
+      if copy_to_user(&mut k.spaces, &mut k.mem, k.anon, pid, va, k.fs.xfer, 1) != 1 {
+        return EFAULT;
+      }
+    }
+    return 1;
+  }
   let e = xa_find(k, h, nm, nl);
   if e >= XA_N {
     return ENODATA_X;
@@ -360,6 +470,12 @@ fn xa_list(k: &mut Kernel, pid: u64, h: u64, va: u64, size: u64) -> u64
     return 0;
   }
   let mut total = 0;
+  if fs_id(k.procs, pid, false) == 0 && vfs_is_dir(&mut k.fs, h) && xa_opq_has(&mut k, h, T_OPQ_T) {
+    total = xa_name_put(&mut k, total, "trusted.overlay.opaque");   // for root's eyes, as on Linux
+  }
+  if vfs_is_dir(&mut k.fs, h) && xa_opq_has(&mut k, h, T_OPQ_U) {
+    total = xa_name_put(&mut k, total, "user.overlay.opaque");
+  }
   let mut e = 0;
   while e < XA_N
     invariant e <= XA_N && total < XFER && kok(k)
@@ -414,6 +530,13 @@ fn xa_remove(k: &mut Kernel, pid: u64, h: u64, nm: &Bytes, nl: u64) -> u64
   if !owns(k.procs, pid, m.own) {
     return EPERM;
   }
+  let ow = xa_opq(&mut k, h, nm, nl);
+  if xa_opq_has(&mut k, h, ow) {
+    if !vfs_set_opaque(&mut k.fs, h, ow, false) {
+      return EIO;
+    }
+    return 0;
+  }
   let e = xa_find(k, h, nm, nl);
   if e >= XA_N {
     return ENODATA_X;
@@ -431,15 +554,9 @@ fn lx_xattr_call(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64, d: u6
   let form = (n - LX_SETXATTR) % 3;       // 0 path, 1 path without following links, 2 fd
   let call = (n - LX_SETXATTR) / 3;       // 0 set, 1 get, 2 list, 3 remove
   let mut r = 0;
-  let h = xa_target(&mut k, pid, form, a);
+  let h = xa_target(&mut k, pid, form, a, call == 1 || call == 2);
   if h == NO_RESULT {
     r = k.perr;
-    // Reading in a read-only mount finds what is there: here, nothing.
-    if r == EROFS && call == 2 {
-      r = 0;
-    } else if r == EROFS && call == 1 {
-      r = ENODATA_X;
-    }
   } else if call == 2 {
     r = xa_list(&mut k, pid, h, b, c);
   } else if call == 0 && form == 2 && handle_ro(&mut k, h) {
