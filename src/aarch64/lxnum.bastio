@@ -290,5 +290,13 @@ fn lx_number(n: u64) -> u64
   if n == 449 { return LX_FUTEX_WAITV; }
   if n == 451 { return LX_CACHESTAT; }
   if n == 452 { return LX_FCHMODAT2; }
+  if n == 238 { return LX_MIGRATE_PAGES; }
+  if n == 239 { return LX_MOVE_PAGES; }
+  if n == 288 { return LX_PKEY_MPROTECT; }
+  if n == 289 { return LX_PKEY_ALLOC; }
+  if n == 290 { return LX_PKEY_FREE; }
+  if n == 440 { return LX_PROCESS_MADVISE; }
+  if n == 447 { return LX_MEMFD_SECRET; }
+  if n == 448 { return LX_PROCESS_MRELEASE; }
   return LX_NONE;
 }

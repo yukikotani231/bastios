@@ -15,7 +15,13 @@
 #include <time.h>
 
 /* Go's runtime sends signal 33 (its _SIGRTMIN + 1); musl's SIGRTMIN is 35. */
+#ifdef __GLIBC__
+/* glibc keeps 32 and 33 for itself (its setxid and cancellation signals): the
+ * AArch64 build, which links glibc, uses 34, the first free real-time signal. */
+#define SIG_PER_THREAD 34
+#else
 #define SIG_PER_THREAD 33
+#endif
 #define NT 5
 static atomic_int hit[NT + 1];
 static pid_t tid[NT + 1];
