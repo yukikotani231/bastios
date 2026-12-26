@@ -88,6 +88,20 @@ static int named(const char *path, int flags, const char *want) {
     return ok;
 }
 
+/* Does a handle on the /proc link of a file opened at `path` read as it too? */
+static int link_named(const char *path) {
+    char num[16], got[4096];
+    int fd = open(path, O_RDONLY), dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    snprintf(num, sizeof num, "%d", fd);
+    int link = openat(dir, num, O_PATH | O_NOFOLLOW);
+    ssize_t n = readlinkat(link, "", got, sizeof got - 1);
+    got[n < 0 ? 0 : n] = 0;
+    close(fd);
+    close(dir);
+    close(link);
+    return strcmp(got, path) == 0;
+}
+
 /* Copies this program to `to`. */
 static int copy_self(const char *to) {
     char buf[4096];
@@ -217,6 +231,7 @@ int main(int argc, char **argv) {
     /* Two mounts that share a lower layer, as two containers of one image do. */
     EXPECT("two mounts over one layer", copy_self(D "b/at/prog") && ovl("lowerdir=" D "b,upperdir=" D "u3,workdir=" D "w3") == 0 && mount("overlay", D "m2", "overlay", 0, "lowerdir=" D "b:" D "c") == 0);
     EXPECT("an open file is known by its name in the merge", named(D "m/at/f", O_RDONLY, D "m/at/f") && named(D "m2/at/f", O_RDONLY, D "m2/at/f") && named(D "b/at/f", O_RDONLY, D "b/at/f"));
+    EXPECT("a handle on its /proc link reads as that name", link_named(D "m/at/f"));
     EXPECT("and so is one just made, and one copied up", named(D "m/at/new", O_WRONLY | O_CREAT, D "m/at/new") && named(D "m/at/f", O_WRONLY, D "m/at/f"));
     EXPECT("a program run in the merge as its root finds itself", exe_in_root(D "m", "/at/prog") && exe_in_root(D "m2", "/at/prog"));
     EXPECT("unmount both", umount(D "m") == 0 && umount(D "m2") == 0);

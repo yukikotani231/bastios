@@ -1284,7 +1284,13 @@ fn lx_open_fd_link(k: &mut Kernel, pid: u64, t: u64, tfd: u64, flags: u64, mode:
         return lx_open_orphan(&mut k, pid, f, flags);   // unlinked while open: no name to open, only the file
       }
       if nm != NO_FILE && nm <= FNAME_MAX && nm <= XBUF {
-        return lx_open_n(&mut k, pid, nm, flags, mode);
+        let tok = of_get(k.ofd, smaller(fd_ofd(k, t, tfd), OFD_N - 1), OF_OVT);
+        let r = lx_open_n(&mut k, pid, nm, flags, mode);
+        let h = fd_ofd(k, pid, r);
+        if h < OFD_N {
+          of_set(&mut k.ofd, h, OF_OVT, tok);   // known by the same name in an overlay mount
+        }
+        return r;
       }
     }
     return ENOENT;
