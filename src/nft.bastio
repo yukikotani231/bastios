@@ -2245,7 +2245,8 @@ fn nfpow256(k: u64) -> u64
 
 /// reject: the packet in n.pkt is answered: with a TCP reset (type 1), or with an
 /// ICMP destination unreachable of the code asked for (type 0), or one of the
-/// four codes nft calls icmpx (type 2). The answer is not filtered again.
+/// four codes nft calls icmpx (type 2); an IPv6 packet with ICMPv6's. The
+/// answer is not filtered again.
 fn ex_reject(n: &mut Net, ty: u64, code: u64)
   requires net_ok(n) && code <= 255
   ensures net_ok(n)
@@ -2261,6 +2262,20 @@ fn ex_reject(n: &mut Net, ty: u64, code: u64)
       dst = tcp_refuse_frame(&mut n, cast[u64](bget(n.pkt, 47)), total - 20 - thl);
       len = 54;
     }
+  } else if nf_is6(n, 0) {
+    let mut c = code;
+    if ty == 2 {
+      // icmpx: no route, port unreachable, address unreachable, admin prohibited
+      c = 0;
+      if code == 1 {
+        c = 4;
+      } else if code == 2 {
+        c = 3;
+      } else if code == 3 {
+        c = 1;
+      }
+    }
+    icmp6_error(&mut n, 1, c, 0);
   } else if ty == 0 && code <= 15 {
     dst = icmp_unreach_frame(&mut n, code);
     len = 70;

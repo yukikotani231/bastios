@@ -1748,7 +1748,7 @@ fn esp_accept(n: &mut Net, sa: u64, seq: u64, plain: &Bytes)
     }
     let src = be32(plain, 12);
     let dst = be32(plain, 16);
-    if src == 0 || src / 16777216 == LO_NET || src >= 3758096384 || !esp_in_ok(n, sa, src, dst, cast[u64](bget(plain, 9))) {
+    if src == 0 || src / 16777216 == LO_NET || src >= 3758096384 || is_v6tok(dst) || !esp_in_ok(n, sa, src, dst, cast[u64](bget(plain, 9))) {
       return;                         // a source no peer may have, or a policy says no
     }
     bcopy(&mut n.out, 14, plain, 0, itot);

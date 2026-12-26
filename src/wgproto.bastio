@@ -1109,6 +1109,11 @@ fn wg_deliver(n: &mut Net, i: u64, p: u64, plain: &Bytes)
   if wg_peer_for(n, i, be32(plain, 12), 0) != p {
     return;                           // a source address the peer does not own
   }
+  // Nor one no machine has, whatever the peer is allowed: 240.0.0.0/8 is where
+  // the stack keeps IPv6 addresses (src/v6tab.bastio).
+  if be32(plain, 12) / 16777216 == LO_NET || be32(plain, 12) >= 3758096384 || is_v6tok(be32(plain, 16)) {
+    return;
+  }
   put48(&mut n.out, 0, 0);
   put48(&mut n.out, 6, 0);
   put16(&mut n.out, 12, ETH_IP);
