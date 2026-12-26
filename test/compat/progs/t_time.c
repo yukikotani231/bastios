@@ -1,5 +1,6 @@
 /* Time: clocks, sleeping, the date. */
 #include "compat.h"
+#include <sys/times.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -133,6 +134,25 @@ int main(void) {
         unsigned long raw = (unsigned int)c;
         EXPECT("clock_getres and clock_gettime take a negative clock id as 32 bits",
                ok && syscall(SYS_clock_getres, raw, &t1) == 0 && syscall(SYS_clock_gettime, raw, &t2) == 0 && t1.tv_nsec > 0);
+    }
+    {
+        /* The tick count times(2) returns keeps up with CLOCK_MONOTONIC over
+         * five seconds of a busy loop, also when the host is too busy to
+         * deliver every timer interrupt (it used to fall a quarter behind). */
+        struct tms tm;
+        struct timespec m0, m1;
+        clock_gettime(CLOCK_MONOTONIC, &m0);
+        clock_t t0 = times(&tm);
+        double el = 0;
+        for (volatile unsigned long x = 0; el < 5; x++) {
+            clock_gettime(CLOCK_MONOTONIC, &m1);
+            el = (m1.tv_sec - m0.tv_sec) + (m1.tv_nsec - m0.tv_nsec) / 1e9;
+        }
+        double ticks = (times(&tm) - t0) / 100.0;
+        if (begin("the tick count keeps up with the monotonic clock under load")) {
+            if (ticks > el - 0.15 && ticks < el + 0.15) pass();
+            else fail("%.2f s of ticks in %.2f s", ticks, el);
+        }
     }
     return done();
 }

@@ -627,10 +627,10 @@ fn idled(s: &mut Sys, cpu: &Cpu, v: u64)
     stretch_end(&mut s, cpu);
   }
   if v == V_TIMER {
-    s.k.ticks = tick(s.k.ticks);
+    s.k.ns = tsc_now(s.k.tsc, s.k.ns, cpu);
+    s.k.ticks = tick_catch(tick(s.k.ticks), s.k.ns);
     s.ticked = true;
     snd_poll(&mut s.k.snd);
-    s.k.ns = tsc_now(s.k.tsc, s.k.ns, cpu);
     cg_cpu_tick(&mut s.k, 0);
     lx_alarms(&mut s.k);
     power_button(&mut s);
@@ -714,7 +714,8 @@ fn finish(s: &mut Sys, cpu: &mut Cpu, mmu: &Mmu, p: u64, fpu: Frame, v: u64) -> 
   regs_store(&mut s.k.procs, cpu, p, 21);
   ack(&mut s.pic, &mut s.apic, v);
   if v == V_TIMER {
-    s.k.ticks = tick(s.k.ticks);
+    s.k.ns = tsc_now(s.k.tsc, s.k.ns, cpu);
+    s.k.ticks = tick_catch(tick(s.k.ticks), s.k.ns);
     s.ticked = true;
     snd_poll(&mut s.k.snd);
   }
@@ -1624,6 +1625,22 @@ fn diag_pause(t: &mut Term, con: &mut Con, clock: &mut Hpet, acpi: &mut Acpi)
   }
   puts(&mut con, "\r\n");
   con_flush(&mut t, &mut con);
+}
+
+/// The tick count `t` after a timer interrupt, caught up with the clock
+/// (`ns`, since boot): it never falls behind ns / NS_PER_TICK. The PIT's
+/// interrupts are not all delivered when the host is busy (QEMU's TCG
+/// drops the periods a late timer missed), and counting them alone, the
+/// tick count ran at 74% of the clock's rate on a loaded machine. What is
+/// timed in ticks (IPsec lifetimes, the network stack's timers, times(2))
+/// then ran late against what is timed by the clock (poll's timeout). The
+/// count only ever moves forward, as it does when a stretched tick ends.
+fn tick_catch(t: u64, ns: u64) -> u64 {
+  let want = ns / NS_PER_TICK;
+  if want > t {
+    return want;
+  }
+  return t;
 }
 
 fn tick(t: u64) -> u64 {

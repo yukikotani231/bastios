@@ -1125,6 +1125,8 @@ t_misc: syslog (klogctl) reports a buffer size and reads nothing; an unknown typ
 t_misc: tcgetattr
 t_misc: tcgetpgrp
 t_misc: tcsetattr
+t_mmapmem: a 12 MiB file
+t_mmapmem: a shared mapping of a file gets its pages while the cache holds the free memory
 t_more: FIONREAD on a pipe
 t_more: O_NONBLOCK by fcntl on a listening socket
 t_more: a full nonblocking pipe is EAGAIN
@@ -2678,6 +2680,7 @@ t_time: and outside the DST period
 t_time: a zone file is written
 t_time: TZ naming a zone file reads it
 t_time: clock_getres and clock_gettime take a negative clock id as 32 bits
+t_time: the tick count keeps up with the monotonic clock under load
 t_ltp2: pwrite and writev: a file takes the whole count, however far the file grows
 t_ltp2: F_SETSIG: the siginfo of O_ASYNC input on a pipe says POLL_IN and the descriptor
 java: java: Eclipse JDT LS, the language server, finds a type error and answers a hover
