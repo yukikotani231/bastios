@@ -41,10 +41,17 @@ qemu = subprocess.Popen(
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 out = b""
 
+PROMPT = b"\n# "               # ash's
+OUTER = b"\nbastios> "         # the native shell's
+
 def read_until(marker, start, secs):
     global out
     end = time.time() + secs
     while marker not in out[start:]:
+        # A fuzzer's kill can hit ash as well. That is no fault of the
+        # kernel's: the shell that started ash prompts, and starts another.
+        if marker == PROMPT and OUTER in out[start:]:
+            return False
         left = end - time.time()
         if left <= 0:
             return False
@@ -75,7 +82,6 @@ mark = len(out)
 send(b"ash\r")
 if not read_until(b"\n# ", mark, 30):
     print(out.decode(errors="replace")); print("FAIL ash"); sys.exit(1)
-PROMPT = b"\n# "
 mark = len(out)
 send(b"mkdir /dev; : > /dev/null\r")
 read_until(PROMPT, mark, 30)
@@ -104,6 +110,12 @@ for seed in range(first, first + seeds, par):
         if b"(sysfuzz)" not in out[m2:]:
             break
         time.sleep(1)
+    if not finished and OUTER in out[mark:]:
+        m2 = len(out)
+        send(b"ash\r")
+        finished = read_until(PROMPT, m2, 30)
+        if finished:
+            print(f"note seeds {group}: a fuzzer's signal ended ash")
     if not finished:
         send(b"\x03")
         finished = read_until(PROMPT, mark, 20)
