@@ -247,6 +247,9 @@ t_devperm: so its ^C kills nobody else's process
 t_devperm: nobody takes a terminal from the session that has it
 t_devperm: the terminal is free once its session's leader ended
 t_devperm: a session without a terminal has no /dev/tty
+t_devperm: a read-only /proc/sys is not written
+t_devperm: nor a read-only /sys/fs/cgroup
+t_devperm: root without capabilities changes no owner, id or process
 t_devperm: attributes are as private as their file, trusted ones root's
 t_devperm: and security ones are not for a file's owner to set
 t_dir: chdir
@@ -911,7 +914,7 @@ t_nopie: the whole bss is usable
 t_nsioctl: NS_GET_NSTYPE answers on every namespace link in a chroot with its own proc
 t_nsioctl: NS_GET_NSTYPE answers on every namespace link of every process
 t_nsioctl: NS_GET_NSTYPE works on a ns link opened in a chroot
-t_nsioctl: NS_GET_NSTYPE works on an O_PATH descriptor of a ns link
+t_nsioctl: but not on an O_PATH descriptor of a ns link
 t_nsioctl: NS_GET_NSTYPE works on the descriptor NS_GET_USERNS returns
 t_nsioctl: namespace files have a device of their own (nsfs), shared by all of them
 t_nsioctl: a zombie has no namespace links to open

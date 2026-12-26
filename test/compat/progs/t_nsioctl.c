@@ -231,7 +231,7 @@ int main(void) {
     int pid = open("/proc/self/ns/pid", O_RDONLY);
     int dir = open(".", O_RDONLY);
     EXPECT("NS_GET_NSTYPE works on the descriptor NS_GET_USERNS returns", ({ int o = ioctl(uts, NS_GET_USERNS); o >= 0 && ioctl(o, NS_GET_NSTYPE) == CLONE_NEWUSER; }));
-    EXPECT("NS_GET_NSTYPE works on an O_PATH descriptor of a ns link", ({ int o = open("/proc/self/ns/mnt", O_PATH); o >= 0 && ioctl(o, NS_GET_NSTYPE) == CLONE_NEWNS; }));
+    EXPECT("but not on an O_PATH descriptor of a ns link", ({ int o = open("/proc/self/ns/mnt", O_PATH); o >= 0 && ioctl(o, NS_GET_NSTYPE) == -1 && errno == EBADF; }));
     EXPECT("NS_GET_NSTYPE works on a ns link opened in a chroot", ({
         int st = 0;
         pid_t c = fork();

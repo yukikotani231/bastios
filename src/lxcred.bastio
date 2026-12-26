@@ -247,13 +247,13 @@ fn lx_getgroups(k: &mut Kernel, pid: u64, size: u64, list: u64) -> u64
   return n;
 }
 
-/// setgroups(size, list), for root: NGROUPS_KEPT at most (EINVAL for
+/// setgroups(size, list), for CAP_SETGID: NGROUPS_KEPT at most (EINVAL for
 /// more; Linux takes up to NGROUPS_MAX, 65536).
 fn lx_setgroups(k: &mut Kernel, pid: u64, size: u64, list: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
-  if !cred_root(k.procs, pid) && !ns_cap(k, pid, CAP_SETGID) {
+  if !ns_cap(k, pid, CAP_SETGID) {
     return EPERM;
   }
   let us = usr_slot_of(k, pid);
@@ -327,10 +327,10 @@ fn lx_cred_call(k: &mut Kernel, pid: u64, n: u64, a0: u64, b0: u64, c0: u64) -> 
       || n == LX_GETRESGID || n == LX_SETFSGID {
     g = 1;
   }
-  let mut root = cred_root(k.procs, pid);
-  if !root && g == 0 {
+  let mut root = false;                     // may set any id
+  if g == 0 {
     root = ns_cap(k, pid, CAP_SETUID);
-  } else if !root {
+  } else {
     root = ns_cap(k, pid, CAP_SETGID);
   }
   let eu = id_get(k.procs, pid, F_UID, true);

@@ -407,6 +407,9 @@ t_devperm: so its ^C kills nobody else's process
 t_devperm: nobody takes a terminal from the session that has it
 t_devperm: the terminal is free once its session's leader ended
 t_devperm: a session without a terminal has no /dev/tty
+t_devperm: a read-only /proc/sys is not written
+t_devperm: nor a read-only /sys/fs/cgroup
+t_devperm: root without capabilities changes no owner, id or process
 t_devperm: attributes are as private as their file, trusted ones root's
 t_devperm: and security ones are not for a file's owner to set
 t_dir: chdir
@@ -853,6 +856,10 @@ t_isol: another user's /proc exe, fd and ns links are hidden
 t_isol: loop devices are root's and group disk's
 t_isol: mount and umount2 are root's
 t_isol: native system calls are root's
+t_isol: not of a root with a root directory of its own
+t_isol: nor in a namespace
+t_isol: nor under a seccomp filter
+t_isol: nor without its capabilities
 t_isol: ports below 1024 are root's
 t_isol: reboot is root's
 t_isol: root binds a port below 1024
@@ -1541,7 +1548,7 @@ t_nsioctl: the first user namespace is owned by uid 0
 t_nsioctl: the first user namespace owns the first UTS namespace
 t_nsioctl: the owner of a user namespace its creator has no map for is 65534
 t_nsioctl: NS_GET_NSTYPE works on a ns link opened in a chroot
-t_nsioctl: NS_GET_NSTYPE works on an O_PATH descriptor of a ns link
+t_nsioctl: but not on an O_PATH descriptor of a ns link
 t_nsioctl: NS_GET_NSTYPE works on the descriptor NS_GET_USERNS returns
 t_nx: a fork child's copy-on-write stack stays no-execute
 t_nx: a mapping moved by mremap and made executable runs

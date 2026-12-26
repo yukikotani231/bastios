@@ -508,6 +508,9 @@ fn loop_ioctl(k: &mut Kernel, pid: u64, d: u64, req: u64, arg: u64) -> u64
     return 0;
   }
   if req == BLKROSET {
+    if !cap_has(k, pid, CAP_SYS_ADMIN) {
+      return EACCES;
+    }
     let r = loop_take(&mut k, pid, arg, 4);
     if r != 0 {
       return r;

@@ -904,18 +904,39 @@ fn do_wait(procs: &mut Buf, pid: u64, c: u64) -> u64
 
 /// Whether process pid may make native call n. The native ABI predates
 /// users: its file, network, power and reboot calls check no permissions,
-/// so they are root's (effective user 0) alone. Everyone may write to and
-/// read from the console, start and wait for its own children (which keep
-/// its ids, see spawn), yield, ask for its pid, the counters of SYS_INFO
-/// and the process list, and kill a process it may signal (may_signal,
-/// src/lxsig.bastio). Any program can raise int 0x80, a Linux one too, so
-/// this is what keeps an unprivileged Linux process from going around the
-/// Linux layer's checks.
-fn native_allowed(procs: &Buf, pid: u64, n: u64) -> bool
-  requires ptab_ok(procs) && pid < NPROC
-  ensures !is_root(procs, pid) && n > SYS_KILL ==> !result
+/// so they are root's (effective user 0) alone, and only of a root that has
+/// given up no capability. Everyone may start and wait for its own children
+/// (which keep its ids, see spawn), yield, ask for its pid, the counters of
+/// SYS_INFO and the process list, and kill a process it may signal
+/// (may_signal, src/lxsig.bastio); and write to and read from the console if
+/// it has it. Any program can raise int 0x80, a Linux one too, so this is
+/// what keeps a Linux process from going around the Linux layer's checks:
+/// one confined in any way (native_confined) gets nothing here.
+fn native_allowed(k: &Kernel, pid: u64, n: u64) -> bool
+  requires kok(k) && pid < NPROC
+  ensures !is_root(k.procs, pid) && n > SYS_KILL ==> !result
 {
-  return cred_root(procs, pid) || n <= SYS_KILL;
+  if n > SYS_KILL && !cap_all(k, pid) {
+    return false;
+  }
+  if !is_linux(k.procs, pid) {
+    return true;                            // a BastiOS program
+  }
+  if native_confined(k, pid) {
+    return false;
+  }
+  return (n != SYS_READ && n != SYS_WRITE) || cred_root(k.procs, pid) || has_console(k, pid);
+}
+
+/// Is Linux process pid kept from part of the machine by something the
+/// native calls know nothing of: a namespace, a root directory of its own,
+/// a seccomp filter or a Landlock domain?
+fn native_confined(k: &Kernel, pid: u64) -> bool
+  requires kok(k) && pid < NPROC
+{
+  return get(k.mns, pid) != 0 || nsk_of(k, NSK_PID, pid) != 0 || nsk_of(k, NSK_USER, pid) != 0
+    || nsk_of(k, NSK_IPC, pid) != 0 || net_ns(k, pid) != 0
+    || root_len(k, pid) != 0 || sc_mode(k, pid) != 0 || ll_active(k, pid);
 }
 
 /// Handles the system call process `pid` just made.
@@ -931,7 +952,7 @@ fn syscall(con: &mut Con, k: &mut Kernel, mmu: &Mmu, pid: u64) -> u64
     terminate(&mut k, mmu, pid, a);
     return SWITCH;
   }
-  if !native_allowed(k.procs, pid, n) {
+  if !native_allowed(k, pid, n) {
     ret(&mut k.procs, pid, NO_RESULT);      // root's: see native_allowed
     return KEEP;
   }

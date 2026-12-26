@@ -722,6 +722,9 @@ fn lx_mkdir(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, mode: u64) -> u64
   if n == 0 || is_bin(k.fs.xfer, n) || vfs_lookup(&mut k.fs, n) != NO_FILE || vfs_dir_lookup(&mut k.fs, n) != NO_FILE {
     return EEXIST;
   }
+  if cg_under(k, n) && lpath_ro(k) {
+    return EROFS;                           // a container's /sys/fs/cgroup, bound read-only
+  }
   if cg_under(k, n) {
     return cg_mkdir(&mut k, pid, n);        // a control group (src/lxcgroup.bastio)
   }
@@ -802,6 +805,9 @@ fn lx_rmdir(k: &mut Kernel, pid: u64, dirfd: u64, path: u64) -> u64
       return ENOTDIR;
     }
     return ENOENT;
+  }
+  if d >= DIR_CG && lpath_ro(k) {
+    return EROFS;
   }
   if d >= DIR_CG {
     return cg_rmdir(&mut k, pid, n);        // a control group (src/lxcgroup.bastio)

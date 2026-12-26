@@ -419,7 +419,7 @@ fn set_owner(k: &mut Kernel, pid: u64, f: u64, mode: u64, own: u64, u: u64, g: u
   if g % 0x100000000 != NO_ID {
     ng = g % 0x100000000;
   }
-  if uid != 0 && (uid != own % 0x100000000 || nu != own % 0x100000000 || (ng != own / 0x100000000 % 0x100000000 && !has_group(k.procs, pid, ng, true))) {
+  if (uid != 0 || !cap_kept(k, pid, CAP_CHOWN)) && (uid != own % 0x100000000 || nu != own % 0x100000000 || (ng != own / 0x100000000 % 0x100000000 && !has_group(k.procs, pid, ng, true))) {
     // The root of a user namespace may chown files it maps to ids it maps.
     let tgt = nu + ng * 0x100000000;
     if !(ns_over(k, pid, CAP_CHOWN, own) && ns_over(k, pid, CAP_CHOWN, tgt)) {
@@ -532,15 +532,24 @@ fn fd_ro(k: &mut Kernel, pid: u64, fd: u64, f: u64) -> bool
   return fd_mnt(k, pid, fd) % 2 == 1 || handle_ro(&mut k, f);
 }
 
+/// Does description h remember the mount it was opened through: a file, a
+/// directory or a file of /proc or /sys?
+fn keeps_mnt(k: &Kernel, h: u64) -> bool
+  requires kok(k) && h < OFD_N
+{
+  let kind = of_get(k.ofd, h, 0);
+  return kind == OF_FILE || kind == OF_DIR || (kind == OF_DEV && of_get(k.ofd, h, 2) >= PROC_DEV);
+}
+
 /// The statfs flags (ST_RDONLY, ST_NOSUID, ST_NODEV, ST_NOEXEC) of the
-/// mount that descriptor fd of process pid, a file or directory, was opened
+/// mount that descriptor fd of process pid, one of keeps_mnt, was opened
 /// through; 0 for anything else.
 fn fd_mnt(k: &Kernel, pid: u64, fd: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures result < 16
 {
   let h = fd_ofd(k, pid, fd);
-  if h >= OFD_N || (of_get(k.ofd, h, 0) != OF_FILE && of_get(k.ofd, h, 0) != OF_DIR) {
+  if h >= OFD_N || !keeps_mnt(k, h) {
     return 0;
   }
   return of_get(k.ofd, h, OF_ACC) / ACC_MNT % 16;
@@ -553,7 +562,7 @@ fn fd_mnt_set(k: &mut Kernel, pid: u64, fd: u64, st: u64)
   ensures kok(k)
 {
   let h = fd_ofd(k, pid, fd);
-  if st % 16 != 0 && h < OFD_N && (of_get(k.ofd, h, 0) == OF_FILE || of_get(k.ofd, h, 0) == OF_DIR) {
+  if st % 16 != 0 && h < OFD_N && keeps_mnt(k, h) {
     of_set(&mut k.ofd, h, OF_ACC, of_get(k.ofd, h, OF_ACC) % ACC_MNT + st % 16 * ACC_MNT);
   }
 }

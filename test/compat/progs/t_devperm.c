@@ -5,12 +5,16 @@
 #define _GNU_SOURCE
 #include "compat.h"
 #include <fcntl.h>
+#include <grp.h>
 #include <pty.h>
+#include <sched.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -171,6 +175,48 @@ static int no_tty(int unused) {
     return ERR(open("/dev/tty", O_RDWR)) == ENXIO ? 0 : 2;
 }
 
+/* What a container runtime does with /proc/sys and /sys/fs/cgroup: binds
+ * them read-only, so that the container's root changes nothing of the host. */
+static int read_only_proc(int unused) {
+    char p[64];
+    if (unshare(CLONE_NEWNS) != 0 || mount("none", "/", 0, MS_REC | MS_PRIVATE, 0) != 0) return 1;
+    int before = open("/proc/sys/kernel/hostname", O_RDONLY);
+    if (mount("/proc/sys", "/proc/sys", 0, MS_BIND | MS_REC, 0) != 0) return 2;
+    if (mount(0, "/proc/sys", 0, MS_BIND | MS_REMOUNT | MS_RDONLY, 0) != 0) return 3;
+    if (ERR(open("/proc/sys/kernel/hostname", O_WRONLY)) != EROFS) return 4;
+    if (ERR(open("/proc/sys/kernel/core_pattern", O_RDWR)) != EROFS) return 5;
+    int f = open("/proc/sys/kernel/hostname", O_RDONLY);
+    if (f < 0 || before < 0) return 6;
+    snprintf(p, sizeof p, "/proc/self/fd/%d", f);
+    if (ERR(open(p, O_WRONLY)) != EROFS) return 7;
+    if (chdir("/proc/sys/kernel") != 0 || ERR(open("hostname", O_WRONLY)) != EROFS) return 8;
+    return 0;
+}
+
+static int read_only_cgroup(int unused) {
+    if (access("/sys/fs/cgroup/cgroup.procs", F_OK) != 0) return 0;          /* no cgroup2 here */
+    if (unshare(CLONE_NEWNS) != 0 || mount("none", "/", 0, MS_REC | MS_PRIVATE, 0) != 0) return 1;
+    if (mount("/sys/fs/cgroup", "/sys/fs/cgroup", 0, MS_BIND, 0) != 0) return 2;
+    if (mount(0, "/sys/fs/cgroup", 0, MS_BIND | MS_REMOUNT | MS_RDONLY, 0) != 0) return 3;
+    if (ERR(mkdir("/sys/fs/cgroup/dp_x", 0755)) != EROFS) return 4;
+    if (ERR(open("/sys/fs/cgroup/cgroup.procs", O_WRONLY)) != EROFS) return 5;
+    return 0;
+}
+
+/* root that gave up every capability is root in name only. */
+static int no_caps(int victim) {
+    unsigned h[2] = {0x20080522, 0}, d[6] = {0};
+    int f = open("/tmp/dp_c", O_CREAT | O_RDWR, 0644);
+    if (f < 0 || syscall(SYS_capset, h, d) != 0) return 1;
+    if (ERR(fchown(f, 5, 5)) != EPERM) return 2;
+    if (ERR(mknod("/tmp/dp_n", S_IFCHR | 0666, 0x103)) != EPERM) return 3;
+    if (ERR(kill(victim, 0)) != EPERM) return 4;
+    if (ERR(setgroups(0, 0)) != EPERM) return 5;
+    if (ERR(setgid(5)) != EPERM) return 6;
+    if (ERR(setuid(5)) != EPERM) return 7;
+    return 0;
+}
+
 static int xattrs(int unused) {
     char b[64];
     if (ERR(getxattr("/tmp/dp_x", "user.a", b, sizeof b)) != EACCES) return 1;
@@ -241,6 +287,19 @@ int main(void) {
     int lost = ERR(ioctl(m, TIOCGSID, &g));
     EXPECT("the terminal is free once its session's leader ended", lost == ENOTTY);
     EXPECT("a session without a terminal has no /dev/tty", in_child(1, no_tty, 0) == 0);
+
+    EXPECT("a read-only /proc/sys is not written", in_child(0, read_only_proc, 0) == 0);
+    EXPECT("nor a read-only /sys/fs/cgroup", in_child(0, read_only_cgroup, 0) == 0);
+    pid_t o = fork();
+    if (o == 0) {
+        setuid(NOBODY);
+        for (;;) pause();
+    }
+    usleep(20000);
+    EXPECT("root without capabilities changes no owner, id or process", in_child(0, no_caps, o) == 0);
+    kill(o, SIGKILL);
+    waitpid(o, &ws, 0);
+    unlink("/tmp/dp_c");
 
     int f = open("/tmp/dp_x", O_CREAT | O_RDWR, 0600);
     int set = f >= 0 && fsetxattr(f, "user.a", "1", 1, 0) == 0 && fsetxattr(f, "trusted.a", "2", 1, 0) == 0;
