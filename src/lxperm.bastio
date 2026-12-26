@@ -591,9 +591,9 @@ fn exec_ids(k: &mut Kernel, pid: u64, file: bool, f: u64)
   if !file && f == 1 && !nnp {
     euid = 0;                               // su or passwd (bin_suid, src/lxproc.bastio)
   }
-  // A file in a loop-mounted image (handles LO0 on) is as if mounted
+  // A file in a loop-mounted image (handles LO0 to EX0) is as if mounted
   // nosuid: whoever made the image chose its owners and modes.
-  if file && f < LO0 && !nnp && vfs_file_mflags(&mut k.fs, f) / 2 % 2 == 0 && lpath_stflags(k) / 2 % 2 == 0 {   // not on a nosuid mount
+  if file && (f < LO0 || f >= EX0) && !nnp && vfs_file_mflags(&mut k.fs, f) / 2 % 2 == 0 && lpath_stflags(k) / 2 % 2 == 0 {   // not on a nosuid mount
     let m = vfs_meta(&mut k.fs, f);
     if m.ok && m.mode & S_ISUID != 0 {
       euid = m.own % ID_SPAN;

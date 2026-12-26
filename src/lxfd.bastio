@@ -1207,6 +1207,12 @@ fn lx_open_n(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64) -> u64
   if flags % 4 != 0 && k.fs.lo_at != 0 && vfs_lookup(&mut k.fs, n) == k.fs.lo_file {
     return EBUSY;                           // a disk image while it is mounted (vfs_lo_mount)
   }
+  if flags % 4 != 0 && k.fs.ex.on != 0 {
+    let f = vfs_lookup(&mut k.fs, n);
+    if ex_uses(k.fs, f) {
+      return EBUSY;                         // the image of an ext4 mount
+    }
+  }
   // Permissions (src/lxperm.bastio): on the file, for what the flags
   // ask; on its directory, for a new name.
   let fh0 = vfs_lookup(&mut k.fs, n);

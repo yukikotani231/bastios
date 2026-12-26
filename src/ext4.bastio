@@ -38,8 +38,9 @@ const XM_AT: u64 = 3;                 // the in-memory directory it is mounted o
 const XM_RO: u64 = 4;                 // 1: mounted read-only
 const XM_OPEN: u64 = 5;               // rows and holds open on its files
 const XM_FLAGS: u64 = 6;              // the mount flags kept (MS_NOSUID, ..)
-const XM_SRC: u64 = 7;                // what /proc/mounts calls the device: XS_FILE, or the device number (DEV_LOOP + n, DEV_SD + n)
-const XM_G: u64 = 8;
+const XM_SRC: u64 = 7;                // what /proc/mounts calls the device (ext_source, src/lxmount.bastio)
+const XM_BASE: u64 = 8;               // where in the image's file the file system starts (a loop device's offset)
+const XM_G: u64 = 16;
 
 const XD_FILE: u64 = 1;               // the device is a file, in memory or on the disk
 const XD_PART: u64 = 2;               // the device is a partition of the machine's disk
@@ -58,14 +59,14 @@ const XC_HN: u64 = 4096;              // chain heads
 const XC_KEEP: u64 = 64;              // a slot asked for less than this many gets ago is not given away: a caller may use a slot until it has asked for this many others
 const XNONE: u64 = 18446744073709551615;
 
-// The inode table: a row of XS_W words per inode that has a handle.
-const XS_N: u64 = 262144;             // rows, at most (EX_SLOTS in src/fs.bastio)
-const XS_START: u64 = 1024;           // rows it starts with: it doubles
-const XS_W: u64 = 4;
-const XS_KEY: u64 = 0;                // (mount + 1) * 2^32 + inode number; 0: free
-const XS_DIR: u64 = 1;                // the inode of the directory it was last found in
-const XS_OPEN: u64 = 2;               // rows and holds open on it
-const XS_NEXT: u64 = 3;               // the next row of its chain, + 1
+// The inode table: a row of XR_W words per inode that has a handle.
+const XR_N: u64 = 262144;             // rows, at most (EX_SLOTS in src/fs.bastio)
+const XR_START: u64 = 1024;           // rows it starts with: it doubles
+const XR_W: u64 = 4;
+const XR_KEY: u64 = 0;                // (mount + 1) * 2^32 + inode number; 0: free
+const XR_DIR: u64 = 1;                // the inode of the directory it was last found in
+const XR_OPEN: u64 = 2;               // rows and holds open on it
+const XR_NEXT: u64 = 3;               // the next row of its chain, + 1
 
 // Recently found names: a hint, checked against the directory entry itself.
 const XN_N: u64 = 2048;
@@ -120,7 +121,7 @@ struct ExtFs {
 
 spec fn ex_ok(x: &ExtFs) -> bool {
   len(x.tab) == XM_LEN && x.cn <= XC_BIG && len(x.ck) == x.cn * XC_W && blen(x.cd) == x.cn * 4096
-    && len(x.ch) == XC_HN && x.sn <= XS_N && len(x.sl) == x.sn * XS_W && len(x.sh) == x.sn && len(x.dc) == XN_LEN && blen(x.tmp) == 4096
+    && len(x.ch) == XC_HN && x.sn <= XR_N && len(x.sl) == x.sn * XR_W && len(x.sh) == x.sn && len(x.dc) == XN_LEN && blen(x.tmp) == 4096
 }
 
 fn ex_new() -> ExtFs
@@ -1102,6 +1103,46 @@ fn x4_list(v: &mut Vfs, g: Ext, dir: u64, i: u64) -> Item
   return x4_no_item();
 }
 
+/// The entry of directory `dir` that names inode `ino` (`end`: none does).
+fn x4_name_of(v: &mut Vfs, g: Ext, dir: u64, ino: u64) -> Item
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && result.nl < 256 && result.at <= 4096
+{
+  let mut i = 0;
+  while i < X_U32
+    invariant i <= X_U32 && vfs_ok(v) && ext_ok(g)
+  {
+    let it = x4_list(&mut v, g, dir, i);
+    if it.end || it.ino == ino {
+      return it;
+    }
+    i = it.pos + 1;
+  }
+  return x4_no_item();
+}
+
+/// The directory that directory `dir` is in: what its ".." says, which is
+/// the second entry of its first block. X_ROOT_INO if it is damaged.
+fn x4_parent(v: &mut Vfs, g: Ext, dir: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let i = x4_inode(&mut v, g, dir);
+  if g.err != 0 || !i.ok || x4_type(i) != XT_DIR {
+    return X_ROOT_INO;
+  }
+  let r = x4_map(&mut v, g, dir, i.flags, 0);
+  if !r.ok || r.phys == 0 {
+    return X_ROOT_INO;
+  }
+  let s = x4_block(&mut v, g, r.phys);
+  let o = x4_rec(v, g, s, 0);
+  if o == 0 || o + 8 > g.bs || x8(v, s, o + 6) != 2 {
+    return X_ROOT_INO;
+  }
+  return x32(v, s, o);
+}
+
 // ---------------------------------------------------------------- reading a file
 
 /// The device number that inode `ino`, a device node, keeps, in Linux's
@@ -1203,26 +1244,26 @@ fn x4_zero(v: &mut Vfs, at: u64, k: u64)
 
 // ---------------------------------------------------------------- the inode table
 
-fn xs_get(v: &Vfs, e: u64, f: u64) -> u64
+fn xr_get(v: &Vfs, e: u64, f: u64) -> u64
   requires vfs_ok(v)
 {
-  if e >= v.ex.sn || f >= XS_W {
+  if e >= v.ex.sn || f >= XR_W {
     return 0;
   }
-  return get(v.ex.sl, e * XS_W + f);
+  return get(v.ex.sl, e * XR_W + f);
 }
 
-fn xs_set(v: &mut Vfs, e: u64, f: u64, x: u64)
+fn xr_set(v: &mut Vfs, e: u64, f: u64, x: u64)
   requires vfs_ok(v)
   ensures vfs_ok(v) && v.ex.sn == old(v.ex.sn)
 {
-  if e < v.ex.sn && f < XS_W {
-    v.ex.sl = set(v.ex.sl, e * XS_W + f, x);
+  if e < v.ex.sn && f < XR_W {
+    v.ex.sl = set(v.ex.sl, e * XR_W + f, x);
   }
 }
 
 /// The chain that row key k is on (there are rows).
-fn xs_hash(v: &Vfs, k: u64) -> u64
+fn xr_hash(v: &Vfs, k: u64) -> u64
   requires vfs_ok(v) && v.ex.sn > 0
   ensures result < v.ex.sn
 {
@@ -1230,12 +1271,12 @@ fn xs_hash(v: &Vfs, k: u64) -> u64
 }
 
 /// Puts row e, which holds key k, on its chain.
-fn xs_link(v: &mut Vfs, e: u64, k: u64)
+fn xr_link(v: &mut Vfs, e: u64, k: u64)
   requires vfs_ok(v) && e < v.ex.sn
   ensures vfs_ok(v) && v.ex.sn == old(v.ex.sn)
 {
-  let h = xs_hash(v, k);
-  xs_set(&mut v, e, XS_NEXT, get(v.ex.sh, h));
+  let h = xr_hash(v, k);
+  xr_set(&mut v, e, XR_NEXT, get(v.ex.sh, h));
   v.ex.sh = set(v.ex.sh, h, e + 1);
 }
 
@@ -1246,23 +1287,23 @@ fn x4_grow(v: &mut Vfs) -> bool
   ensures vfs_ok(v) && (result ==> v.ex.sn > 0)
 {
   let n = v.ex.sn;
-  let mut to = XS_START;
+  let mut to = XR_START;
   if n > 0 {
     to = 2 * n;
   }
-  if to > XS_N {
+  if to > XR_N {
     return false;
   }
-  let mut sl = try_alloc(to * XS_W);
+  let mut sl = try_alloc(to * XR_W);
   let sh = try_alloc(to);
-  if len(sl) != to * XS_W || len(sh) != to {
+  if len(sl) != to * XR_W || len(sh) != to {
     free(sl);
     free(sh);
     return false;
   }
   let mut i = 0;
-  while i < n * XS_W
-    invariant i <= n * XS_W && len(v.ex.sl) == n * XS_W && len(sl) == to * XS_W && n <= to
+  while i < n * XR_W
+    invariant i <= n * XR_W && len(v.ex.sl) == n * XR_W && len(sl) == to * XR_W && n <= to
   {
     sl = set(sl, i, get(v.ex.sl, i));
     i = i + 1;
@@ -1276,9 +1317,9 @@ fn x4_grow(v: &mut Vfs) -> bool
   while e < n
     invariant e <= n && n <= to && to == v.ex.sn && vfs_ok(v)
   {
-    let k = xs_get(v, e, XS_KEY);
+    let k = xr_get(v, e, XR_KEY);
     if k != 0 {
-      xs_link(&mut v, e, k);
+      xr_link(&mut v, e, k);
     }
     e = e + 1;
   }
@@ -1294,15 +1335,15 @@ fn x4_row(v: &Vfs, m: u64, ino: u64) -> u64
     return XNONE;
   }
   let k = x4_ikey(m, ino);
-  let mut e = get(v.ex.sh, xs_hash(v, k));
+  let mut e = get(v.ex.sh, xr_hash(v, k));
   let mut i = 0;
-  while e != 0 && e <= v.ex.sn && i < XS_N
-    invariant vfs_ok(v) && i <= XS_N
+  while e != 0 && e <= v.ex.sn && i < XR_N
+    invariant vfs_ok(v) && i <= XR_N
   {
-    if xs_get(v, e - 1, XS_KEY) == k {
+    if xr_get(v, e - 1, XR_KEY) == k {
       return e - 1;
     }
-    e = xs_get(v, e - 1, XS_NEXT);
+    e = xr_get(v, e - 1, XR_NEXT);
     i = i + 1;
   }
   return XNONE;
@@ -1316,14 +1357,14 @@ fn x4_row_for(v: &mut Vfs, m: u64, ino: u64, dir: u64) -> u64
 {
   let have = x4_row(v, m, ino);
   if have < v.ex.sn {
-    xs_set(&mut v, have, XS_DIR, dir);
+    xr_set(&mut v, have, XR_DIR, dir);
     return have;
   }
   if m >= XM_N || ino == 0 || ino >= X_U32 {
     return XNONE;
   }
   let mut e = v.ex.sfree;
-  while e < v.ex.sn && xs_get(v, e, XS_KEY) != 0
+  while e < v.ex.sn && xr_get(v, e, XR_KEY) != 0
     invariant vfs_ok(v)
   {
     e = e + 1;
@@ -1336,10 +1377,10 @@ fn x4_row_for(v: &mut Vfs, m: u64, ino: u64, dir: u64) -> u64
   }
   v.ex.sfree = e + 1;
   let k = x4_ikey(m, ino);
-  xs_set(&mut v, e, XS_KEY, k);
-  xs_set(&mut v, e, XS_DIR, dir);
-  xs_set(&mut v, e, XS_OPEN, 0);
-  xs_link(&mut v, e, k);
+  xr_set(&mut v, e, XR_KEY, k);
+  xr_set(&mut v, e, XR_DIR, dir);
+  xr_set(&mut v, e, XR_OPEN, 0);
+  xr_link(&mut v, e, k);
   return e;
 }
 
@@ -1348,23 +1389,23 @@ fn x4_row_drop(v: &mut Vfs, e: u64)
   requires vfs_ok(v)
   ensures vfs_ok(v) && v.ex.sn == old(v.ex.sn)
 {
-  let k = xs_get(v, e, XS_KEY);
+  let k = xr_get(v, e, XR_KEY);
   if k == 0 || e >= v.ex.sn {
     return;
   }
-  let h = xs_hash(v, k);
-  let nx = xs_get(v, e, XS_NEXT);
+  let h = xr_hash(v, k);
+  let nx = xr_get(v, e, XR_NEXT);
   let mut p = get(v.ex.sh, h);
   if p == e + 1 {
     v.ex.sh = set(v.ex.sh, h, nx);
   } else {
     let mut i = 0;
-    while p != 0 && i < XS_N
-      invariant vfs_ok(v) && i <= XS_N && v.ex.sn == old(v.ex.sn)
+    while p != 0 && i < XR_N
+      invariant vfs_ok(v) && i <= XR_N && v.ex.sn == old(v.ex.sn)
     {
-      let q = xs_get(v, p - 1, XS_NEXT);
+      let q = xr_get(v, p - 1, XR_NEXT);
       if q == e + 1 {
-        xs_set(&mut v, p - 1, XS_NEXT, nx);
+        xr_set(&mut v, p - 1, XR_NEXT, nx);
         p = 0;
       } else {
         p = q;
@@ -1372,8 +1413,8 @@ fn x4_row_drop(v: &mut Vfs, e: u64)
       i = i + 1;
     }
   }
-  xs_set(&mut v, e, XS_KEY, 0);
-  xs_set(&mut v, e, XS_NEXT, 0);
+  xr_set(&mut v, e, XR_KEY, 0);
+  xr_set(&mut v, e, XR_NEXT, 0);
   if e < v.ex.sfree {
     v.ex.sfree = e;
   }
@@ -1384,7 +1425,7 @@ fn x4_mount_of(v: &Vfs, e: u64) -> u64
   requires vfs_ok(v)
   ensures result <= XM_N
 {
-  let k = xs_get(v, e, XS_KEY) / X_U32;
+  let k = xr_get(v, e, XR_KEY) / X_U32;
   if k == 0 || k > XM_N {
     return XM_N;
   }
@@ -1396,7 +1437,7 @@ fn x4_ino_of(v: &Vfs, e: u64) -> u64
   requires vfs_ok(v)
   ensures result < X_U32
 {
-  return xs_get(v, e, XS_KEY) % X_U32;
+  return xr_get(v, e, XR_KEY) % X_U32;
 }
 
 // ---------------------------------------------------------------- mounting

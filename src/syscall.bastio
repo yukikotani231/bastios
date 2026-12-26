@@ -500,7 +500,8 @@ fn do_readdir(k: &mut Kernel, pid: u64, i: u64, nl: u64, va: u64, n: u64) -> u64
   if copy_to_user(&mut k.spaces, &mut k.mem, k.anon, pid, va, k.fs.xfer, smaller(r, n)) == NO_RESULT {
     return NO_RESULT;
   }
-  if vfs_is_dir(&mut k.fs, vfs_child(d, i)) {
+  let c = vfs_child(&mut k.fs, d, i);
+  if vfs_is_dir(&mut k.fs, c) {
     return r + DIR_BIT;
   }
   return r;

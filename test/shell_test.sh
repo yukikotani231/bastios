@@ -2165,7 +2165,7 @@ fails += not ok
 # them, checks every file, link, hole and refusal of a write, and unmounts.
 # Four damaged or unsupported images must be refused with EINVAL.
 img_dir = os.path.join(disk_dir.name, "ext4")
-if subprocess.run([sys.executable, "test/ext4img.py", img_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+if subprocess.run([sys.executable, "test/ext4img.py", img_dir, "build/user/mext4.elf"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
     subprocess.run([sys.executable, "test/compat/mkdisk.py", disk, "mext4=build/user/mext4.elf"]
                    + [f"{n}={img_dir}/{f}.img" for n, f in (("e4", "e4"), ("e2", "e2"), ("e4k", "e4k"), ("bz", "bad-zero"), ("bs", "bad-short"), ("br", "bad-recover"), ("bi", "bad-inline"))], check=True)
     qemu = boot(2, with_disk=True)
@@ -2176,8 +2176,31 @@ if subprocess.run([sys.executable, "test/ext4img.py", img_dir], stdout=subproces
         ("mkdir m; /disk/mext4 tree /disk/e4k m", b"mext4: clean", b"\n# "),
         ("for i in bz bs br bi; do mkdir m; /disk/mext4 refuse /disk/$i m; rmdir m; done", b"mext4: clean\r\nmext4: clean\r\nmext4: clean\r\nmext4: clean", b"\n# "),
         ("mkdir fz; /disk/mext4 fuzz /disk/e4k fz 100 1", b"mext4: clean", b"\n# "),
+        # Over a directory of the disk, through a loop device, and a mount
+        # that is busy or already there.
+        ("mkdir /disk/mp m; mount -t ext4 /disk/e4 /disk/mp; cat /disk/mp/small; cat /proc/mounts; mount -t ext4 /disk/e4 m; umount /disk/mp && ls /disk/mp",
+         [b"hello ext4\r\n", b"ext4 /disk/mp ext4 ro", b"mount: mounting /disk/e4 on m failed: Resource busy\r\n#"], b"\n# "),
+        ("mount -t ext4 /disk/e4 m; echo x > /disk/e4; sleep 2 < m/small & sleep 1; umount m; sleep 2; umount m && echo gone; echo >> /disk/e4",
+         [b"can't create /disk/e4: Resource busy", b"umount: can't unmount /m: Resource busy", b"gone\r\n"], b"\n# "),
         ("exit", b"", b"bastios> "),
     ], halt=True)
+    # Two partitions of a disk that is not BastiOS's: a program run from one
+    # checks the other. Not a byte of the disk may change.
+    parts = os.path.join(img_dir, "parts.img")
+    with open(parts, "rb") as f:
+        before = f.read()
+    qemu = boot(2, extra=("-drive", f"file={parts},format=raw,if=ide,index=0"))
+    session("ext4 partitions", False, [
+        ("ash", b"", b"\n# "),
+        ("mkdir m n; mount -t ext4 /dev/sda1 m; cat /proc/mounts; stat -f -c '%T %s' m", [b"/dev/sda1 /m ext4 ro", b"ext2/ext3 4096\r\n"], b"\n# "),
+        ("m/mext4.elf tree /dev/sda2 n ext2", b"mext4: clean", b"\n# "),
+        ("umount m; mount -t ext4 /dev/sda m; mount -t ext4 /dev/sda3 m", [b"mounting /dev/sda on m failed: Invalid argument", b"mounting /dev/sda3 on m failed: No such device"], b"\n# "),
+        ("exit", b"", b"bastios> "),
+    ], halt=True)
+    with open(parts, "rb") as f:
+        good = f.read() == before
+    print(("ok  " if good else "FAIL"), "(ext4 partitions boot) not a byte of the disk changed")
+    fails += not good
 else:
     print("SKIP ext4: mke2fs is missing")
 # Mounting FAT16 and FAT32 images (src/fat.bastio), made with mkfs.fat and

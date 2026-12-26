@@ -141,7 +141,7 @@ static void tree(const char *d)
     mounts[mn > 0 ? mn : 0] = 0;
     if (mfd >= 0)
         close(mfd);
-    check(strstr(mounts, " ext4 ro 0 0") != NULL, "/proc/self/mounts shows an ext4 mount");
+    check(strstr(mounts, " ext4 ro,") != NULL, "/proc/self/mounts shows an ext4 mount");
     check(mount(NULL, d, NULL, MS_REMOUNT, 0) < 0 && errno == EROFS, "remount read-write is refused");
 
     /* Read-only: every way of changing it fails with EROFS. */
@@ -155,6 +155,40 @@ static void tree(const char *d)
     path(t, d, "small2");
     path(p, d, "small");
     check(rename(p, t) < 0 && errno == EROFS, "rename is refused");
+}
+
+/* Reads what is under dir: every name's stat, link and directory, and the
+ * first 256 KiB of each file, until *left names have been seen. Any of it
+ * may fail on a damaged image. */
+static void walk(const char *dir, int depth, int *left)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    static char buf[65536];
+    while (d && *left > 0 && (e = readdir(d))) {
+        char p[2048];
+        struct stat st;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        --*left;
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        if (lstat(p, &st) != 0)
+            continue;
+        if (S_ISLNK(st.st_mode)) {
+            readlink(p, buf, sizeof buf);
+        } else if (S_ISDIR(st.st_mode)) {
+            if (depth > 0)
+                walk(p, depth - 1, left);
+        } else if (S_ISREG(st.st_mode)) {
+            int fd = open(p, O_RDONLY);
+            for (int i = 0; fd >= 0 && i < 4 && read(fd, buf, sizeof buf) > 0; i++)
+                ;
+            if (fd >= 0)
+                close(fd);
+        }
+    }
+    if (d)
+        closedir(d);
 }
 
 /* Mounts mutated copies of IMG on DIR: a few bytes of the first 1 MiB (where an
@@ -204,17 +238,8 @@ static void fuzz(const char *img, const char *dir, int rounds, unsigned seed)
         }
         if (mount("/tmp/fz.img", dir, "ext4", MS_RDONLY, 0) == 0) {
             mounted++;
-            /* Walk what was made: stat every name, read what is small. */
-            DIR *d = opendir(dir);
-            struct dirent *e;
-            while (d && (e = readdir(d))) {
-                char p[1024];
-                struct stat st;
-                snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-                stat(p, &st);
-            }
-            if (d)
-                closedir(d);
+            int left = 400;
+            walk(dir, 6, &left);
             if (umount(dir) != 0) {
                 check(0, "fuzz: umount");
                 break;

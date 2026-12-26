@@ -288,6 +288,43 @@ fn lx_statfs_disk(k: &mut Kernel, pid: u64, va: u64) -> u64
   return 0;
 }
 
+/// Is the path in the first n bytes of the transfer buffer on an ext4 mount?
+fn ext_path(k: &mut Kernel, n: u64) -> bool
+  requires kok(k) && n <= FNAME_MAX
+  ensures kok(k)
+{
+  let a = ex_at(&mut k.fs, n);
+  return a.m < XM_N;
+}
+
+/// statfs / fstatfs for the ext4 mount that handle h is on: the counts its
+/// superblock keeps.
+fn lx_statfs_ext(k: &mut Kernel, pid: u64, va: u64, h: u64) -> u64
+  requires kok(k) && pid < NPROC && h >= EX0
+  ensures kok(k)
+{
+  let s = ex_statfs(&mut k.fs, x4_mount_of(k.fs, h - EX0));
+  if !s.ok {
+    return EIO;
+  }
+  let fl = vfs_file_mflags(&mut k.fs, h) | lpath_stflags(k);
+  xfer_zero(&mut k, STATFS_SIZE);
+  xfer_u64(&mut k.fs.xfer, 0, 61267);             // f_type: 0xEF53
+  xfer_u64(&mut k.fs.xfer, 8, s.bs);              // f_bsize
+  xfer_u64(&mut k.fs.xfer, 16, s.blocks);         // f_blocks
+  xfer_u64(&mut k.fs.xfer, 24, s.bfree);          // f_bfree
+  xfer_u64(&mut k.fs.xfer, 32, s.avail);          // f_bavail
+  xfer_u64(&mut k.fs.xfer, 40, s.files);          // f_files
+  xfer_u64(&mut k.fs.xfer, 48, s.ffree);          // f_ffree
+  xfer_u64(&mut k.fs.xfer, 64, 255);              // f_namelen
+  xfer_u64(&mut k.fs.xfer, 72, s.bs);             // f_frsize
+  xfer_u64(&mut k.fs.xfer, 80, smaller(fl, 65535) + 32);   // f_flags, and ST_VALID
+  if copy_to_user(&mut k.spaces, &mut k.mem, k.anon, pid, va, k.fs.xfer, STATFS_SIZE) != STATFS_SIZE {
+    return EFAULT;
+  }
+  return 0;
+}
+
 /// fstatfs on descriptor d (not a bad one): tmpfs, the disk or ramfs.
 fn lx_fstatfs(k: &mut Kernel, pid: u64, d: Fd, va: u64) -> u64
   requires kok(k) && pid < NPROC
@@ -299,7 +336,14 @@ fn lx_fstatfs(k: &mut Kernel, pid: u64, d: Fd, va: u64) -> u64
   if d.kind == K_DIR && d.x >= DIR_PROC && d.x < DIR_CG {
     return lx_statfs(&mut k, pid, va, PROC_MAGIC, 0, 0, 0);
   }
+  if d.kind == K_DIR && d.x >= DIR_VFS + EX0 && d.x < DIR_VFS + HFILES {
+    return lx_statfs_ext(&mut k, pid, va, d.x - DIR_VFS);
+  }
   if d.kind == K_FILE && d.x < FD_ROWS {
+    let eh = vfs_row_file(k.fs, d.x);
+    if eh >= EX0 && eh < HFILES {
+      return lx_statfs_ext(&mut k, pid, va, eh);
+    }
     if vfs_file_in_mount(&mut k.fs, vfs_row_file(k.fs, d.x)) {
       let mf = vfs_file_mflags(&mut k.fs, vfs_row_file(k.fs, d.x));
       let qt = vfs_file_quota(&mut k.fs, vfs_row_file(k.fs, d.x));
@@ -1078,6 +1122,13 @@ fn lx_statfs_path(k: &mut Kernel, pid: u64, a: u64, b: u64) -> u64
     r = lx_statfs(&mut k, pid, b, CGROUP2_MAGIC, 0, 0, 0);
   } else if pn >= 4 && xfer_is(k.fs.xfer, 0, 4, "proc") && (pn == 4 || bget(k.fs.xfer, 4) == 47) {
     r = lx_statfs(&mut k, pid, b, PROC_MAGIC, 0, 0, 0);
+  } else if ext_path(&mut k, pn) {
+    let h = vfs_lookup(&mut k.fs, pn);
+    if h < EX0 || h >= HFILES {
+      r = ENOENT;
+    } else {
+      r = lx_statfs_ext(&mut k, pid, b, h);
+    }
   } else if vfs_in_mount(&mut k.fs, pn, false) {
     let mf = vfs_path_mflags(&mut k.fs, pn);
     let qt = vfs_path_quota(&mut k.fs, pn);

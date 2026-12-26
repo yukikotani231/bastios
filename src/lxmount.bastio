@@ -11,6 +11,9 @@
 // itself. The file layer mounts it as a second disk file system
 // (vfs_lo_mount); one at a time.
 //
+// An ext4 mount (src/extfs.bastio) reads its source where it is; a FAT
+// image is copied into memory at mount (src/fat.bastio).
+//
 // Different from Linux: the directory must be in memory (not under
 // /disk) and empty, since a mount here does not hide what was there; a
 // mount cannot be renamed or removed while mounted (EBUSY, as Linux says
@@ -26,7 +29,7 @@ import "linux.bastio";
 import "lxns.bastio";
 import "lxnsk.bastio";
 import "lxxattr.bastio";
-import "ext4.bastio";
+import "extfs.bastio";
 import "fat.bastio";
 
 const LX_MOUNT: u64 = 165;
@@ -41,7 +44,7 @@ const UMOUNT_NOFOLLOW: u64 = 8;
 const FST_NONE: u64 = 0;
 const FST_TMPFS: u64 = 1;
 const FST_BSTDISK: u64 = 2;
-const FST_EXT4: u64 = 3;                // ext4, and ext2 and ext3 images without a journal to replay (src/ext4.bastio)
+const FST_EXT4: u64 = 3;                // ext4, ext3 and ext2 (src/ext4.bastio, src/extfs.bastio)
 const FST_VFAT: u64 = 4;                // FAT16 and FAT32 images, read-only (src/fat.bastio)
 const FST_NS: u64 = 16;                 // FST_NS + MK_*: mounted per namespace (src/lxns.bastio)
 const MS_BIND: u64 = 4096;
@@ -158,10 +161,31 @@ fn image_file(k: &mut Kernel, pid: u64, va: u64) -> u64
   return f;
 }
 
-/// The file holding the ext4 image that the path at user address va names:
+/// The file holding the FAT image that the path at user address va names:
 /// a loop device bound to an in-memory file, or any file (on the disk too).
 /// NO_FILE with the -errno in k.perr if there is none.
-fn ext_image(k: &mut Kernel, pid: u64, va: u64) -> u64
+fn fat_image(k: &mut Kernel, pid: u64, va: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  let s = ext_source(&mut k, pid, va);
+  if s == NO_FILE || s < HFILES {
+    return s;
+  }
+  let lf = image_file(&mut k, pid, va);
+  if lf >= NFILES {
+    return NO_FILE;
+  }
+  return lf;
+}
+
+// What an ext4 mount is made from, as one number: a file's handle, or
+// HFILES plus the number of a loop device (DEV_LOOP on) or of a disk
+// device (DEV_SD on).
+
+/// The source of an ext4 mount that the path at user address va names, or
+/// NO_FILE with the -errno in k.perr.
+fn ext_source(k: &mut Kernel, pid: u64, va: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
@@ -169,12 +193,21 @@ fn ext_image(k: &mut Kernel, pid: u64, va: u64) -> u64
   if n == NO_RESULT {
     return NO_FILE;
   }
-  if is_loop(loop_at(k.fs.xfer, n)) {
-    let lf = image_file(&mut k, pid, va);
-    if lf >= NFILES {
+  let ld = loop_at(k.fs.xfer, n);
+  if is_loop(ld) {
+    if loop_row(k, ld - DEV_LOOP) >= FD_ROWS {
+      k.perr = ENXIO;                       // not bound to a file
       return NO_FILE;
     }
-    return lf;
+    return HFILES + ld;
+  }
+  let sd = sd_at(k.fs.xfer, n);
+  if is_sd(sd) {
+    if sd_get(k.sdp, sd - DEV_SD, 1) == 0 {
+      k.perr = ENXIO;                       // no such partition
+      return NO_FILE;
+    }
+    return HFILES + sd;
   }
   let f = vfs_lookup(&mut k.fs, n);
   if f == NO_FILE {
@@ -185,10 +218,58 @@ fn ext_image(k: &mut Kernel, pid: u64, va: u64) -> u64
     k.perr = EISDIR;
     return NO_FILE;
   }
+  if f >= HFILES {
+    k.perr = ENOTBLK;
+    return NO_FILE;
+  }
   return f;
 }
 
-/// The -errno for a failed ex_import.
+/// Mounts the ext4 file system on `src` (ext_source) on in-memory
+/// directory node i. Returns 0 or -errno.
+fn ext_mount(k: &mut Kernel, src: u64, i: u64, flags: u64) -> u64
+  requires kok(k) && i < NFILES
+  ensures kok(k)
+{
+  let mut kind = XD_FILE;
+  let mut dev = src;
+  let mut base = 0;
+  let mut size = 0;
+  if src < HFILES {
+    size = vfs_size(&mut k.fs, src);
+    if size == NO_FILE {
+      return ENOENT;
+    }
+  } else {
+    let d = src - HFILES;
+    if is_loop(d) {
+      let row = loop_row(k, d - DEV_LOOP);
+      if row >= FD_ROWS {
+        return ENXIO;
+      }
+      dev = vfs_row_file(k.fs, row);
+      base = lo_get(k.loops, d - DEV_LOOP, 1);
+      size = loop_size(&mut k, d - DEV_LOOP);
+    } else if is_sd(d) {
+      kind = XD_PART;
+      dev = sd_get(k.sdp, d - DEV_SD, 0);
+      size = sd_size(k, d - DEV_SD);
+    } else {
+      return ENXIO;
+    }
+  }
+  let r = ex_mount(&mut k.fs, &mut k.mem, kind, dev, base, size, i, src);
+  if r != EX_OK {
+    return ext_errno(r);
+  }
+  let s = vfs_mount_slot(k.fs, i);
+  if s < MNT_N {
+    vfs_set_mflags(&mut k.fs, s, kept_flags(flags));
+  }
+  return 0;
+}
+
+/// The -errno for a failed ex_mount or fat_import.
 fn ext_errno(r: u64) -> u64 {
   if r == EX_FULL {
     return ENOSPC;
@@ -201,6 +282,9 @@ fn ext_errno(r: u64) -> u64 {
   }
   if r == EX_MEM {
     return ENOMEM;
+  }
+  if r == EX_BUSY {
+    return EBUSY;
   }
   return EINVAL;
 }
@@ -366,7 +450,11 @@ fn lx_mount(k: &mut Kernel, pid: u64, source: u64, target: u64, fstype: u64, fla
   let mut eimg = NO_FILE;
   let mut ldev = LO_NODEV;
   if t == FST_EXT4 || t == FST_VFAT {
-    eimg = ext_image(&mut k, pid, source);
+    if t == FST_EXT4 {
+      eimg = ext_source(&mut k, pid, source);
+    } else {
+      eimg = fat_image(&mut k, pid, source);
+    }
     if eimg == NO_FILE {
       return k.perr;
     }
@@ -386,8 +474,8 @@ fn lx_mount(k: &mut Kernel, pid: u64, source: u64, target: u64, fstype: u64, fla
 }
 
 /// The mount of file system type t on the directory the first n bytes of the
-/// transfer buffer name, with the image (img, ldev) or ext image (eimg) it
-/// is made from: the end of mount(2), and of move_mount(2) for a mount
+/// transfer buffer name, with the image (img, ldev), FAT image or ext4
+/// source (eimg) it is made from: the end of mount(2), and of move_mount(2) for a mount
 /// fsmount made.
 fn mount_at(k: &mut Kernel, pid: u64, t: u64, img: u64, eimg: u64, ldev: u64, n: u64, flags: u64, remount: bool, full: bool) -> u64
   requires kok(k) && pid < NPROC && n <= FNAME_MAX && img <= NFILES
@@ -400,6 +488,9 @@ fn mount_at(k: &mut Kernel, pid: u64, t: u64, img: u64, eimg: u64, ldev: u64, n:
   if i >= NFILES {
     if t == FST_TMPFS && !remount && n != 0 && on_disk(k.fs, n) {
       return ns_tmpfs(&mut k, pid, n, flags & MS_RDONLY != 0);   // over the disk: src/lxns.bastio
+    }
+    if t == FST_EXT4 && !remount && full && n != 0 && on_disk(k.fs, n) {
+      return ns_ext(&mut k, pid, n, eimg, flags);   // the same, for an ext4 mount
     }
     return k.perr;
   }
@@ -416,7 +507,7 @@ fn mount_at(k: &mut Kernel, pid: u64, t: u64, img: u64, eimg: u64, ldev: u64, n:
       return EINVAL;                        // not a mount
     }
     if (vfs_mount_ext(k.fs, s) || vfs_mount_vfat(k.fs, s)) && flags & MS_RDONLY == 0 {
-      return EROFS;                         // an ext4 image is only read
+      return EROFS;                         // these are only read
     }
     let sz = get(k.sys, SYS_MNTSZ);
     if sz > 0 {
@@ -428,14 +519,19 @@ fn mount_at(k: &mut Kernel, pid: u64, t: u64, img: u64, eimg: u64, ldev: u64, n:
         return ENOMEM;
       }
     }
-    vfs_set_ro(&mut k.fs, s, flags & MS_RDONLY != 0);
+    if !vfs_mount_ext(k.fs, s) && !vfs_mount_vfat(k.fs, s) {
+      vfs_set_ro(&mut k.fs, s, flags & MS_RDONLY != 0);
+    }
     vfs_set_mflags(&mut k.fs, s, kept_flags(flags));
     return 0;
   }
   if s < MNT_N || i + 1 == k.fs.lo_at || vfs_ram_has_children(&mut k.fs, n) {
     return EBUSY;
   }
-  if t == FST_EXT4 || t == FST_VFAT {
+  if t == FST_EXT4 {
+    return ext_mount(&mut k, eimg, i, flags);
+  }
+  if t == FST_VFAT {
     // The image is read now and copied into memory below the directory;
     // the mount is read-only. The transfer buffer still holds the path.
     if n == 0 || n > FNAME_MAX {
@@ -444,12 +540,7 @@ fn mount_at(k: &mut Kernel, pid: u64, t: u64, img: u64, eimg: u64, ldev: u64, n:
     if !vfs_mount(&mut k.fs, i, false) {
       return ENOMEM;
     }
-    let mut r = EX_OK;
-    if t == FST_VFAT {
-      r = fat_import(&mut k.fs, &mut k.mem, eimg, n);
-    } else {
-      r = ex_import(&mut k.fs, &mut k.mem, eimg, n);
-    }
+    let r = fat_import(&mut k.fs, &mut k.mem, eimg, n);
     let ms = vfs_mount_slot(k.fs, i);
     if ms >= MNT_N {
       return EINVAL;
@@ -458,11 +549,7 @@ fn mount_at(k: &mut Kernel, pid: u64, t: u64, img: u64, eimg: u64, ldev: u64, n:
       vfs_umount(&mut k.fs, &mut k.mem, ms);
       return ext_errno(r);
     }
-    if t == FST_VFAT {
-      vfs_set_vfat(&mut k.fs, ms);
-    } else {
-      vfs_set_ext(&mut k.fs, ms);
-    }
+    vfs_set_vfat(&mut k.fs, ms);
     vfs_set_mflags(&mut k.fs, ms, kept_flags(flags));
     return 0;
   }
@@ -515,7 +602,14 @@ fn lx_umount2(k: &mut Kernel, pid: u64, target: u64, flags: u64, full: bool) -> 
   if n == NO_RESULT {
     return k.perr;
   }
+  let em = ns_ext_at(&mut k, pid);
+  if em < XM_N && xm_get(k.fs, em, XM_OPEN) != 0 && flags / 2 % 2 == 0 {
+    return EBUSY;                           // a file on it is open, and MNT_DETACH was not asked for
+  }
   if ns_umount(&mut k, pid) {
+    if em < XM_N {
+      ns_reap(&mut k);                      // now, not at the next mount: the device is free when umount returns
+    }
     return 0;                               // the namespace's own mount (src/lxns.bastio)
   }
   if !full {

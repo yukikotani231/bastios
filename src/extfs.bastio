@@ -1,0 +1,599 @@
+// The kernel's side of ext4: where the bytes of a mounted ext4 file system
+// come from, and what the file layer (src/fs.bastio) asks of one.
+// src/ext4.bastio reads the format; docs/design/ext4.md has the design.
+//
+// The device of a mount is a file that holds an image (in memory or on
+// BastiOS's own disk, as itself or through a loop device), which the mount
+// keeps open, or a partition of a disk that BastiOS leaves alone
+// (/dev/sdaN, src/lxsd.bastio).
+//
+// A mount sits on an in-memory directory and takes a mount slot there, as
+// a tmpfs does (vfs_mount). Names below the directory go to the ext4 file
+// system: ex_at tells, and each function of the file layer that takes a
+// name asks it first. A file has the handle EX0 + its row of the inode
+// table.
+import "fs.bastio";
+
+/// Reads n bytes at byte `off` of mount m's device to the start of
+/// v.ex.tmp. False if they are not all there or the device fails.
+fn xd_read(v: &mut Vfs, m: u64, off: u64, n: u64) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let size = xm_get(v, m, XM_SIZE);
+  let dev = xm_get(v, m, XM_DEV);
+  let base = xm_get(v, m, XM_BASE);
+  if n > 4096 || off > size || n > size - off || base > FILE_MAX || off > FILE_MAX {
+    return false;
+  }
+  if xm_get(v, m, XM_KIND) == XD_PART {
+    return xd_sectors(&mut v, dev, off, n);
+  }
+  let mut got = NO_FILE;
+  if dev < NFILES {
+    match take_node(&mut v.ram, dev) {
+      Node::Free => {},
+      Node::File(f) => {
+        let mut g = f;
+        got = file_read(&mut g, base + off, &mut v.ex.tmp, n);
+        put_node(&mut v.ram, dev, Node::File(g));
+      },
+    }
+  } else if dev - NFILES < DSLOTS {
+    got = disk_read_wait(&mut v.disk, dev - NFILES, base + off, &mut v.ex.tmp, n);
+  }
+  if got != n {
+    return false;
+  }
+  pc_overlay(&mut v.pc, dev, base + off, &mut v.ex.tmp, n);
+  return true;
+}
+
+/// xd_read from the disk itself: bytes off to off + n counted from sector
+/// `first`.
+fn xd_sectors(v: &mut Vfs, first: u64, off: u64, n: u64) -> bool
+  requires vfs_ok(v) && n <= 4096
+  ensures vfs_ok(v)
+{
+  if first > PLO_MAX || off / SECTOR > PLO_MAX || off % SECTOR != 0 || n % SECTOR != 0 {
+    return false;
+  }
+  let lba = first + off / SECTOR;
+  if n == 4096 && lba % 8 == 0 {
+    return blk_read_block(&mut v.disk.dev, lba, &mut v.ex.tmp, 0);
+  }
+  let mut i = 0;
+  while i < n / SECTOR
+    invariant i <= n / SECTOR && n <= 4096 && lba <= 2 * PLO_MAX && vfs_ok(v)
+  {
+    if !blk_read(&mut v.disk.dev, lba + i, &mut v.disk.sec) {
+      return false;
+    }
+    bcopy(&mut v.ex.tmp, i * SECTOR, v.disk.sec, 0, SECTOR);
+    i = i + 1;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------- names
+
+/// Where the name in the first n bytes of the transfer buffer lies: on
+/// ext4 mount m, whose own path is bytes p..n of it (empty for the mount's
+/// directory itself). m is XM_N if it is on none.
+struct ExAt { m: u64, p: u64 }
+
+fn ex_at(v: &mut Vfs, n: u64) -> ExAt
+  requires vfs_ok(v) && n <= XBUF
+  ensures vfs_ok(v) && (result.m < XM_N ==> result.p <= n)
+{
+  if v.ex.on == 0 {
+    return ExAt { m: XM_N, p: 0 };
+  }
+  let mut m = 0;
+  while m < XM_N
+    invariant m <= XM_N && vfs_ok(v) && n <= XBUF
+  {
+    let at = xm_get(v, m, XM_AT);
+    if xm_get(v, m, XM_KIND) != 0 && at != 0 && at <= NFILES {
+      let l = ram_name(&mut v.ram, at - 1, &mut v.lname);
+      if l != NO_FILE && l <= n && (l == n || bget(v.xfer, l) == 47) && same_start(v.xfer, v.lname, l) {
+        if l == n {
+          return ExAt { m: m, p: n };
+        }
+        return ExAt { m: m, p: l + 1 };
+      }
+    }
+    m = m + 1;
+  }
+  return ExAt { m: XM_N, p: 0 };
+}
+
+/// The handle of the name a says, or NO_FILE.
+fn ex_lookup(v: &mut Vfs, a: ExAt, n: u64) -> u64
+  requires vfs_ok(v) && n <= XBUF && a.p <= n
+  ensures vfs_ok(v) && ((result >= EX0 && result < HFILES) || result == NO_FILE)
+{
+  let g = x4_geo(v, a.m);
+  let w = x4_walk(&mut v, g, a.p, n);
+  if w.ino == 0 {
+    return NO_FILE;
+  }
+  let e = x4_row_for(&mut v, a.m, w.ino, w.dir);
+  if e >= XR_N {
+    return NO_FILE;
+  }
+  return EX0 + e;
+}
+
+/// Copies the path of row e into the start of the transfer buffer, as
+/// vfs_dirent does: the mount's directory, then its path in the mount,
+/// found by looking for each inode in its directory. 0 if it has no name.
+fn ex_dirent(v: &mut Vfs, e: u64) -> u64
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && result <= XBUF
+{
+  let m = x4_mount_of(v, e);
+  let g = x4_geo(v, m);
+  let at = xm_get(v, m, XM_AT);
+  if g.err != 0 || at == 0 || at > NFILES {
+    return 0;
+  }
+  let l = ram_name(&mut v.ram, at - 1, &mut v.lname);
+  if l > NAMEBUF {
+    return 0;
+  }
+  // The path grows from the back of v.name towards its front.
+  let mut from = NAMEBUF;
+  let mut ino = x4_ino_of(v, e);
+  let mut dir = xr_get(v, e, XR_DIR);
+  let mut depth = 0;
+  while ino != X_ROOT_INO
+    invariant from <= NAMEBUF && l <= NAMEBUF && vfs_ok(v) && ext_ok(g)
+  {
+    let it = x4_name_of(&mut v, g, dir, ino);
+    if it.end || it.nl + 1 > from || depth > 2048 {
+      return 0;
+    }
+    let mut k = 0;
+    from = from - it.nl;
+    while k < it.nl
+      invariant k <= it.nl && it.nl < 256 && it.at <= 4096 && from + it.nl <= NAMEBUF && l <= NAMEBUF && vfs_ok(v) && ext_ok(g)
+    {
+      let c = x8(v, it.s, it.at + k);
+      bset(&mut v.name, from + k, cast[u8](c));
+      k = k + 1;
+    }
+    from = from - 1;
+    bset(&mut v.name, from, 47);
+    ino = dir;
+    dir = x4_parent(&mut v, g, dir);
+    depth = depth + 1;
+  }
+  if l + (NAMEBUF - from) > XBUF {
+    return 0;
+  }
+  bcopy(&mut v.xfer, 0, v.lname, 0, l);
+  bcopy(&mut v.xfer, l, v.name, from, NAMEBUF - from);
+  return l + (NAMEBUF - from);
+}
+
+// ---------------------------------------------------------------- files by handle
+
+/// The inode of row e (`ok` is false if the row is free).
+fn ex_ino(v: &mut Vfs, e: u64) -> Ino
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && ino_ok(result)
+{
+  let m = x4_mount_of(v, e);
+  let g = x4_geo(v, m);
+  if g.err != 0 {
+    return x4_no_ino();
+  }
+  return x4_inode(&mut v, g, x4_ino_of(v, e));
+}
+
+/// The size of row e's file, or NO_FILE. A device node's is that of the
+/// number it keeps (x4_read), a directory's is 0 as in the other file
+/// systems.
+fn ex_size(v: &mut Vfs, e: u64) -> u64
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let i = ex_ino(&mut v, e);
+  if !i.ok {
+    return NO_FILE;
+  }
+  let t = x4_type(i);
+  if t == XT_REG || t == XT_LNK {
+    return i.size;
+  }
+  if t == XT_CHR || t == XT_BLK {
+    return 4;
+  }
+  return 0;
+}
+
+fn ex_stat(v: &mut Vfs, e: u64) -> FMeta
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let i = ex_ino(&mut v, e);
+  if !i.ok {
+    return FMeta { ok: false, mode: 0, mtime: 0, own: 0 };
+  }
+  return FMeta { ok: true, mode: ex_mode(i.mode), mtime: i.mtime, own: i.uid + i.gid * 0x100000000 };
+}
+
+/// An inode's mode as the file layer gives it: the type bits of a regular
+/// file and of a directory are left out.
+fn ex_mode(m: u64) -> u64
+  requires m < 65536
+  ensures result < 65536
+{
+  let t = m / 4096 * 4096;
+  if t == XT_REG || t == XT_DIR {
+    return m % 4096;
+  }
+  return m;
+}
+
+fn ex_is_dir(v: &mut Vfs, e: u64) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let i = ex_ino(&mut v, e);
+  return i.ok && x4_type(i) == XT_DIR;
+}
+
+fn ex_nlink(v: &mut Vfs, e: u64) -> u64
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let i = ex_ino(&mut v, e);
+  return i.links;
+}
+
+/// vfs_read_at for row e.
+fn ex_read(v: &mut Vfs, e: u64, off: u64, n: u64) -> u64
+  requires vfs_ok(v) && n <= XFER
+  ensures vfs_ok(v) && (result <= n || result == NO_FD)
+{
+  let m = x4_mount_of(v, e);
+  let g = x4_geo(v, m);
+  let r = x4_read(&mut v, g, x4_ino_of(v, e), off, n);
+  if r > n {
+    return NO_FD;
+  }
+  return r;
+}
+
+/// One more row or hold open on row e.
+fn ex_pin(v: &mut Vfs, e: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let m = x4_mount_of(v, e);
+  let c = xr_get(v, e, XR_OPEN);
+  let o = xm_get(v, m, XM_OPEN);
+  if m < XM_N && c < X_U32 && o < X_U32 {
+    xr_set(&mut v, e, XR_OPEN, c + 1);
+    xm_set(&mut v, m, XM_OPEN, o + 1);
+  }
+}
+
+/// One fewer.
+fn ex_unpin(v: &mut Vfs, e: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let m = x4_mount_of(v, e);
+  let c = xr_get(v, e, XR_OPEN);
+  let o = xm_get(v, m, XM_OPEN);
+  if m < XM_N && c > 0 && o > 0 {
+    xr_set(&mut v, e, XR_OPEN, c - 1);
+    xm_set(&mut v, m, XM_OPEN, o - 1);
+  }
+}
+
+/// Opens the name a says for a file table row, if `flags` allow: the row
+/// of the inode table, now counted as open, or XR_N.
+fn ex_open(v: &mut Vfs, a: ExAt, n: u64, flags: u64) -> u64
+  requires vfs_ok(v) && n <= XBUF && a.p <= n
+  ensures vfs_ok(v) && result <= XR_N
+{
+  let f = ex_lookup(&mut v, a, n);
+  if f == NO_FILE || ex_is_dir(&mut v, f - EX0) || (flags / O_WRITE % 2 == 1 && xm_get(v, a.m, XM_RO) != 0) {
+    return XR_N;
+  }
+  ex_pin(&mut v, f - EX0);
+  return f - EX0;
+}
+
+// ---------------------------------------------------------------- directories
+
+/// vfs_readdir of the directory in row e: index i is a quarter of an
+/// entry's offset.
+fn ex_readdir(v: &mut Vfs, e: u64, i: u64) -> u64
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && (result <= XBUF || result == NO_FILE)
+{
+  let it = ex_item(&mut v, e, i);
+  if it.end {
+    return NO_FILE;
+  }
+  if it.pos != i {
+    return 0;
+  }
+  let mut k = 0;
+  while k < it.nl
+    invariant k <= it.nl && it.nl < 256 && it.at <= 4096 && vfs_ok(v)
+  {
+    let c = x8(v, it.s, it.at + k);
+    bset(&mut v.xfer, k, cast[u8](c));
+    k = k + 1;
+  }
+  return it.nl;
+}
+
+/// The first entry at or after index i of the directory in row e.
+fn ex_item(v: &mut Vfs, e: u64, i: u64) -> Item
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && result.nl < 256 && result.at <= 4096 && (!result.end ==> result.pos >= i && result.pos < X_U32)
+{
+  let m = x4_mount_of(v, e);
+  let g = x4_geo(v, m);
+  if g.err != 0 || i >= X_U32 {
+    return x4_no_item();
+  }
+  return x4_list(&mut v, g, x4_ino_of(v, e), i);
+}
+
+/// What a directory listing says of an entry: the type bits of its mode
+/// and its inode number, without giving it a handle.
+struct ExEnt { ok: bool, typ: u64, ino: u64 }
+
+fn ex_entry(v: &mut Vfs, e: u64, i: u64) -> ExEnt
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let it = ex_item(&mut v, e, i);
+  if it.end || it.pos != i {
+    return ExEnt { ok: false, typ: 0, ino: 0 };
+  }
+  let t = it.typ;
+  let mut typ = 0;
+  if t == 1 {
+    typ = XT_REG;
+  } else if t == 2 {
+    typ = XT_DIR;
+  } else if t == 7 {
+    typ = XT_LNK;
+  } else {
+    // Another type, or a file system that does not keep them here.
+    let m = x4_mount_of(v, e);
+    let g = x4_geo(v, m);
+    if g.err == 0 {
+      let x = x4_inode(&mut v, g, it.ino);
+      typ = x4_type(x);
+    }
+  }
+  return ExEnt { ok: true, typ: typ, ino: it.ino };
+}
+
+/// The handle of entry i of the directory in row e, or NO_FILE.
+fn ex_child(v: &mut Vfs, e: u64, i: u64) -> u64
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && ((result >= EX0 && result < HFILES) || result == NO_FILE)
+{
+  let it = ex_item(&mut v, e, i);
+  if it.end || it.pos != i {
+    return NO_FILE;
+  }
+  let r = x4_row_for(&mut v, x4_mount_of(v, e), it.ino, x4_ino_of(v, e));
+  if r >= XR_N {
+    return NO_FILE;
+  }
+  return EX0 + r;
+}
+
+// ---------------------------------------------------------------- mounts
+
+/// The ext4 mount on in-memory directory node i, or XM_N.
+fn ex_mount_on(v: &Vfs, i: u64) -> u64
+  requires vfs_ok(v)
+  ensures result <= XM_N
+{
+  if v.ex.on == 0 {
+    return XM_N;
+  }
+  let mut m = 0;
+  while m < XM_N
+    invariant m <= XM_N && vfs_ok(v)
+  {
+    if xm_get(v, m, XM_KIND) != 0 && xm_get(v, m, XM_AT) != 0 && xm_get(v, m, XM_AT) - 1 == i {
+      return m;
+    }
+    m = m + 1;
+  }
+  return XM_N;
+}
+
+/// Is the ext4 file system on in-memory directory node i read-only?
+fn ex_ro_on(v: &Vfs, i: u64) -> bool
+  requires vfs_ok(v)
+{
+  let m = ex_mount_on(v, i);
+  return m >= XM_N || xm_get(v, m, XM_RO) != 0;
+}
+
+/// The mount slot (vfs_mount_slot) of handle f, which is on an ext4 mount;
+/// MNT_N if it is gone.
+fn ex_slot(v: &Vfs, f: u64) -> u64
+  requires vfs_ok(v) && f >= EX0
+  ensures result <= MNT_N
+{
+  let at = xm_get(v, x4_mount_of(v, f - EX0), XM_AT);
+  if at == 0 || at > NFILES {
+    return MNT_N;
+  }
+  return vfs_mount_slot(v, at - 1);
+}
+
+/// Is the file with handle f the image of a mount?
+fn ex_uses(v: &Vfs, f: u64) -> bool
+  requires vfs_ok(v)
+{
+  if v.ex.on == 0 {
+    return false;
+  }
+  let mut m = 0;
+  while m < XM_N
+    invariant m <= XM_N && vfs_ok(v)
+  {
+    if xm_get(v, m, XM_KIND) == XD_FILE && xm_get(v, m, XM_DEV) == f {
+      return true;
+    }
+    m = m + 1;
+  }
+  return false;
+}
+
+const EX_BUSY: u64 = 7;                // the device is mounted already
+
+/// Mounts the ext4 file system on a device (kind, dev, base, size:
+/// XM_KIND, XM_DEV, XM_BASE and XM_SIZE) on in-memory directory node `at`, which holds
+/// nothing. src is for /proc/mounts (XM_SRC). Returns EX_OK or why not.
+fn ex_mount(v: &mut Vfs, mem: &mut Mem, kind: u64, dev: u64, base: u64, size: u64, at: u64, src: u64) -> u64
+  requires vfs_ok(v) && mem_ok(mem) && at < NFILES
+  ensures vfs_ok(v) && mem_ok(mem)
+{
+  if kind == XD_FILE && (dev >= NFILES + DSLOTS || vfs_is_dir(&mut v, dev)) {
+    return EX_BAD;                          // an image inside another image: not done
+  }
+  let mut i = 0;
+  while i < XM_N
+    invariant i <= XM_N && vfs_ok(v)
+  {
+    if xm_get(v, i, XM_KIND) == kind && xm_get(v, i, XM_DEV) == dev && xm_get(v, i, XM_BASE) == base {
+      return EX_BUSY;
+    }
+    i = i + 1;
+  }
+  let m = x4_free_mount(v);
+  if m >= XM_N {
+    return EX_FULL;
+  }
+  let mut room = pool_size(mem.pool) >= 131072 && ex_room(&mut v, XC_BIG);
+  if !room {
+    room = ex_room(&mut v, XC_MIN);
+  }
+  if !room {
+    return EX_MEM;
+  }
+  if !vfs_mount(&mut v, at, true) {
+    return EX_FULL;
+  }
+  xm_set(&mut v, m, XM_BASE, base);
+  let r = x4_open(&mut v, m, kind, dev, size);
+  let s = vfs_mount_slot(v, at);
+  if r != EX_OK {
+    if s < MNT_N {
+      vfs_mount_clear(&mut v, s);
+    }
+    return r;
+  }
+  if s < MNT_N {
+    vfs_set_ext(&mut v, s);
+  }
+  xm_set(&mut v, m, XM_AT, at + 1);
+  xm_set(&mut v, m, XM_RO, 1);
+  xm_set(&mut v, m, XM_SRC, src);
+  if kind == XD_FILE {
+    ex_image(&mut v, dev, true);
+  }
+  return EX_OK;
+}
+
+/// Counts the image file `dev` as open once more, or once fewer.
+fn ex_image(v: &mut Vfs, dev: u64, on: bool)
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let mut fs = FS_RAM;
+  let mut node = dev;
+  if dev >= NFILES {
+    fs = FS_DISK;
+    node = dev - NFILES;
+  }
+  if on {
+    nopen_add(&mut v.nopen, fs, node);
+  } else {
+    nopen_sub(&mut v.nopen, fs, node);
+  }
+}
+
+/// Unmounts mount m. False, changing nothing, if a file on it is open. The
+/// caller frees the mount slot.
+fn ex_umount(v: &mut Vfs, mem: &mut Mem, m: u64) -> bool
+  requires vfs_ok(v) && mem_ok(mem)
+  ensures vfs_ok(v) && mem_ok(mem)
+{
+  if m >= XM_N || xm_get(v, m, XM_KIND) == 0 {
+    return true;
+  }
+  if xm_get(v, m, XM_OPEN) != 0 {
+    return false;
+  }
+  // No page of its files may stay cached: the rows will name others.
+  let n = v.ex.sn;
+  let mut e = 0;
+  while e < n
+    invariant e <= n && n <= XR_N && vfs_ok(v) && mem_ok(mem)
+  {
+    if x4_mount_of(v, e) == m {
+      pc_forget(&mut v.pc, &mut mem, EX0 + e);
+    }
+    e = e + 1;
+  }
+  let kind = xm_get(v, m, XM_KIND);
+  let dev = xm_get(v, m, XM_DEV);
+  x4_close(&mut v, m);
+  if kind == XD_FILE {
+    ex_image(&mut v, dev, false);
+    if dev < NFILES {
+      node_settle(&mut v, &mut mem, FS_RAM, dev, dev);
+    } else {
+      node_settle(&mut v, &mut mem, FS_DISK, dev - NFILES, dev);
+    }
+  }
+  return true;
+}
+
+/// What statfs says of a file system: its counts of blocks and inodes.
+struct ExStat { ok: bool, bs: u64, blocks: u64, bfree: u64, avail: u64, files: u64, ffree: u64 }
+
+fn ex_statfs(v: &mut Vfs, m: u64) -> ExStat
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let g = x4_geo(v, m);
+  if g.err != 0 || !xd_read(&mut v, m, 1024, 1024) {
+    return ExStat { ok: false, bs: 0, blocks: 0, bfree: 0, avail: 0, files: 0, ffree: 0 };
+  }
+  let mut bfree = t32(v, 12);
+  let mut kept = t32(v, 8);
+  if g.incompat & XI_64BIT != 0 {
+    bfree = bfree + t32(v, 344) * X_U32;
+    kept = kept + t32(v, 340) * X_U32;
+  }
+  let over = t32(v, 584);                   // s_overhead_clusters: what the tables take
+  let mut blocks = g.blocks;
+  if over < blocks {
+    blocks = blocks - over;
+  }
+  let mut avail = 0;
+  if kept < bfree {
+    avail = bfree - kept;
+  }
+  return ExStat { ok: true, bs: g.bs, blocks: blocks, bfree: bfree, avail: avail, files: g.inodes, ffree: t32(v, 16) };
+}

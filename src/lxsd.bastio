@@ -15,8 +15,9 @@
 // /proc/partitions and the attribute files of /sys/block/sda and
 // /sys/block/sda/sdaN are in src/lxprocfs.bastio.
 //
-// Mounting: `dd if=/dev/sda2 of=img` and a loop device make the image
-// available to the file system readers (src/lxmount.bastio).
+// Mounting: an ext4 partition mounts from here (`mount -t ext4 /dev/sda2
+// DIR`, src/extfs.bastio), read-only. For the other file system readers
+// (src/lxmount.bastio), `dd if=/dev/sda2 of=img` makes an image of it.
 //
 // /sys/block/sda and /sys/block/sda/sdaN are directories made at boot
 // (sd_sysfs), with a link "8:N" to each in /sys/dev/block, so lsblk finds

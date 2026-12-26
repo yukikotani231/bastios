@@ -1,4 +1,15 @@
+// Runs src/ext4.bastio on the build machine, on an image in memory:
+//
+//     ext4host IMAGE
+//
+// prints a line per file: path, type and mode (octal), owner, group, size,
+// links, modification time, and the CRC-32 of the contents (of a link's
+// target). test/ext4_test.py compares that with what e2fsprogs reads.
 import "ext4.bastio";
+import "core/num.bastio";
+import "core/csum.bastio";
+import "std/host.bastio";
+import "core/print.bastio";
 
 const XBUF: u64 = 8192;
 
@@ -19,11 +30,114 @@ fn xd_read(v: &mut Vfs, m: u64, off: u64, n: u64) -> bool
   return true;
 }
 
-fn main() -> u64 {
-  let mut v = Vfs { ex: ex_new(), xfer: balloc(XBUF), img: balloc(0) };
-  ex_room(&mut v, XC_MIN);
+fn put_num(t: &mut Vec[u8], x: u64) {
+  vec_push(&mut t, 32);
+  fmt_u64(&mut t, x);
+}
+
+/// Prints inode `ino`, named `path`, and what is under it.
+fn dump(v: &mut Vfs, g: Ext, t: &mut Vec[u8], ino: u64, path: &Vec[u8], depth: u64)
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let i = x4_inode(&mut v, g, ino);
+  let mut c = crc32_start();
+  let mut off = 0;
+  let ty = x4_type(i);
+  if ty != XT_DIR {
+    let mut more = true;
+    while more
+      invariant vfs_ok(v) && ext_ok(g)
+    {
+      let n = x4_read(&mut v, g, ino, off, 4096);
+      if n == XNONE || n == 0 || off > X_BLK_MAX {
+        more = false;
+        if n == XNONE {
+          off = XNONE;
+        }
+      } else {
+        c = crc32_update(c, v.xfer, 0, n);
+        off = off + n;
+      }
+    }
+  }
+  let mut k = 0;
+  while k < vec_len(path)
+    invariant k <= vlen(path)
+  {
+    vec_push(&mut t, vec_get(path, k));
+    k = k + 1;
+  }
+  put_num(&mut t, i.mode);
+  put_num(&mut t, i.uid);
+  put_num(&mut t, i.gid);
+  put_num(&mut t, i.size);
+  put_num(&mut t, i.links);
+  put_num(&mut t, i.mtime);
+  put_num(&mut t, off);
+  put_num(&mut t, cast[u64](crc32_end(c)));
+  vec_push(&mut t, 10);
+  if ty != XT_DIR || depth == 0 {
+    return;
+  }
+  let mut at = 0;
+  let mut go = true;
+  while go && at < X_U32
+    invariant vfs_ok(v) && ext_ok(g) && depth > 0
+  {
+    let e = x4_list(&mut v, g, ino, at);
+    if e.end {
+      go = false;
+    } else {
+      let mut sub = vec_new[u8]();
+      let mut j = 0;
+      while j < vec_len(path)
+        invariant j <= vlen(path)
+      {
+        vec_push(&mut sub, vec_get(path, j));
+        j = j + 1;
+      }
+      vec_push(&mut sub, 47);
+      j = 0;
+      while j < e.nl
+        invariant j <= e.nl && vfs_ok(v) && e.nl < 256 && e.at <= 4096
+      {
+        vec_push(&mut sub, cast[u8](x8(v, e.s, e.at + j)));
+        j = j + 1;
+      }
+      dump(&mut v, g, &mut t, e.ino, sub, depth - 1);
+      vec_free(sub);
+      at = e.pos + 1;
+    }
+  }
+}
+
+fn main(con: &mut Serial, host: &mut Host) -> u64 {
+  let mut img = balloc(0);
+  let path = host_arg(host, 1);
+  let read = host_read(host, path, &mut img);
+  bfree(path);
+  let mut v = Vfs { ex: ex_new(), xfer: balloc(XBUF), img: img };
+  let mut rc = 2;
+  if read && ex_room(&mut v, XC_MIN) {
+    let size = blen(v.img);
+    rc = x4_open(&mut v, 0, XD_FILE, 0, size);
+    if rc != EX_OK {
+      eprint_str(host, "ext4host: not mounted\n");
+      rc = 10;
+    } else {
+      let g = x4_geo(v, 0);
+      let mut t = vec_new[u8]();
+      let root = vec_new[u8]();
+      dump(&mut v, g, &mut t, X_ROOT_INO, root, 64);
+      print_text(con, t);
+      vec_free(t);
+      vec_free(root);
+      x4_close(&mut v, 0);
+    }
+  }
   ex_free(v.ex);
   bfree(v.xfer);
   bfree(v.img);
-  return 0;
+  return rc;
 }

@@ -98,7 +98,12 @@ fn vfs_entry(k: &mut Kernel, d: u64, i: u64) -> Ent
   if n == 0 {
     return Ent { len: 0, dir: false, end: false };
   }
-  return Ent { len: n, dir: vfs_is_dir(&mut k.fs, vfs_child(d, i)), end: false };
+  if d >= EX0 && d < HFILES {
+    let x = ex_entry(&mut k.fs, d - EX0, i);   // what the entry says: no handle is made for it
+    return Ent { len: n, dir: x.typ == XT_DIR, end: false };
+  }
+  let c = vfs_child(&mut k.fs, d, i);
+  return Ent { len: n, dir: vfs_is_dir(&mut k.fs, c), end: false };
 }
 
 // What getdents64 reports for an entry: d_type and d_ino.
@@ -129,7 +134,14 @@ fn ent_dt(k: &mut Kernel, dir: u64, i: u64, e: Ent) -> Dt
   if d == NO_FILE {
     return Dt { typ: fallback, ino: i + 1 };
   }
-  let c = vfs_child(d, j);
+  if d >= EX0 && d < HFILES {
+    let x = ex_entry(&mut k.fs, d - EX0, j);
+    if !x.ok {
+      return Dt { typ: fallback, ino: i + 1 };
+    }
+    return Dt { typ: x.typ % 65536 / 4096, ino: x.ino };   // DT_* are the type bits of the mode
+  }
+  let c = vfs_child(&mut k.fs, d, j);
   if c == NO_FILE {
     return Dt { typ: fallback, ino: i + 1 };
   }

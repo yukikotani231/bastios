@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Makes the ext4 images user/mext4.c checks, with mke2fs -d.
 
-    ext4img.py OUTDIR
+    ext4img.py OUTDIR [PROGRAM]
 
 Writes e4.img (ext4, 4 KiB blocks, extents, journal), e2.img (ext2, 1 KiB
 blocks, block maps with indirect blocks), e4k.img (ext4, 1 KiB blocks, no
 journal) and four that must be refused: bad-zero.img (no file system),
 bad-short.img (e4.img cut off after 1 MiB), bad-recover.img (the "journal
 needs recovery" feature set) and bad-inline.img (inline data, which is not
-read). Exits 77 if mke2fs is not installed.
+read). parts.img is a disk with an MBR and two partitions, e4.img and, at a
+sector that is not a multiple of 8, e2.img. PROGRAM is put in the top
+directory of each file system, to be run from there. Exits 77 if mke2fs is
+not installed.
 """
-import os, shutil, subprocess, sys
+import os, shutil, struct, subprocess, sys
 
 def main():
     out = sys.argv[1]
@@ -41,6 +44,8 @@ def main():
     w("dir/" + "n" * 200, b"long name\n")
     for i in range(300):
         w(f"dir/f{i:03}", f"{i}\n".encode())
+    if len(sys.argv) > 2:
+        shutil.copy(sys.argv[2], tree)
     def mk(name, *opts):
         path = os.path.join(out, name)
         if os.path.exists(path):
@@ -61,6 +66,14 @@ def main():
         flags = int.from_bytes(img[1024 + 0x60:1024 + 0x64], "little") | bit
         img[1024 + 0x60:1024 + 0x64] = flags.to_bytes(4, "little")
         bad(name, bytes(img))
+    disk = bytearray((20 << 20))
+    for i, (name, first) in enumerate((("e4.img", 2048), ("e2.img", 18441))):
+        with open(os.path.join(out, name), "rb") as f:
+            data = f.read()
+        disk[first * 512:first * 512 + len(data)] = data
+        disk[446 + 16 * i:462 + 16 * i] = struct.pack("<B3sB3sII", 0, b"\0\2\0", 0x83, b"\0\0\0", first, len(data) // 512)
+    disk[510:512] = b"\x55\xaa"
+    bad("parts.img", bytes(disk))
     shutil.rmtree(tree)
     return 0
 

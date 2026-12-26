@@ -1413,6 +1413,23 @@ fn lx_fstat_to(k: &mut Kernel, pid: u64, fd: u64, out: u64, buf: u64) -> u64
   return put_stat(&mut k, out, buf, m);
 }
 
+const EXT_DEV: u64 = 32;                    // st_dev of ext4 mount m is this + m
+
+/// The handle that m, the metadata of a file (file_meta) or of a directory
+/// (dir_meta), is of, when that is on an ext4 mount; else NO_FILE.
+fn ext_meta_file(m: Meta) -> u64
+  ensures (result >= EX0 && result < HFILES) || result == NO_FILE
+{
+  let mut base = INO_FILES;
+  if m.mode % 65536 / 4096 * 4096 == S_IFMT_DIR {
+    base = 1 + DIR_VFS;
+  }
+  if m.ino < base + EX0 || m.ino >= base + HFILES {
+    return NO_FILE;
+  }
+  return m.ino - base;
+}
+
 /// Writes a struct stat for m to user address buf. Returns 0 or -EFAULT.
 /// For a character or block device, m.size is the device number (st_rdev)
 /// and the size is 0.
@@ -1427,14 +1444,22 @@ fn put_stat(k: &mut Kernel, pid: u64, buf: u64, mo: Meta) -> u64
     m.size = 0;
   }
   let mut nlink = 1;
-  if m.ino >= INO_FILES && m.ino < INO_FILES + HFILES {
+  let xf = ext_meta_file(m);
+  if xf != NO_FILE {
+    nlink = vfs_nlink(&mut k.fs, xf);
+  } else if m.ino >= INO_FILES && m.ino < INO_FILES + HFILES {
     nlink = vfs_nlink(&mut k.fs, m.ino - INO_FILES);   // a file and its hard links
   }
   lx_fill(&mut k, 0, STAT_SIZE);
+  let mut ino = m.ino;
+  if xf != NO_FILE {
+    xfer_u64(&mut k.fs.xfer, 0, EXT_DEV + x4_mount_of(k.fs, xf - EX0));   // an ext4 mount has a device number and inode numbers of its own
+    ino = x4_ino_of(k.fs, xf - EX0);
+  }
   if m.mode == 0x8124 && m.ino >= 0xEFFFFFFB {   // an nsfs file (S_IFREG_NS, inodes from NS_INO0 up: src/lxnsk.bastio)
     xfer_u64(&mut k.fs.xfer, 0, 4);         // st_dev: the nsfs device, which tools such as lsns tell from other files by
   }
-  xfer_u64(&mut k.fs.xfer, 8, m.ino);         // st_ino
+  xfer_u64(&mut k.fs.xfer, 8, ino);           // st_ino
   let uid = id_out(k, pid, 0, m.own % 0x100000000);   // as the reader's user namespace sees them (src/lxuser.bastio)
   let gid = id_out(k, pid, 1, m.own / 0x100000000 % 0x100000000);
   st_put_ids(&mut k.fs.xfer, nlink, m.mode, uid, gid, rdev);   // st_nlink, st_mode, st_uid, st_gid, st_rdev: where the architecture puts them
