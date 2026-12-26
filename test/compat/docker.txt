@@ -2,12 +2,13 @@
 # docker:dind image's dockerd (with its built-in containerd) and runc
 # entered with chroot, as root. The Docker disk (dockerdisk.py) holds the
 # image's root as a tar file (/disk/root.tar) and a BusyBox at
-# /disk/busybox. The storage driver is vfs (no kernel overlay file system
-# for it) and there is no iptables: the cases that name no network run on
-# the default bridge (docker0; the kernel masquerades for it, and -p goes
-# through docker-proxy), the rest with --network=none. Docker's embedded DNS
-# server starts only if its iptables commands succeed, so iptables is a script
-# that does nothing: the kernel does the redirect (docs/linux.md).
+# /disk/busybox. Images and containers are in containerd's store, on overlay
+# mounts, which is what Docker 29 does by default. There is no iptables: the
+# cases that name no network run on the default bridge
+# (docker0; the kernel masquerades for it, and -p goes through docker-proxy),
+# the rest with --network=none. Docker's embedded DNS server starts only if its
+# iptables commands succeed, so iptables is a script that does nothing: the
+# kernel does the redirect (docs/linux.md).
 # The format is applets.txt's:
 #
 #   == NAME
@@ -18,7 +19,7 @@
 # of the same root.
 
 == docker: unpack the image root, start dockerd and wait for it
-$ bb() { /disk/busybox "$@"; }; bb mkdir -p /disk/p && cd /disk/p && bb tar -xf /disk/root.tar && for t in iptables ip6tables; do bb rm -f usr/sbin/$t; echo '#!/bin/sh' > usr/sbin/$t; echo 'exit 0' >> usr/sbin/$t; bb chmod +x usr/sbin/$t; done && bb mkdir -p dev proc sys tmp var/tmp run root dev/shm dev/pts var/lib/docker && for d in null:1:3 zero:1:5 full:1:7 random:1:8 urandom:1:9 tty:5:0 console:5:1; do set -- $(echo $d | bb tr : ' '); bb mknod -m 666 dev/$1 c $2 $3; done; cd /; bb mount -t proc proc /disk/p/proc; bb mount -t sysfs sysfs /disk/p/sys; bb mkdir -p /disk/p/sys/fs/cgroup; bb mount -t cgroup2 cgroup2 /disk/p/sys/fs/cgroup; bb mount -t tmpfs tmpfs /disk/p/dev/shm; bb mount -t devpts devpts /disk/p/dev/pts; bb chmod 1777 /disk/p/tmp; bb mount --make-rshared /; bb chroot /disk/p /bin/sh -c 'dockerd --iptables=false --ip6tables=false --storage-driver=vfs --feature containerd-snapshotter=false > /tmp/dockerd.log 2>&1 &'; n=0; until bb chroot /disk/p /usr/local/bin/docker version >/dev/null 2>&1 || [ $n -ge 90 ]; do bb sleep 2; n=$((n+1)); done; dc() { bb chroot /disk/p /usr/local/bin/docker "$@"; }; dc version --format '{{.Server.Os}}'
+$ bb() { /disk/busybox "$@"; }; bb mkdir -p /disk/p && cd /disk/p && bb tar -xf /disk/root.tar && for t in iptables ip6tables; do bb rm -f usr/sbin/$t; echo '#!/bin/sh' > usr/sbin/$t; echo 'exit 0' >> usr/sbin/$t; bb chmod +x usr/sbin/$t; done && bb mkdir -p dev proc sys tmp var/tmp run root dev/shm dev/pts var/lib/docker && for d in null:1:3 zero:1:5 full:1:7 random:1:8 urandom:1:9 tty:5:0 console:5:1; do set -- $(echo $d | bb tr : ' '); bb mknod -m 666 dev/$1 c $2 $3; done; cd /; bb mount -t proc proc /disk/p/proc; bb mount -t sysfs sysfs /disk/p/sys; bb mkdir -p /disk/p/sys/fs/cgroup; bb mount -t cgroup2 cgroup2 /disk/p/sys/fs/cgroup; bb mount -t tmpfs tmpfs /disk/p/dev/shm; bb mount -t devpts devpts /disk/p/dev/pts; bb chmod 1777 /disk/p/tmp; bb mount --make-rshared /; bb chroot /disk/p /bin/sh -c 'dockerd --iptables=false --ip6tables=false > /tmp/dockerd.log 2>&1 &'; n=0; until bb chroot /disk/p /usr/local/bin/docker version >/dev/null 2>&1 || [ $n -ge 90 ]; do bb sleep 2; n=$((n+1)); done; dc() { bb chroot /disk/p /usr/local/bin/docker "$@"; }; dc version --format '{{.Server.Os}}'
 linux
 
 == docker: import a root and run a container
@@ -97,3 +98,20 @@ built
 == docker: a second build in the same daemon works
 $ printf 'FROM ctr\nRUN /bin/busybox echo two > /two.txt\nCMD ["/bin/busybox","cat","/two.txt"]\n' > /disk/p/tmp/b/Dockerfile && dc build --network=none -t bimg2 /tmp/b >/dev/null 2>&1; dc run --rm --network=none bimg2 2>&1
 two
+
+== docker: diff and commit see what a container changed
+$ dc run --name edit --network=none ctr sh -c 'echo x > /new; rm /bin/zcat; echo y >> /lib/changed' >/dev/null 2>&1; dc diff edit | bb sort; dc commit edit edited >/dev/null 2>&1; dc run --rm --network=none edited sh -c 'cat /new /lib/changed; ls /bin/zcat 2>/dev/null; ls -d /bin/sh'
+A /lib/changed
+A /new
+C /bin
+C /lib
+D /bin/zcat
+x
+y
+/bin/sh
+
+== docker: a compose project builds, waits for health and finds services by name
+$ bb mkdir -p /disk/p/root/app; printf 'FROM ctr\nRUN /bin/busybox --install -s /bin && echo built > /built\n' > /disk/p/root/app/Dockerfile; printf 'services:\n  web:\n    build: .\n    image: appimg\n    command: nc -lk -p 80 -e /bin/cat /built\n    volumes: ["data:/data"]\n    healthcheck: {test: ["CMD-SHELL", "netstat -ltn | grep -q :80"], interval: 1s, timeout: 60s, retries: 20}\n  client:\n    image: appimg\n    pull_policy: never\n    depends_on: {web: {condition: service_healthy}}\n    command: sh -c "nc web 80 </dev/null"\nvolumes: {data: {}}\n' > /disk/p/root/app/compose.yaml; bb chroot /disk/p /bin/sh -c 'cd /root/app && docker compose build >/tmp/c.log 2>&1 && docker compose up -d >>/tmp/c.log 2>&1 && docker wait app-client-1 && docker logs app-client-1; docker compose down -v >>/tmp/c.log 2>&1; docker ps -aq --filter label=com.docker.compose.project=app; docker volume ls -q | grep app_'; echo end
+0
+built
+end
