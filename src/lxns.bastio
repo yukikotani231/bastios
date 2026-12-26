@@ -2278,6 +2278,56 @@ fn ns_may_show(k: &Kernel, pid: u64, kind: u64, flags: u64) -> bool
   return false;
 }
 
+/// The source of a new mount of kind `kind` at the path in the first n
+/// bytes of the transfer buffer, for the kinds that find it themselves:
+/// written to src, and its length returned (the sl bytes already there for
+/// the other kinds). NO_RESULT if there is no room for it.
+fn ns_kind_src(k: &mut Kernel, pid: u64, kind: u64, n: u64, src: &mut Bytes, sl: u64) -> u64
+  requires kok(k) && pid < NPROC && n <= FNAME_MAX && sl <= FNAME_MAX && blen(src) == PBUF
+  ensures kok(k) && blen(src) == PBUF && (result <= FNAME_MAX || result == NO_RESULT)
+{
+  if kind == MK_CGROUP && !xfer_is(k.fs.xfer, 0, n, "sys/fs/cgroup") {
+    // The host's tree, which a process in a cgroup namespace sees from the
+    // root of that namespace (src/lxcgroup.bastio): a container's cgroupfs.
+    let cgp = "sys/fs/cgroup";
+    let mut i = 0;
+    while i < 13 && i < slen(cgp)
+      invariant i <= 13 && blen(src) == PBUF && kok(k)
+    {
+      bset(&mut src, i, sget(cgp, i));
+      i = i + 1;
+    }
+    return 13;
+  }
+  if kind == MK_MQUEUE {
+    // The queues of the caller's IPC namespace (src/lxmq.bastio).
+    let dn = mq_fs_mount(&mut k, pid);
+    if dn == NO_RESULT {
+      return NO_RESULT;
+    }
+    let mut i = 0;
+    while i < dn
+      invariant i <= dn && dn <= 18 && blen(src) == PBUF && kok(k)
+    {
+      bset(&mut src, i, bget(k.fs.xfer, i));
+      i = i + 1;
+    }
+    return dn;
+  }
+  if kind == MK_CGROUP {
+    // Nothing behind it: the directory itself, as the file layer has it.
+    let mut i = 0;
+    while i < n
+      invariant i <= n && n <= FNAME_MAX && blen(src) == PBUF && kok(k)
+    {
+      bset(&mut src, i, bget(k.fs.xfer, i));
+      i = i + 1;
+    }
+    return n;
+  }
+  return sl;
+}
+
 /// ns_mount with the target relative to directory descriptor tdfd, and a
 /// bind's source either at user address source or, if presrc is not
 /// NO_RESULT, already in the first presrc bytes of the transfer buffer (as
@@ -2414,43 +2464,10 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
     }
     return EISDIR;                          // a file onto a directory
   }
-  if kind == MK_CGROUP && !xfer_is(k.fs.xfer, 0, n, "sys/fs/cgroup") {
-    // The host's tree, which a process in a cgroup namespace sees from the
-    // root of that namespace (src/lxcgroup.bastio): a container's cgroupfs.
-    let cgp = "sys/fs/cgroup";
-    let mut i = 0;
-    while i < 13 && i < slen(cgp)
-      invariant i <= 13 && blen(src) == PBUF && kok(k)
-    {
-      bset(&mut src, i, sget(cgp, i));
-      i = i + 1;
-    }
-    sl = 13;
-  } else if kind == MK_MQUEUE {
-    // The queues of the caller's IPC namespace (src/lxmq.bastio).
-    let dn = mq_fs_mount(&mut k, pid);
-    if dn == NO_RESULT {
-      bfree(src);
-      return ENOMEM;
-    }
-    let mut i = 0;
-    while i < dn
-      invariant i <= dn && dn <= 18 && blen(src) == PBUF && kok(k)
-    {
-      bset(&mut src, i, bget(k.fs.xfer, i));
-      i = i + 1;
-    }
-    sl = dn;
-  } else if kind == MK_CGROUP {
-    // Nothing behind it: the directory itself, as the file layer has it.
-    let mut i = 0;
-    while i < n
-      invariant i <= n && n <= FNAME_MAX && blen(src) == PBUF && kok(k)
-    {
-      bset(&mut src, i, bget(k.fs.xfer, i));
-      i = i + 1;
-    }
-    sl = n;
+  sl = ns_kind_src(&mut k, pid, kind, n, &mut src, sl);
+  if sl > FNAME_MAX {
+    bfree(src);
+    return ENOMEM;
   }
   let mut mf = kind;
   if nsfm {
