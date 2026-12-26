@@ -3209,6 +3209,8 @@ server: server: sshd accepts a key login and runs a command
 server: server: sshd forwards a port, copies a file and gives a terminal
 server: server: memcached stores and returns a value
 server: server: nginx serves a page
+server: server: apache httpd serves pages, rewrites and checks a password
+server: server: apache httpd runs workers and stops gracefully
 db: db: unpack the root, make the device nodes
 db: db: bootstrap the system tables
 db: db: the server starts and answers a query
