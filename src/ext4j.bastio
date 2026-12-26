@@ -1,0 +1,1249 @@
+// The ext4 journal: how changes to an ext4 file system reach the disk so
+// that a power cut at any moment leaves either all of an operation or none
+// of it (docs/design/ext4.md).
+//
+// A change is made in the cache of blocks (src/ext4.bastio). A block of
+// file data becomes XC_DATA and may go home (to its place in the file
+// system) at any time. A block of anything else becomes XC_META and belongs
+// to the running transaction, of which each mount has one. x4_commit ends
+// it:
+//
+//   1. the data goes home, and copies of the metadata blocks go to the log;
+//      flush
+//   2. the commit block, and the journal's superblock, whose log now starts
+//      at this transaction; flush
+//   3. the metadata goes home. The next commit's first flush makes that
+//      safe before its second step moves the start of the log on.
+//
+// After a power cut the log holds one or two whole transactions, and
+// x4_replay (or Linux, or e2fsck) copies them home again. Blocks that a
+// transaction frees are not used again before its step 2 is safe
+// (x4_pend_done): until then the old owner may come back, and after it the
+// log has no copy of them that a replay could write over their new content.
+// So this code writes no revoke records; it reads those of Linux.
+//
+// The device is written through xd_write and xd_flush, which the kernel
+// (src/extfs.bastio) and test/ext4host each have.
+//
+// Proved: as in src/ext4.bastio, every access is in bounds and no sum
+// overflows, whatever the disk holds. Not proved: the order above. That is
+// tested by cutting the power after every write (test/ext4_test.py).
+import "ext4.bastio";
+
+const XK_BBM: u64 = 1;                // a block's checksum (XC_KIND): of the block bitmap of group XC_KIND / 256
+const XK_IBM: u64 = 2;                // of its inode bitmap
+const XK_DIR: u64 = 3;                // a directory block: XC_KIND / 256 is what its checksum starts from
+const XK_EXT: u64 = 4;                // a block of an extent tree: the same
+const XK_SB: u64 = 5;                 // the superblock
+const XK_RAW: u64 = 6;                // nothing, or kept right by who changes it
+
+const XR_GDT_CSUM: u64 = 16;          // read-only compatible features: CRC-16 of the group descriptors
+const XR_META_CSUM: u64 = 1024;       // CRC-32C of all metadata
+const XR_WRITE: u64 = 1147;           // those that writing understands: sparse_super, large_file, huge_file, gdt_csum, dir_nlink, extra_isize, metadata_csum
+const XI_RECOVER: u64 = 4;            // the journal has to be replayed
+const XI_SEED: u64 = 8192;            // the superblock has the checksum seed
+const XO_JOURNAL: u64 = 4;            // compatible features
+const XO_SPARSE2: u64 = 512;
+const XO_FAST: u64 = 1024;
+
+const XJ_REVOKE: u64 = 1;             // the journal's incompatible features
+const XJ_64BIT: u64 = 2;
+const XJ_ASYNC: u64 = 4;
+const XJ_CSUM2: u64 = 8;
+const XJ_CSUM3: u64 = 16;
+const XJ_KNOWN: u64 = 31;
+const XJ_MAGIC: u64 = 0xC03B3998;
+const XJ_MIN: u64 = 256;              // a journal with fewer blocks is not written to
+
+// ---------------------------------------------------------------- numbers in the cache
+
+fn xw8(v: &mut Vfs, s: u64, at: u64, x: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  if s < v.ex.cn && at < 4096 {
+    bset(&mut v.ex.cd, s * 4096 + at, cast[u8](x % 256));
+  }
+}
+
+fn xw16(v: &mut Vfs, s: u64, at: u64, x: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  if s < v.ex.cn && at <= 4094 {
+    store_le16(&mut v.ex.cd, s * 4096 + at, cast[u16](x % 65536));
+  }
+}
+
+fn xw32(v: &mut Vfs, s: u64, at: u64, x: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  if s < v.ex.cn && at <= 4092 {
+    store_le32(&mut v.ex.cd, s * 4096 + at, cast[u32](x % X_U32));
+  }
+}
+
+/// The journal's numbers are big-endian.
+fn xj32(v: &Vfs, s: u64, at: u64) -> u64
+  requires vfs_ok(v)
+  ensures result < X_U32
+{
+  if s >= v.ex.cn || at > 4092 {
+    return 0;
+  }
+  return cast[u64](load_be32(v.ex.cd, s * 4096 + at));
+}
+
+fn xjw32(v: &mut Vfs, s: u64, at: u64, x: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  if s < v.ex.cn && at <= 4092 {
+    store_be32(&mut v.ex.cd, s * 4096 + at, cast[u32](x % X_U32));
+  }
+}
+
+/// Zeroes slot s.
+fn x4_wipe(v: &mut Vfs, s: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let mut i = 0;
+  while i < 4096
+    invariant i % 8 == 0 && i <= 4096 && vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+  {
+    if s < v.ex.cn {
+      store_le64(&mut v.ex.cd, s * 4096 + i, 0);
+    }
+    i = i + 8;
+  }
+}
+
+/// Marks slot s as changed by the running transaction, with the kind of
+/// checksum it has.
+fn x4_meta(v: &mut Vfs, s: u64, kind: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  xc_state(&mut v, s, XC_META);
+  xc_set(&mut v, s, XC_KIND, kind);
+}
+
+/// Marks slot s as changed file data.
+fn x4_data(v: &mut Vfs, s: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  if xc_get(v, s, XC_STATE) == XC_CLEAN {
+    xc_state(&mut v, s, XC_DATA);
+  }
+}
+
+/// The slot for block b, which is about to be written whole: zeros, without
+/// reading the block.
+fn x4_blank(v: &mut Vfs, g: Ext, b: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && (result < v.ex.cn || result == XNONE)
+{
+  if g.err != 0 || b >= g.blocks {
+    return XNONE;
+  }
+  if v.ex.seq < 0x4000000000000000 {
+    v.ex.seq = v.ex.seq + 1;
+  }
+  let mut s = xc_find(v, x4_key(g.m, b));
+  if s == XNONE {
+    s = xc_victim(&mut v);
+    if s == XNONE {
+      return XNONE;
+    }
+    xc_put(&mut v, s, g.m, b);
+  } else {
+    xc_set(&mut v, s, XC_STAMP, v.ex.seq);
+  }
+  x4_wipe(&mut v, s);
+  return s;
+}
+
+// ---------------------------------------------------------------- checksums
+
+/// Makes the CRC-32C table. False if there is no memory.
+fn x4_crc_init(v: &mut Vfs) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  if len(v.ex.ct) == XCRC_N {
+    return true;
+  }
+  let mut t = try_alloc(XCRC_N);
+  if len(t) != XCRC_N {
+    free(t);
+    return false;
+  }
+  let mut i = 0;
+  while i < XCRC_N
+    invariant i <= XCRC_N && len(t) == XCRC_N
+  {
+    let mut x = i;
+    let mut k = 0;
+    while k < 8
+      invariant k <= 8
+    {
+      if x % 2 == 1 {
+        x = (x / 2) ^ 0x82F63B78;
+      } else {
+        x = x / 2;
+      }
+      k = k + 1;
+    }
+    t = set(t, i, x);
+    i = i + 1;
+  }
+  free(v.ex.ct);
+  v.ex.ct = t;
+  return true;
+}
+
+/// Continues the CRC-32C c over n bytes of b from off. (The file system
+/// and the journal never invert the result.)
+fn x4_crc(t: &Buf, c: u64, b: &Bytes, off: u64, n: u64) -> u64
+  requires off <= blen(b) && n <= blen(b) - off
+  ensures result < X_U32
+{
+  if len(t) != XCRC_N {
+    return 0;
+  }
+  let mut x = c % X_U32;
+  let mut i = 0;
+  while i < n
+    invariant i <= n && off <= blen(b) && n <= blen(b) - off && len(t) == XCRC_N
+  {
+    x = get(t, (x ^ cast[u64](bget(b, off + i))) % 256) ^ (x / 256);
+    i = i + 1;
+  }
+  return x % X_U32;
+}
+
+/// The same over the n lowest bytes of x, the lowest first.
+fn x4_crcn(t: &Buf, c: u64, x: u64, n: u64) -> u64
+  ensures result < X_U32
+{
+  if len(t) != XCRC_N {
+    return 0;
+  }
+  let mut y = c % X_U32;
+  let mut r = x;
+  let mut i = 0;
+  while i < n
+    invariant i <= n && len(t) == XCRC_N
+  {
+    y = get(t, (y ^ r % 256) % 256) ^ (y / 256);
+    r = r / 256;
+    i = i + 1;
+  }
+  return y % X_U32;
+}
+
+/// A 32-bit number's bytes the other way round.
+fn x4_swap(x: u64) -> u64
+  requires x < X_U32
+  ensures result < X_U32
+{
+  return x % 256 * 16777216 + x / 256 % 256 * 65536 + x / 65536 % 256 * 256 + x / 16777216;
+}
+
+/// The CRC-32C of bytes at..at+n of slot s, continuing c.
+fn x4_crcs(v: &Vfs, c: u64, s: u64, at: u64, n: u64) -> u64
+  requires vfs_ok(v)
+  ensures result < X_U32
+{
+  if s >= v.ex.cn || at > 4096 || n > 4096 - at {
+    return 0;
+  }
+  return x4_crc(v.ex.ct, c, v.ex.cd, s * 4096 + at, n);
+}
+
+/// The CRC-16 of the group descriptors of file systems without
+/// metadata_csum, over bytes at..at+n of slot s.
+fn x4_crc16(v: &Vfs, c: u64, s: u64, at: u64, n: u64) -> u64
+  requires vfs_ok(v) && at <= 8192 && n <= 4096
+  ensures result < 65536
+{
+  let mut x = c % 65536;
+  let mut i = 0;
+  while i < n
+    invariant i <= n && n <= 4096 && at <= 8192 && vfs_ok(v)
+  {
+    x = x ^ x8(v, s, at + i);
+    let mut k = 0;
+    while k < 8
+      invariant k <= 8
+    {
+      if x % 2 == 1 {
+        x = (x / 2) ^ 0xA001;
+      } else {
+        x = x / 2;
+      }
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  return x % 65536;
+}
+
+/// What the checksums of inode `ino`, of generation gen, and of its blocks
+/// start from.
+fn x4_iseed(v: &Vfs, m: u64, ino: u64, gen: u64) -> u64
+  requires vfs_ok(v)
+  ensures result < X_U32
+{
+  return x4_crcn(v.ex.ct, x4_crcn(v.ex.ct, xm_get(v, m, XM_SEED), ino, 4), gen, 4);
+}
+
+/// Where the superblock is: block 1 of 1024 bytes, or 1024 bytes into
+/// block 0.
+fn x4_sb(v: &mut Vfs, g: Ext) -> Loc
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && (result.ok ==> result.at <= 1024)
+{
+  if g.err != 0 {
+    return x4_nowhere();
+  }
+  let s = x4_block(&mut v, g, 1024 / g.bs);
+  if s == XNONE {
+    return x4_nowhere();
+  }
+  return Loc { ok: true, s: s, at: 1024 % g.bs };
+}
+
+/// Marks the superblock as changed by the running transaction.
+fn x4_sb_dirty(v: &mut Vfs, l: Loc)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  if l.ok {
+    x4_meta(&mut v, l.s, XK_SB);
+  }
+}
+
+/// The CRC-16 or CRC-32C of group i's descriptor, which is at d, goes into
+/// it.
+fn x4_gsum(v: &mut Vfs, g: Ext, i: u64, d: Loc)
+  requires vfs_ok(v) && ext_ok(g) && g.err == 0 && d.at <= 4096
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  if g.ro & (XR_META_CSUM + XR_GDT_CSUM) != 0 {
+    let c = x4_gsum_of(v, g, i, d);
+    xw16(&mut v, d.s, d.at + 30, c);
+  }
+}
+
+fn x4_gsum_of(v: &Vfs, g: Ext, i: u64, d: Loc) -> u64
+  requires vfs_ok(v) && ext_ok(g) && g.err == 0 && d.at <= 4096
+  ensures result < 65536
+{
+  if g.ro & XR_META_CSUM != 0 {
+    let mut c = x4_crcn(v.ex.ct, xm_get(v, g.m, XM_SEED), i, 4);
+    c = x4_crcs(v, c, d.s, d.at, 30);
+    c = x4_crcn(v.ex.ct, c, 0, 2);
+    return x4_crcs(v, c, d.s, d.at + 32, g.gsz - 32) % 65536;
+  }
+  // The seed holds the CRC-16 of the UUID here (x4_seed).
+  let mut c = x4_crc16_n(xm_get(v, g.m, XM_SEED), i, 4);
+  c = x4_crc16(v, c, d.s, d.at, 30);
+  if g.gsz > 32 && g.incompat & XI_64BIT != 0 {
+    c = x4_crc16(v, c, d.s, d.at + 32, g.gsz - 32);
+  }
+  return c;
+}
+
+/// x4_crc16 over the n lowest bytes of x.
+fn x4_crc16_n(c: u64, x: u64, n: u64) -> u64
+  ensures result < 65536
+{
+  let mut y = c % 65536;
+  let mut r = x;
+  let mut i = 0;
+  while i < n
+    invariant i <= n
+  {
+    y = y ^ r % 256;
+    r = r / 256;
+    let mut k = 0;
+    while k < 8
+      invariant k <= 8
+    {
+      if y % 2 == 1 {
+        y = (y / 2) ^ 0xA001;
+      } else {
+        y = y / 2;
+      }
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  return y % 65536;
+}
+
+/// The checksum of the bitmap of `bits` bits in slot s.
+fn x4_bsum(v: &Vfs, g: Ext, s: u64, bits: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g) && g.err == 0
+  ensures result < X_U32
+{
+  return x4_crcs(v, xm_get(v, g.m, XM_SEED), s, 0, bits / 8);
+}
+
+/// Puts the checksums of the blocks of the running transaction in place.
+fn x4_seal(v: &mut Vfs, g: Ext) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  if g.err != 0 {
+    return false;
+  }
+  if g.ro & (XR_META_CSUM + XR_GDT_CSUM) == 0 {
+    return true;
+  }
+  let full = g.ro & XR_META_CSUM != 0;
+  let mut s = 0;
+  while s < v.ex.cn
+    invariant vfs_ok(v) && ext_ok(g) && g.err == 0
+  {
+    let kind = xc_get(v, s, XC_KIND) % 256;
+    let arg = xc_get(v, s, XC_KIND) / 256;
+    if xc_get(v, s, XC_STATE) == XC_META && xc_get(v, s, XC_KEY) / X_BLK_MAX == sat1(g.m) {
+      if kind == XK_BBM || kind == XK_IBM {
+        let d = x4_gdesc(&mut v, g, arg);
+        if !d.ok {
+          return false;
+        }
+        if full && kind == XK_BBM {
+          let c = x4_bsum(v, g, s, g.bpg);
+          xw16(&mut v, d.s, d.at + 24, c);
+          if g.gsz >= 64 {
+            xw16(&mut v, d.s, d.at + 56, c / 65536);
+          }
+        } else if full {
+          let c = x4_bsum(v, g, s, g.ipg);
+          xw16(&mut v, d.s, d.at + 26, c);
+          if g.gsz >= 64 {
+            xw16(&mut v, d.s, d.at + 58, c / 65536);
+          }
+        }
+        x4_gsum(&mut v, g, arg, d);
+        x4_meta(&mut v, d.s, XK_RAW);
+      } else if full && kind == XK_DIR {
+        let c = x4_crcs(v, arg, s, 0, g.bs - 12);
+        xw32(&mut v, s, g.bs - 4, c);
+      } else if full && kind == XK_EXT {
+        let at = 12 + x16(v, s, 4) * 12;
+        if at <= 4092 {
+          let c = x4_crcs(v, arg, s, 0, at);
+          xw32(&mut v, s, at, c);
+        }
+      } else if full && kind == XK_SB {
+        let at = 1024 % g.bs;
+        let c = x4_crcs(v, X_U32 - 1, s, at, 1020);
+        xw32(&mut v, s, at + 1020, c);
+      }
+    }
+    s = s + 1;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------- writing home
+
+/// Flushes the device of mount m.
+fn x4_flush(v: &mut Vfs, m: u64) -> bool
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  xm_set(&mut v, m, XM_LOOSE, 0);
+  return xd_flush(&mut v, m);
+}
+
+/// Writes slot s to its place in the file system.
+fn x4_home(v: &mut Vfs, g: Ext, s: u64) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let b = xc_get(v, s, XC_KEY) % X_BLK_MAX;
+  if s >= v.ex.cn || g.err != 0 || b >= g.blocks {
+    return false;
+  }
+  bcopy(&mut v.ex.tmp, 0, v.ex.cd, s * 4096, g.bs);
+  return xd_write(&mut v, g.m, b * g.bs, g.bs);
+}
+
+/// Writes home every slot of mount g.m in state st, which become clean.
+fn x4_home_all(v: &mut Vfs, g: Ext, st: u64) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let mut f = XM_ND;
+  if st == XC_META {
+    f = XM_NM;
+  }
+  if g.err != 0 {
+    return false;
+  }
+  let mut s = 0;
+  while s < v.ex.cn && xm_get(v, g.m, f) != 0
+    invariant vfs_ok(v) && ext_ok(g) && g.err == 0
+  {
+    if xc_get(v, s, XC_STATE) == st && xc_get(v, s, XC_KEY) / X_BLK_MAX == sat1(g.m) {
+      if !x4_home(&mut v, g, s) {
+        return false;
+      }
+      xc_state(&mut v, s, XC_CLEAN);
+      xm_set(&mut v, g.m, XM_LOOSE, 1);
+    }
+    s = s + 1;
+  }
+  return true;
+}
+
+/// Gives up writing to mount m: what was not committed is dropped, so that
+/// what is read from now on is what the disk has, and nothing more is
+/// written.
+fn x4_fail(v: &mut Vfs, m: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  xm_set(&mut v, m, XM_ERR, 1);
+  let mut s = 0;
+  while s < v.ex.cn
+    invariant vfs_ok(v)
+  {
+    if xc_get(v, s, XC_STATE) != XC_CLEAN && xc_get(v, s, XC_KEY) / X_BLK_MAX == sat1(m) {
+      xc_drop(&mut v, s);
+    }
+    s = s + 1;
+  }
+  x4_pend_done(&mut v, m);
+  v.ex.ld = 0;
+  v.ex.wd = 0;
+}
+
+/// Forgets which blocks mount m's transaction freed: they may be used.
+fn x4_pend_done(v: &mut Vfs, m: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v)
+{
+  let n = v.ex.pn;
+  let mut i = 0;
+  let mut to = 0;
+  while i < n
+    invariant to <= i && i <= n && n <= XPD_N && vfs_ok(v)
+  {
+    if get(v.ex.pd, i * XPD_W + 2) != m {
+      let a = get(v.ex.pd, i * XPD_W);
+      let b = get(v.ex.pd, i * XPD_W + 1);
+      let c = get(v.ex.pd, i * XPD_W + 2);
+      v.ex.pd = set(v.ex.pd, to * XPD_W, a);
+      v.ex.pd = set(v.ex.pd, to * XPD_W + 1, b);
+      v.ex.pd = set(v.ex.pd, to * XPD_W + 2, c);
+      to = to + 1;
+    }
+    i = i + 1;
+  }
+  v.ex.pn = to;
+  xm_set(&mut v, m, XM_PEND, 0);
+}
+
+// ---------------------------------------------------------------- the log
+
+/// The device block of block i of the journal, or 0.
+fn x4_jpos(v: &mut Vfs, g: Ext, i: u64) -> u64
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v) && (result == 0 || (g.err == 0 && result < g.blocks))
+{
+  let jino = xm_get(v, g.m, XM_JINO);
+  let l = x4_iloc(&mut v, g, jino);
+  if g.err != 0 || !l.ok || i >= X_U32 {
+    return 0;
+  }
+  let flags = x32(v, l.s, l.at + 32);
+  let r = x4_map(&mut v, g, jino, flags, i);
+  if !r.ok {
+    return 0;
+  }
+  return r.phys;
+}
+
+/// The block of the log after block i.
+fn x4_jnext(v: &Vfs, m: u64, i: u64) -> u64
+  requires vfs_ok(v)
+{
+  if i >= X_U32 || i + 1 >= xm_get(v, m, XM_JLEN) {
+    return xm_get(v, m, XM_JFIRST);
+  }
+  return i + 1;
+}
+
+/// Writes v.ex.tmp to block i of the journal.
+fn x4_jput(v: &mut Vfs, g: Ext, i: u64, which: u64) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  // Finding the block may read another one into tmp: the content is in
+  // slot `which`, or in jb if there is no such slot.
+  let p = x4_jpos(&mut v, g, i);
+  if p == 0 || g.err != 0 {
+    return false;
+  }
+  if which < v.ex.cn {
+    bcopy(&mut v.ex.tmp, 0, v.ex.cd, which * 4096, g.bs);
+    if load_be32(v.ex.tmp, 0) == 0xC03B3998 {
+      store_be32(&mut v.ex.tmp, 0, 0);          // "escaped": its tag says so
+    }
+  } else {
+    bcopy(&mut v.ex.tmp, 0, v.ex.jb, 0, g.bs);
+  }
+  return xd_write(&mut v, g.m, p * g.bs, g.bs);
+}
+
+/// Starts block jb of the log: its type, for transaction seq.
+fn x4_jhead(v: &mut Vfs, typ: u64, seq: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let mut i = 0;
+  while i < 4096
+    invariant i % 8 == 0 && i <= 4096 && vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+  {
+    store_le64(&mut v.ex.jb, i, 0);
+    i = i + 8;
+  }
+  store_be32(&mut v.ex.jb, 0, 0xC03B3998);
+  store_be32(&mut v.ex.jb, 4, cast[u32](typ % X_U32));
+  store_be32(&mut v.ex.jb, 8, cast[u32](seq % X_U32));
+}
+
+/// Bytes of a tag in a descriptor block of the journal of mount m.
+fn x4_tag(v: &Vfs, m: u64) -> u64
+  requires vfs_ok(v)
+  ensures result >= 8 && result <= 16
+{
+  let f = xm_get(v, m, XM_JFEAT);
+  if f & XJ_CSUM3 != 0 {
+    return 16;
+  }
+  let mut n = 8;
+  if f & XJ_64BIT != 0 {
+    n = 12;
+  }
+  if f & XJ_CSUM2 != 0 {
+    n = n + 2;
+  }
+  return n;
+}
+
+/// Writes the running transaction to the log and commits it: steps 1 and 2
+/// at the top of this file.
+fn x4_log(v: &mut Vfs, g: Ext) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  if g.err != 0 {
+    return false;
+  }
+  let m = g.m;
+  let feat = xm_get(v, m, XM_JFEAT);
+  let sum = feat & (XJ_CSUM2 + XJ_CSUM3) != 0;
+  let seq = xm_get(v, m, XM_JSEQ) % X_U32;
+  let start = xm_get(v, m, XM_JHEAD);
+  let ts = x4_tag(v, m);
+  let end = g.bs - 4;                          // the descriptor's checksum
+  let seed = x4_crcn(v.ex.ct, xm_get(v, m, XM_JSEED), x4_swap(seq), 4);
+  let mut head = start;
+  let mut s = 0;
+  let mut left = smaller(xm_get(v, m, XM_NM), XC_BIG);
+  let len = smaller(xm_get(v, m, XM_JLEN), X_U32);
+  let mut span = 0;
+  if len >= 64 {
+    span = (len - 64) / 2;                     // half of the log, which starts below block 64 (x4_rw)
+  }
+  if left + left / 32 + 3 > span {
+    return false;                              // it would write over the last one (x4_begin sees to it that it does not come to this)
+  }
+  while left > 0
+    invariant vfs_ok(v) && ext_ok(g) && g.err == 0 && ts >= 8 && ts <= 16 && end + 4 == g.bs && m == g.m
+  {
+    // One descriptor, and the blocks it names after it.
+    let dpos = head;
+    head = x4_jnext(v, m, head);
+    x4_jhead(&mut v, 1, seq);
+    let mut o = 12;
+    let mut last = 12;
+    let mut full = false;
+    while s < v.ex.cn && left > 0 && !full
+      invariant vfs_ok(v) && ext_ok(g) && g.err == 0 && ts >= 8 && ts <= 16 && end + 4 == g.bs && m == g.m && o <= end && last <= end - ts && last >= 12 && o >= 12 && (full || o + ts <= end)
+    {
+      if xc_get(v, s, XC_STATE) == XC_META && xc_get(v, s, XC_KEY) / X_BLK_MAX == sat1(m) {
+        let b = xc_get(v, s, XC_KEY) % X_BLK_MAX;
+        if !x4_jput(&mut v, g, head, s) {
+          return false;
+        }
+        head = x4_jnext(v, m, head);
+        let mut fl = 0;
+        if xj32(v, s, 0) == XJ_MAGIC {
+          fl = 1;                                // escaped
+        }
+        if o != 12 {
+          fl = fl + 2;                           // the same UUID as the tag before
+        }
+        let mut c = 0;
+        if sum {
+          c = x4_crc(v.ex.ct, seed, v.ex.tmp, 0, g.bs);
+        }
+        store_be32(&mut v.ex.jb, o, cast[u32](b % X_U32));
+        if feat & XJ_CSUM3 != 0 {
+          store_be32(&mut v.ex.jb, o + 4, cast[u32](fl));
+          if ts == 16 {
+            store_be32(&mut v.ex.jb, o + 8, cast[u32](b / X_U32));
+            store_be32(&mut v.ex.jb, o + 12, cast[u32](c));
+          }
+        } else {
+          store_be16(&mut v.ex.jb, o + 4, cast[u16](c % 65536));
+          store_be16(&mut v.ex.jb, o + 6, cast[u16](fl));
+          if ts >= 12 && feat & XJ_64BIT != 0 {
+            store_be32(&mut v.ex.jb, o + 8, cast[u32](b / X_U32));
+          }
+        }
+        last = o;
+        if o == 12 {
+          o = o + ts + 16;                       // the UUID is left zero, as Linux does not look at it
+        } else {
+          o = o + ts;
+        }
+        if o + ts > end {
+          full = true;
+        }
+        left = left - 1;
+      }
+      s = s + 1;
+    }
+    if o == 12 {
+      return false;                              // fewer blocks than counted: cannot be
+    }
+    let fo = last + 6;                           // the flags of the last tag say that it is the last
+    if feat & XJ_CSUM3 != 0 {
+      let fl = load_be32(v.ex.jb, last + 4);
+      store_be32(&mut v.ex.jb, last + 4, fl % 8 + 8);
+    } else {
+      let fl = load_be16(v.ex.jb, fo);
+      store_be16(&mut v.ex.jb, fo, fl % 8 + 8);
+    }
+    if sum {
+      let c = x4_crc(v.ex.ct, xm_get(v, m, XM_JSEED), v.ex.jb, 0, g.bs);
+      store_be32(&mut v.ex.jb, end, cast[u32](c));
+    }
+    if !x4_jput(&mut v, g, dpos, XNONE) {
+      return false;
+    }
+  }
+  if !x4_flush(&mut v, m) {
+    return false;
+  }
+  x4_jhead(&mut v, 2, seq);
+  store_be64(&mut v.ex.jb, 48, v.now / 1000000000);
+  store_be32(&mut v.ex.jb, 56, cast[u32](v.now % 1000000000));
+  if sum {
+    let c = x4_crc(v.ex.ct, xm_get(v, m, XM_JSEED), v.ex.jb, 0, g.bs);
+    store_be32(&mut v.ex.jb, 16, cast[u32](c));
+  }
+  if !x4_jput(&mut v, g, head, XNONE) || !x4_jsb(&mut v, g, start, seq) || !x4_flush(&mut v, m) {
+    return false;
+  }
+  xm_set(&mut v, m, XM_JHEAD, x4_jnext(v, m, head));
+  xm_set(&mut v, m, XM_JSEQ, (seq + 1) % X_U32);
+  xm_set(&mut v, m, XM_LOG, start % X_U32 + 1);
+  return true;
+}
+
+/// Writes the journal's superblock: the log starts at block `start` (0: it
+/// is empty) with transaction seq.
+fn x4_jsb(v: &mut Vfs, g: Ext, start: u64, seq: u64) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let p = x4_jpos(&mut v, g, 0);
+  if p == 0 {
+    return false;
+  }
+  let s = x4_block(&mut v, g, p);
+  if s == XNONE {
+    return false;
+  }
+  xjw32(&mut v, s, 24, seq);
+  xjw32(&mut v, s, 28, start);
+  let feat = xm_get(v, g.m, XM_JFEAT);
+  if xj32(v, s, 4) == 4 {
+    xjw32(&mut v, s, 40, feat);
+  }
+  if feat & (XJ_CSUM2 + XJ_CSUM3) != 0 {
+    let mut c = x4_crcs(v, X_U32 - 1, s, 0, 252);
+    c = x4_crcn(v.ex.ct, c, 0, 4);
+    c = x4_crcs(v, c, s, 256, 768);
+    xjw32(&mut v, s, 252, c);
+  }
+  return x4_home(&mut v, g, s);
+}
+
+/// Ends the running transaction of a mount: when it returns true, what was
+/// done so far stays whatever happens. (Data written over in place needs a
+/// flush too: x4_sync.) On false the mount takes no more writes.
+fn x4_commit(v: &mut Vfs, g: Ext) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  if g.err != 0 {
+    return false;
+  }
+  if xm_get(v, g.m, XM_ERR) != 0 {
+    if xm_get(v, g.m, XM_NM) != 0 {
+      x4_fail(&mut v, g.m);                 // xd_pad_out could not
+    }
+    return false;
+  }
+  if !x4_commit_steps(&mut v, g) {
+    x4_fail(&mut v, g.m);
+    return false;
+  }
+  return true;
+}
+
+fn x4_commit_steps(v: &mut Vfs, g: Ext) -> bool
+  requires vfs_ok(v) && ext_ok(g) && g.err == 0
+  ensures vfs_ok(v)
+{
+  let m = g.m;
+  if !x4_home_all(&mut v, g, XC_DATA) {
+    return false;
+  }
+  if xm_get(v, m, XM_NM) == 0 {
+    return true;
+  }
+  if !x4_seal(&mut v, g) {
+    return false;
+  }
+  if xm_get(v, m, XM_JINO) != 0 {
+    if !x4_log(&mut v, g) || !x4_home_all(&mut v, g, XC_META) {
+      return false;
+    }
+    xm_set(&mut v, m, XM_LOOSE, 0);            // the log has it
+  } else if !x4_home_all(&mut v, g, XC_META) || !x4_flush(&mut v, m) {
+    return false;
+  }
+  x4_pend_done(&mut v, m);
+  return true;
+}
+
+/// Commits, and makes the data written so far safe too.
+fn x4_sync(v: &mut Vfs, g: Ext) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  if !x4_commit(&mut v, g) {
+    return false;
+  }
+  if xm_get(v, g.m, XM_LOOSE) != 0 && !x4_flush(&mut v, g.m) {
+    x4_fail(&mut v, g.m);
+    return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------- replay
+
+/// What one pass over the log found.
+struct Jp { ok: bool, seq: u64, n: u64, blocks: u64 }
+
+fn x4_jbad() -> Jp
+  ensures !result.ok && result.seq == 0
+{
+  return Jp { ok: false, seq: 0, n: 0, blocks: 0 };
+}
+
+/// Reads block i of the journal into v.ex.tmp.
+fn x4_jget(v: &mut Vfs, g: Ext, i: u64) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let p = x4_jpos(&mut v, g, i);
+  if p == 0 || g.err != 0 {
+    return false;
+  }
+  return xd_read(&mut v, g.m, p * g.bs, g.bs);
+}
+
+/// The big-endian number in the 4 bytes at `at` of the journal block being
+/// read.
+fn j32(v: &Vfs, at: u64) -> u64
+  requires vfs_ok(v) && at <= 4092
+  ensures result < X_U32
+{
+  return cast[u64](load_be32(v.ex.jb, at));
+}
+
+/// Is transaction number a at or after b? They wrap around.
+fn x4_tid_geq(a: u64, b: u64) -> bool
+  requires a < X_U32 && b < X_U32
+{
+  return (a + X_U32 - b) % X_U32 < 0x80000000;
+}
+
+const JP_SCAN: u64 = 0;               // a pass that finds the end of the log and checks it
+const JP_REVOKE: u64 = 1;             // one that collects the revoke records in rv
+const JP_COPY: u64 = 2;               // one that copies the blocks home
+
+/// Goes through the log from its start: to where it ends (JP_SCAN), or to
+/// transaction `end`. The result's seq is the first transaction that is
+/// not whole, n counts the revoke records and blocks the copied blocks.
+/// rv holds rn (block, transaction) pairs, a hash table by block.
+fn x4_jpass(v: &mut Vfs, g: Ext, pass: u64, end: u64, rv: &mut Buf, rn: u64) -> Jp
+  requires vfs_ok(v) && ext_ok(g) && rn <= X_U32 && len(rv) == rn * 2
+  ensures vfs_ok(v) && len(rv) == rn * 2 && result.seq < X_U32
+{
+  if g.err != 0 {
+    return x4_jbad();
+  }
+  let m = g.m;
+  let feat = xm_get(v, m, XM_JFEAT);
+  let sum = feat & (XJ_CSUM2 + XJ_CSUM3) != 0;
+  let ts = x4_tag(v, m);
+  let mut seq = xm_get(v, m, XM_JSEQ) % X_U32;
+  let mut at = xm_get(v, m, XM_JHEAD);
+  let mut revs = 0;
+  let mut copied = 0;
+  let mut torn = false;                         // a block of this transaction has a wrong checksum
+  let mut steps = 0;
+  let limit = smaller(xm_get(v, m, XM_JLEN), X_U32);
+  while steps < limit && (pass == JP_SCAN || seq != end)
+    invariant vfs_ok(v) && ext_ok(g) && g.err == 0 && m == g.m && len(rv) == rn * 2 && rn <= X_U32 && ts >= 8 && ts <= 16 && seq < X_U32 && steps <= limit + 4096 && limit <= X_U32
+      && revs <= X_BLK_MAX && copied <= X_BLK_MAX
+  {
+    if !x4_jget(&mut v, g, at) {
+      return x4_jbad();
+    }
+    bcopy(&mut v.ex.jb, 0, v.ex.tmp, 0, g.bs);
+    at = x4_jnext(v, m, at);
+    steps = steps + 1;
+    let typ = j32(v, 4);
+    if j32(v, 0) != XJ_MAGIC || j32(v, 8) != seq || (typ != 1 && typ != 2 && typ != 5) {
+      if pass != JP_SCAN {
+        return x4_jbad();
+      }
+      return Jp { ok: true, seq: seq, n: revs, blocks: copied };
+    }
+    if sum {
+      // The block's own checksum, which is taken with the field zero.
+      let mut f = g.bs - 4;
+      if typ == 2 {
+        f = 16;
+      }
+      let has = j32(v, f);
+      store_be32(&mut v.ex.jb, f, 0);
+      if x4_crc(v.ex.ct, xm_get(v, m, XM_JSEED), v.ex.jb, 0, g.bs) != has {
+        if pass != JP_SCAN {
+          return x4_jbad();
+        }
+        // A torn write at the end of the log looks like this too.
+        return Jp { ok: true, seq: seq, n: revs, blocks: copied };
+      }
+    }
+    if typ == 2 {
+      if torn {
+        return x4_jbad();                        // committed, but a block of it is damaged
+      }
+      seq = (seq + 1) % X_U32;
+    } else if typ == 5 {
+      let used = smaller(j32(v, 12), g.bs);
+      let mut sz = 4;
+      if feat & XJ_64BIT != 0 {
+        sz = 8;
+      }
+      let mut o = 16;
+      let mut c = 0;
+      while o + sz <= used
+        invariant vfs_ok(v) && used <= g.bs && ext_ok(g) && g.err == 0 && sz >= 4 && sz <= 8 && len(rv) == rn * 2 && rn <= X_U32 && c * 4 <= o && o <= 8192 && seq < X_U32
+      {
+        let mut b = j32(v, o);
+        if sz == 8 {
+          b = b * X_U32 + j32(v, o + 4);
+        }
+        if pass == JP_REVOKE {
+          x4_revoke(&mut rv, rn, b, seq);
+        }
+        c = c + 1;
+        o = o + sz;
+      }
+      revs = smaller(revs + c, X_BLK_MAX);
+    } else {
+      let seed = x4_crcn(v.ex.ct, xm_get(v, m, XM_JSEED), x4_swap(seq), 4);
+      let mut end_at = g.bs;
+      if sum {
+        end_at = g.bs - 4;
+      }
+      let mut o = 12;
+      let mut more = true;
+      let mut c = 0;
+      while more && o + ts <= end_at
+        invariant vfs_ok(v) && ext_ok(g) && g.err == 0 && m == g.m && end_at <= g.bs && ts >= 8 && ts <= 16 && len(rv) == rn * 2 && rn <= X_U32 && seq < X_U32 && c * 8 <= o
+          && steps <= limit + c && o <= 4096 + 32
+      {
+        let mut b = j32(v, o);
+        let mut fl = 0;
+        let mut has = 0;
+        if feat & XJ_CSUM3 != 0 {
+          fl = j32(v, o + 4);
+          if ts == 16 {
+            b = b + j32(v, o + 8) * X_U32;
+            has = j32(v, o + 12);
+          }
+        } else {
+          let w = j32(v, o + 4);
+          fl = w % 65536;
+          has = w / 65536;
+          if feat & XJ_64BIT != 0 && ts >= 12 {
+            b = b + j32(v, o + 8) * X_U32;
+          }
+        }
+        o = o + ts;
+        if fl / 2 % 2 == 0 {
+          o = o + 16;
+        }
+        more = fl / 8 % 2 == 0;
+        c = c + 1;
+        steps = steps + 1;
+        if (pass == JP_SCAN && sum) || (pass == JP_COPY && fl / 4 % 2 == 0 && !x4_revoked(rv, rn, b, seq)) {
+          if b >= g.blocks || !x4_jget(&mut v, g, at) {
+            return x4_jbad();
+          }
+          if pass == JP_SCAN {
+            let mut c2 = x4_crc(v.ex.ct, seed, v.ex.tmp, 0, g.bs);
+            if feat & XJ_CSUM3 == 0 {
+              c2 = c2 % 65536;
+            }
+            if c2 != has {
+              torn = true;
+            }
+          } else {
+            if fl % 2 == 1 {
+              store_be32(&mut v.ex.tmp, 0, 0xC03B3998);
+            }
+            if !xd_write(&mut v, m, b * g.bs, g.bs) {
+              return x4_jbad();
+            }
+          }
+        }
+        at = x4_jnext(v, m, at);
+      }
+      copied = smaller(copied + c, X_BLK_MAX);
+    }
+  }
+  return Jp { ok: true, seq: seq, n: revs, blocks: copied };
+}
+
+/// Notes in the table rv that transaction seq revoked block b.
+fn x4_revoke(rv: &mut Buf, rn: u64, b: u64, seq: u64)
+  requires rn <= X_U32 && len(rv) == rn * 2 && seq < X_U32
+  ensures len(rv) == rn * 2
+{
+  if rn == 0 || b == XNONE {
+    return;
+  }
+  let mut i = b % rn;
+  let mut k = 0;
+  while k < rn
+    invariant k <= rn && i < rn && len(rv) == rn * 2 && rn <= X_U32
+  {
+    let have = get(rv, i * 2);
+    if have == 0 || have == b + 1 {
+      if have == 0 || x4_tid_geq(seq, get(rv, i * 2 + 1) % X_U32) {
+        rv = set(rv, i * 2, b + 1);
+        rv = set(rv, i * 2 + 1, seq);
+      }
+      return;
+    }
+    i = i + 1;
+    if i == rn {
+      i = 0;
+    }
+    k = k + 1;
+  }
+}
+
+/// Did transaction seq or a later one revoke block b? Then its copy in
+/// transaction seq is old.
+fn x4_revoked(rv: &Buf, rn: u64, b: u64, seq: u64) -> bool
+  requires rn <= X_U32 && len(rv) == rn * 2 && seq < X_U32
+{
+  if rn == 0 || b == XNONE {
+    return false;
+  }
+  let mut i = b % rn;
+  let mut k = 0;
+  while k < rn
+    invariant k <= rn && i < rn && len(rv) == rn * 2 && rn <= X_U32
+  {
+    let have = get(rv, i * 2);
+    if have == 0 {
+      return false;
+    }
+    if have == b + 1 {
+      return x4_tid_geq(get(rv, i * 2 + 1) % X_U32, seq);
+    }
+    i = i + 1;
+    if i == rn {
+      i = 0;
+    }
+    k = k + 1;
+  }
+  return false;
+}
+
+/// Reads the seed of the checksums from the superblock, and checks the
+/// superblock's own if `strict`. False if it is wrong.
+fn x4_seed(v: &mut Vfs, g: Ext, strict: bool) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let l = x4_sb(&mut v, g);
+  if g.err != 0 || !l.ok {
+    return false;
+  }
+  if g.ro & XR_META_CSUM != 0 {
+    if x8(v, l.s, l.at + 373) != 1 || (strict && x4_crcs(v, X_U32 - 1, l.s, l.at, 1020) != x32(v, l.s, l.at + 1020)) {
+      return false;
+    }
+    let mut seed = 0;
+    if g.incompat & XI_SEED != 0 {
+      seed = x32(v, l.s, l.at + 624);
+    } else {
+      seed = x4_crcs(v, X_U32 - 1, l.s, l.at + 104, 16);
+    }
+    xm_set(&mut v, g.m, XM_SEED, seed);
+  } else if g.ro & XR_GDT_CSUM != 0 {
+    let c = x4_crc16(v, 65535, l.s, l.at + 104, 16);
+    xm_set(&mut v, g.m, XM_SEED, c);
+  }
+  return true;
+}
+
+/// Reads the journal's superblock into the mount's row. EX_OK, or why the
+/// journal cannot be used.
+fn x4_jopen(v: &mut Vfs, g: Ext) -> u64
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let l = x4_sb(&mut v, g);
+  if g.err != 0 || !l.ok {
+    return EX_BAD;
+  }
+  let m = g.m;
+  let jino = x32(v, l.s, l.at + 224);
+  if g.compat & XO_FAST != 0 || jino == 0 {
+    return EX_UNSUP;                             // fast commits, or a journal on another device
+  }
+  let i = x4_inode(&mut v, g, jino);
+  if !i.ok || x4_type(i) != XT_REG {
+    return EX_BAD;
+  }
+  xm_set(&mut v, m, XM_JINO, jino);
+  let p = x4_jpos(&mut v, g, 0);
+  if p == 0 {
+    return EX_BAD;
+  }
+  let s = x4_block(&mut v, g, p);
+  let typ = xj32(v, s, 4);
+  if s == XNONE || xj32(v, s, 0) != XJ_MAGIC || (typ != 3 && typ != 4) || xj32(v, s, 12) != g.bs {
+    return EX_BAD;
+  }
+  let len = xj32(v, s, 16);
+  let first = xj32(v, s, 20);
+  let start = xj32(v, s, 28);
+  let mut feat = 0;
+  if typ == 4 {
+    feat = xj32(v, s, 40);
+    if xj32(v, s, 44) != 0 || feat & XJ_KNOWN != feat || (feat & XJ_CSUM2 != 0 && feat & XJ_CSUM3 != 0)
+      || (feat & XJ_ASYNC != 0 && feat & (XJ_CSUM2 + XJ_CSUM3) == 0) {     // only the checksums tell a commit block that came too early
+      return EX_UNSUP;
+    }
+  }
+  if len > i.size / g.bs || first == 0 || first >= len || start >= len || (start != 0 && start < first) {
+    return EX_BAD;
+  }
+  if feat & (XJ_CSUM2 + XJ_CSUM3) != 0 {
+    let mut c = x4_crcs(v, X_U32 - 1, s, 0, 252);
+    c = x4_crcn(v.ex.ct, c, 0, 4);
+    c = x4_crcs(v, c, s, 256, 768);
+    if x8(v, s, 80) != 4 || c != xj32(v, s, 252) {
+      return EX_BAD;
+    }
+  }
+  xm_set(&mut v, m, XM_JLEN, len);
+  xm_set(&mut v, m, XM_JFIRST, first);
+  xm_set(&mut v, m, XM_JFEAT, feat);
+  xm_set(&mut v, m, XM_JSEED, x4_crcs(v, X_U32 - 1, s, 48, 16));
+  xm_set(&mut v, m, XM_JSEQ, xj32(v, s, 24));
+  xm_set(&mut v, m, XM_JHEAD, first);
+  xm_set(&mut v, m, XM_LOG, 0);
+  if start != 0 {
+    xm_set(&mut v, m, XM_JHEAD, start);
+    xm_set(&mut v, m, XM_LOG, start + 1);
+  }
+  return EX_OK;
+}
+
+/// Copies home what the log holds, if it holds anything, and empties it.
+fn x4_replay(v: &mut Vfs, g: Ext) -> u64
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  if g.err != 0 {
+    return EX_BAD;
+  }
+  let m = g.m;
+  if xm_get(v, m, XM_LOG) == 0 {
+    return EX_OK;
+  }
+  let mut none = alloc(0);
+  let a = x4_jpass(&mut v, g, JP_SCAN, 0, &mut none, 0);
+  free(none);
+  if !a.ok || a.n > 4194304 {
+    return EX_BAD;
+  }
+  let rn = a.n * 2;
+  let mut rv = try_alloc(rn * 2);
+  if len(rv) != rn * 2 {
+    free(rv);
+    return EX_MEM;
+  }
+  let mut ok = true;
+  if rn > 0 {
+    let r = x4_jpass(&mut v, g, JP_REVOKE, a.seq, &mut rv, rn);
+    ok = r.ok;
+  }
+  if ok {
+    let r = x4_jpass(&mut v, g, JP_COPY, a.seq, &mut rv, rn);
+    ok = r.ok;
+  }
+  free(rv);
+  if !ok || !x4_flush(&mut v, m) {
+    return EX_BAD;
+  }
+  // What the cache read before may have been written over.
+  x4_forget(&mut v, m);
+  let next = (a.seq + 1) % X_U32;
+  if !x4_jsb(&mut v, g, 0, next) || !x4_flush(&mut v, m) {
+    return EX_BAD;
+  }
+  xm_set(&mut v, m, XM_JSEQ, next);
+  xm_set(&mut v, m, XM_JHEAD, xm_get(v, m, XM_JFIRST));
+  xm_set(&mut v, m, XM_LOG, 0);
+  return EX_OK;
+}

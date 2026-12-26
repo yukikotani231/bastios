@@ -1,7 +1,7 @@
 // The disk BastiOS leaves alone, readable: when the machine's disk holds
 // someone else's data (a partition table, another file system's
-// superblock: `foreign` in src/diskfs.bastio), it is not mounted and not
-// written, but root and group disk can read it. /dev/sda is the whole
+// superblock: `foreign` in src/diskfs.bastio), it is not mounted as
+// BastiOS's own, but root and group disk can read it. /dev/sda is the whole
 // device and /dev/sda1 .. /dev/sda15 its partitions, found once at boot
 // in a GPT (entry order) or an MBR (the four primary slots; logical
 // partitions in an extended one are not read). The devices are read-only:
@@ -16,8 +16,9 @@
 // /sys/block/sda/sdaN are in src/lxprocfs.bastio.
 //
 // Mounting: an ext4 partition mounts from here (`mount -t ext4 /dev/sda2
-// DIR`, src/extfs.bastio), read-only. For the other file system readers
-// (src/lxmount.bastio), `dd if=/dev/sda2 of=img` makes an image of it.
+// DIR`, src/extfs.bastio), and is written to unless mounted read-only. For
+// the other file system readers (src/lxmount.bastio), `dd if=/dev/sda2
+// of=img` makes an image of it.
 //
 // /sys/block/sda and /sys/block/sda/sdaN are directories made at boot
 // (sd_sysfs), with a link "8:N" to each in /sys/dev/block, so lsblk finds

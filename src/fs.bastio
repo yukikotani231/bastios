@@ -26,7 +26,7 @@ import "pages.bastio";
 import "ramfs.bastio";
 import "diskfs.bastio";
 import "pcache.bastio";
-import "ext4.bastio";
+import "ext4w.bastio";
 
 const NFD: u64 = 64;                  // rows a process's native calls and the kernel's own opens use
 const FD_POOL: u64 = 4096;            // rows first in the table, for the files Linux descriptors name: any process may take any (OFD_N)
@@ -444,6 +444,7 @@ fn vfs_open(v: &mut Vfs, mem: &mut Mem, base: u64, rows: u64, flags: u64, n: u64
   ensures vfs_ok(v) && mem_ok(mem)
   ensures result < rows || result == NO_FD
 {
+  v.ex.why = 0;
   let fd = open_row(&mut v, &mut mem, base, rows, flags, n);
   if fd < rows && flags / O_TRUNC % 2 == 1 && flags / O_WRITE % 2 == 1 {
     pc_resize(&mut v.pc, &mut mem, vfs_row_file(v, base + fd), 0);
@@ -495,7 +496,8 @@ fn open_row(v: &mut Vfs, mem: &mut Mem, base: u64, rows: u64, flags: u64, n: u64
   }
   let xa = ex_at(&mut v, n);
   if xa.m < XM_N {
-    let e = ex_open(&mut v, xa, n, flags);
+    let mk = path_ok(v, n);
+    let e = ex_open(&mut v, &mut mem, xa, n, flags, mk);
     if e >= XR_N {
       return NO_FD;
     }
@@ -640,7 +642,7 @@ fn vfs_close(v: &mut Vfs, mem: &mut Mem, row: u64) -> bool
     f = f + 1;
   }
   if fs == FS_EXT {
-    ex_unpin(&mut v, node);
+    ex_unpin(&mut v, &mut mem, node);
     return true;
   }
   nopen_sub(&mut v.nopen, fs, node);
@@ -825,7 +827,7 @@ fn vfs_unhold(v: &mut Vfs, mem: &mut Mem, i: u64)
   v.holds = set(v.holds, i * FD_STRIDE + FD_FS, 0);
   v.holds = set(v.holds, i * FD_STRIDE + FD_NODE, 0);
   if fs == FS_EXT {
-    ex_unpin(&mut v, node);
+    ex_unpin(&mut v, &mut mem, node);
     return;
   }
   nopen_sub(&mut v.nopen, fs, node);
@@ -976,6 +978,7 @@ fn vfs_write(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
   ensures vfs_ok(v) && mem_ok(mem)
   ensures result <= n || result == NO_FD || result == VFS_MISS
 {
+  v.ex.why = 0;
   let f = vfs_row_file(v, row);
   let mut was = NO_FILE;
   if pc_any(v.pc, f) {
@@ -988,7 +991,10 @@ fn vfs_write(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
       pc_zero_tail(&mut v.pc, f, was);
     }
     pc_wrote(&mut v.pc, f, end - w, v.xfer, w);
-    if fget(v.ftab, row, FD_FS) == FS_DISK {
+    if fget(v.ftab, row, FD_FS) == FS_EXT {
+      let size = vfs_size(&mut v, f);
+      pc_fill(&mut v.pc, &mut mem, f, end - w, v.xfer, w, size == end);
+    } else if fget(v.ftab, row, FD_FS) == FS_DISK {
       // The pages this write filled whole are what a reader of the file, or
       // a mapping of it, wants next: cache them (as a read does) instead of
       // reading them back from the disk. So is a last page only partly
@@ -1039,6 +1045,15 @@ fn write_row(v: &mut Vfs, mem: &mut Mem, row: u64, n: u64) -> u64
     vfs_advance(&mut v, row, off, w);
     return w;
   }
+  if fget(v.ftab, row, FD_FS) == FS_EXT {
+    let mut off = fget(v.ftab, row, FD_OFF);
+    if fget(v.ftab, row, FD_MODE) / O_APPEND % 2 == 1 {
+      off = ex_size(&mut v, i);
+    }
+    let w = ex_write(&mut v, i, off, n);
+    vfs_advance(&mut v, row, off, w);
+    return w;
+  }
   if fget(v.ftab, row, FD_FS) != FS_RAM || i >= NFILES || i == v.lo_file {
     return NO_FD;
   }
@@ -1081,6 +1096,7 @@ fn vfs_truncate(v: &mut Vfs, mem: &mut Mem, row: u64, size_to: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem) && row < FD_ROWS
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   let f = vfs_row_file(v, row);
   let mut was = NO_FILE;
   if pc_any(v.pc, f) {
@@ -1117,6 +1133,9 @@ fn truncate_row(v: &mut Vfs, mem: &mut Mem, row: u64, size_to: u64) -> bool
     let ok = disk_resize(&mut v.lo, i, size_to, v.now);
     lo_settle(&mut v);
     return ok;
+  }
+  if fget(v.ftab, row, FD_FS) == FS_EXT {
+    return ex_resize(&mut v, i, size_to);
   }
   if fget(v.ftab, row, FD_FS) != FS_RAM || i >= NFILES || i == v.lo_file {
     return false;
@@ -1174,6 +1193,7 @@ fn vfs_unlink(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem) && n <= XBUF
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   if on_disk(v, n) {
     return dk_unlink(&mut v.disk, v.nopen, v.xfer, DISK_PREFIX, n, FS_DISK);
   }
@@ -1182,6 +1202,10 @@ fn vfs_unlink(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
     let ok = dk_unlink(&mut v.lo, v.nopen, v.xfer, lp, n, FS_LO);
     lo_settle(&mut v);
     return ok;
+  }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    return ex_remove(&mut v, &mut mem, xa, n, false);
   }
   let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n);
   if i >= NFILES || ram_is_dir(&mut v.ram, i) {
@@ -1774,7 +1798,7 @@ fn parent_ok(v: &mut Vfs, n: u64) -> bool
   }
   let xa = ex_at(&mut v, k);
   if xa.m < XM_N {
-    return false;                       // ext4 mounts are only read
+    return ex_dir_there(&mut v, xa, k);
   }
   let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, k);
   return i < NFILES && ram_is_dir(&mut v.ram, i);
@@ -1786,6 +1810,7 @@ fn vfs_mkdir(v: &mut Vfs, n: u64) -> bool
   requires vfs_ok(v) && n <= XBUF
   ensures vfs_ok(v)
 {
+  v.ex.why = 0;
   if !path_ok(v, n) || !parent_ok(&mut v, n) {
     return false;
   }
@@ -1804,6 +1829,10 @@ fn vfs_mkdir(v: &mut Vfs, n: u64) -> bool
     lo_settle(&mut v);
     return ok;
   }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    return ex_make_row(&mut v, xa, n, XT_DIR + 493, 0, 0, 0) < XR_N;
+  }
   if ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n) < NFILES {
     return false;
   }
@@ -1816,6 +1845,7 @@ fn vfs_rmdir(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem) && n <= XBUF
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   if on_disk(v, n) {
     let d = disk_find(v.disk, v.xfer, DISK_PREFIX, n - DISK_PREFIX);
     if d >= DSLOTS || !dent_dir(v.disk, d) || disk_has_children(v.disk, d) {
@@ -1835,7 +1865,7 @@ fn vfs_rmdir(v: &mut Vfs, mem: &mut Mem, n: u64) -> bool
   }
   let xa = ex_at(&mut v, n);
   if xa.m < XM_N {
-    return false;                       // on an ext4 mount, or its directory
+    return ex_remove(&mut v, &mut mem, xa, n, true);   // (not the mount's own directory)
   }
   let i = ram_find(&mut v.ram, v.rix, v.rhi, v.xfer, n);
   if i >= NFILES || !ram_is_dir(&mut v.ram, i) {
@@ -2151,7 +2181,8 @@ fn vfs_child(v: &mut Vfs, d: u64, i: u64) -> u64
 
 /// Renames the file or directory named by the first n bytes of the
 /// transfer buffer to the next m bytes. Both names must be on the same
-/// file system, the new one free (or, if `over`, a file on the disk, which
+/// file system, the new one free (or, if `over`, a file on the disk, or
+/// anything of the same kind on an ext4 mount, which
 /// is replaced) and its directory existing, and a
 /// directory cannot move into itself. Descriptors stay open on the file.
 /// On the disk this is one sector write, so a power cut leaves either
@@ -2160,8 +2191,13 @@ fn vfs_rename(v: &mut Vfs, n: u64, m: u64, over: bool) -> bool
   requires vfs_ok(v) && n <= XBUF && m <= XBUF - n
   ensures vfs_ok(v)
 {
+  v.ex.why = 0;
   if n == 0 || m == 0 || n > FNAME_MAX || m > FNAME_MAX {
     return false;
+  }
+  let xt = ex_two(&mut v, n, m);
+  if xt.x.m < XM_N || xt.y.m < XM_N {
+    return xt.x.m == xt.y.m && ex_rename(&mut v, xt, n, m, over);
   }
   let src_disk = on_disk(v, n);
   let src_lo = lo_pfx(&mut v, n) != 0;
@@ -2337,6 +2373,9 @@ fn vfs_set_owner(v: &mut Vfs, f0: u64, uid: u64, gid: u64) -> bool
   if f < NFILES {
     return uid < 0x100000000 && gid < 0x100000000 && ram_set_owner(&mut v.ram, f, uid + gid * 0x100000000);
   }
+  if f >= EX0 && f < HFILES {
+    return ex_chattr(&mut v, f - EX0, XNONE, uid, gid, XNONE);
+  }
   if uid >= OWN_ID_MAX || gid >= OWN_ID_MAX {
     return false;
   }
@@ -2359,6 +2398,17 @@ fn vfs_set_meta(v: &mut Vfs, f0: u64, mode: u64, mtime: u64) -> bool
   ensures vfs_ok(v)
 {
   let f = vfs_target(&mut v, f0);
+  if f >= EX0 && f < HFILES {
+    let mut perm = XNONE;
+    if mode < 4096 {
+      perm = mode;
+    }
+    let mut t = XNONE;
+    if mtime != NO_FILE {
+      t = mtime;
+    }
+    return ex_chattr(&mut v, f - EX0, perm, XNONE, XNONE, t);
+  }
   let mut m = 65536;
   if mode < 4096 {
     let cur = vfs_meta(&mut v, f);
@@ -2452,6 +2502,7 @@ fn vfs_mknode(v: &mut Vfs, mem: &mut Mem, n: u64, mode: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem)
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   if mode >= 65536 || n > FNAME_MAX || !path_ok(v, n) || !parent_ok(&mut v, n) || vfs_lookup(&mut v, n) != NO_FILE || vfs_dir_lookup(&mut v, n) != NO_FILE {
     return false;
   }
@@ -2463,6 +2514,14 @@ fn vfs_mknode(v: &mut Vfs, mem: &mut Mem, n: u64, mode: u64) -> bool
     let ok = !v.lo_ro && dk_mknode(&mut v.lo, &mut v.pc, &mut mem, LO0, v.xfer, lp, n, mode, v.now);
     lo_settle(&mut v);
     return ok;
+  }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    let mut full = mode;
+    if mode < 4096 {
+      full = XT_REG + mode;
+    }
+    return ex_make(&mut v, &mut mem, xa, n, full, 0, 0, 0) != NO_FILE;
   }
   let i = vfs_ram_create(&mut v, n, false);
   if i >= NFILES {
@@ -2550,6 +2609,7 @@ fn vfs_mkdata_at(v: &mut Vfs, mem: &mut Mem, n: u64, m: u64, mode: u64) -> bool
   requires vfs_ok(v) && mem_ok(mem)
   ensures vfs_ok(v) && mem_ok(mem)
 {
+  v.ex.why = 0;
   if mode >= 65536 || n > FNAME_MAX || m == 0 || m > FNAME_MAX || !path_ok(v, n) || !parent_ok(&mut v, n) || vfs_lookup(&mut v, n) != NO_FILE {
     return false;
   }
@@ -2561,6 +2621,14 @@ fn vfs_mkdata_at(v: &mut Vfs, mem: &mut Mem, n: u64, m: u64, mode: u64) -> bool
     let ok = !v.lo_ro && dk_symlink(&mut v.lo, &mut v.pc, &mut mem, LO0, &mut v.xfer, lp, n, m, mode, v.now);
     lo_settle(&mut v);
     return ok;
+  }
+  let xa = ex_at(&mut v, n);
+  if xa.m < XM_N {
+    let mut dev = 0;
+    if m == 4 {
+      dev = cast[u64](load_le32(v.xfer, n));
+    }
+    return ex_make(&mut v, &mut mem, xa, n, mode, dev, n, m) != NO_FILE;
   }
   let i = vfs_ram_create(&mut v, n, false);
   if i >= NFILES {
@@ -2637,6 +2705,7 @@ fn vfs_link(v: &mut Vfs, n: u64, m: u64) -> u64
   requires vfs_ok(v) && n <= XBUF && m <= XBUF - n
   ensures vfs_ok(v)
 {
+  v.ex.why = 0;
   if n == 0 || m == 0 || n > FNAME_MAX || m > FNAME_MAX {
     return LINK_NONE;
   }
@@ -2648,6 +2717,23 @@ fn vfs_link(v: &mut Vfs, n: u64, m: u64) -> u64
   }
   if vfs_is_dir(&mut v, f) {
     return LINK_DIR;
+  }
+  let xt = ex_two(&mut v, n, m);
+  if xt.x.m < XM_N || xt.y.m < XM_N {
+    if xt.x.m != xt.y.m {
+      return LINK_XDEV;
+    }
+    if ex_link(&mut v, xt, n, m) {
+      return LINKED;
+    }
+    if v.ex.why != XE_NAME {
+      return LINK_FULL;                     // the caller asks v.ex.why
+    }
+    xfer_shift(&mut v.xfer, n, m);
+    if vfs_lookup(&mut v, m) != NO_FILE {
+      return LINK_EXISTS;
+    }
+    return LINK_NONE;
   }
   xfer_shift(&mut v.xfer, n, m);
   let new_disk = on_disk(v, m);
@@ -2710,11 +2796,16 @@ fn vfs_exchange(v: &mut Vfs, n: u64, m: u64) -> bool
   requires vfs_ok(v) && n <= XBUF && m <= XBUF - n
   ensures vfs_ok(v)
 {
+  v.ex.why = 0;
   if n == 0 || m == 0 || n > FNAME_MAX || m > FNAME_MAX {
     return false;
   }
   if on_disk(v, n) {
     return dk_exchange(&mut v.disk, v.xfer, DISK_PREFIX, n, m);
+  }
+  let xt = ex_two(&mut v, n, m);
+  if xt.x.m < XM_N || xt.y.m < XM_N {
+    return xt.x.m == xt.y.m && ex_swap(&mut v, xt, n, m);
   }
   let lp = lo_pfx(&mut v, n);
   if lp != 0 {

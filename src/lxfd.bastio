@@ -1721,9 +1721,9 @@ fn lx_open_node(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64, fh: u64
   let nfd = vfs_open(&mut k.fs, &mut k.mem, 0, FD_POOL, f, n);
   if nfd == NO_FD || nfd >= FD_POOL {
     if fresh && path_ok(k.fs, n) && parent_ok(&mut k.fs, n) {
-      return ENOSPC;                        // no free node for it
+      return fs_err(&mut k, ENOSPC);        // no free node for it
     }
-    return ENOENT;
+    return fs_err(&mut k, ENOENT);
   }
   let row = nfd;
   if fresh {

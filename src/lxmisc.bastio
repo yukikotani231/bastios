@@ -748,7 +748,7 @@ fn lx_ftruncate(k: &mut Kernel, pid: u64, fd: u64, size: u64) -> u64
     return EPERM;                           // F_SEAL_SHRINK or F_SEAL_GROW
   }
   if !vfs_truncate(&mut k.fs, &mut k.mem, d.x, size) {
-    return EINVAL;                          // not open for writing, too long, or the disk failed
+    return fs_err(&mut k, EINVAL);                          // not open for writing, too long, or the disk failed
   }
   bus_shrink(&mut k, row_file(k.fs, d.x));  // mappings of the cut-off part: SIGBUS
   return 0;
@@ -792,7 +792,7 @@ fn lx_truncate(k: &mut Kernel, pid: u64, path: u64, size: u64) -> u64
   let ok = vfs_truncate(&mut k.fs, &mut k.mem, row, size);
   vfs_close(&mut k.fs, &mut k.mem, row);
   if !ok {
-    return EINVAL;
+    return fs_err(&mut k, EINVAL);
   }
   bus_shrink(&mut k, vfs_lookup(&mut k.fs, n));
   return 0;
@@ -970,11 +970,12 @@ fn lx_meta_call(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64, r10: u
 }
 
 /// fsync, sync and the like: commits the batch of disk writes, and the
-/// caller waits for it (disk_hold).
+/// caller waits for it (disk_hold). The ext4 mounts write theirs at once.
 fn sync_files(k: &mut Kernel)
   requires kok(k)
   ensures kok(k)
 {
+  ex_sync(&mut k.fs);
   vfs_sync(&mut k.fs);
 }
 
@@ -1167,6 +1168,10 @@ fn lx_fd_misc(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64) -> u64
       r = EINVAL;                           // a pipe, socket or device has nothing to sync
     } else {
       sync_files(&mut k);                  // commits the batch of writes; the caller waits for it
+      let f = fd_handle(&mut k, pid, a);
+      if ex_broken(k.fs, f) {
+        r = EIO;
+      }
     }
   } else {
     // One file system's worth of sync is everything's: the descriptor only has to be open.

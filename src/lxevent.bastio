@@ -1257,7 +1257,7 @@ fn lx_mknod(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, mode: u64, dev: u64
     made = vfs_mknode(&mut k.fs, &mut k.mem, n, kind + mode % 512);
   }
   if !made {
-    return ENOENT;                          // no such directory, or no room
+    return fs_err(&mut k, ENOENT);                          // no such directory, or no room
   }
   // A slot left from a removed FIFO whose handle this one now has is not
   // this FIFO's: open ends keep their pipe, new opens get a new one.

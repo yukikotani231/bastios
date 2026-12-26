@@ -258,7 +258,7 @@ fn ext_mount(k: &mut Kernel, src: u64, i: u64, flags: u64) -> u64
       return ENXIO;
     }
   }
-  let r = ex_mount(&mut k.fs, &mut k.mem, kind, dev, base, size, i, src);
+  let r = ex_mount(&mut k.fs, &mut k.mem, kind, dev, base, size, i, src, flags & MS_RDONLY != 0);
   if r != EX_OK {
     return ext_errno(r);
   }
@@ -286,7 +286,39 @@ fn ext_errno(r: u64) -> u64 {
   if r == EX_BUSY {
     return EBUSY;
   }
+  if r == EX_READ {
+    return EROFS;                           // mount(8) then tries again with MS_RDONLY
+  }
   return EINVAL;
+}
+
+/// The -errno for a call of the file layer that failed: what an ext4 mount
+/// says was wrong (v.ex.why), or `e` if it was none of its business.
+fn fs_err(k: &mut Kernel, e: u64) -> u64
+  requires kok(k)
+  ensures kok(k)
+{
+  let w = k.fs.ex.why;
+  k.fs.ex.why = 0;
+  if w == XE_NOSPC {
+    return ENOSPC;
+  }
+  if w == XE_IO {
+    return EIO;
+  }
+  if w == XE_MANY {
+    return EMLINK;
+  }
+  if w == XE_FULLDIR {
+    return ENOTEMPTY;
+  }
+  if w == XE_BIG {
+    return EFBIG;
+  }
+  if w == EX_MEM {
+    return ENOMEM;
+  }
+  return e;
 }
 
 /// The loop device the source path at user address va names, or LO_NODEV
@@ -486,10 +518,11 @@ fn mount_at(k: &mut Kernel, pid: u64, t: u64, img: u64, eimg: u64, ldev: u64, n:
   }
   let i = mount_dir(&mut k, n);
   if i >= NFILES {
-    if t == FST_TMPFS && !remount && n != 0 && on_disk(k.fs, n) {
-      return ns_tmpfs(&mut k, pid, n, flags & MS_RDONLY != 0);   // over the disk: src/lxns.bastio
+    let kept = n != 0 && (on_disk(k.fs, n) || ext_path(&mut k, n));   // its directories are not in memory
+    if t == FST_TMPFS && !remount && kept {
+      return ns_tmpfs(&mut k, pid, n, flags & MS_RDONLY != 0);   // over the disk or an ext4 mount: src/lxns.bastio
     }
-    if t == FST_EXT4 && !remount && full && n != 0 && on_disk(k.fs, n) {
+    if t == FST_EXT4 && !remount && full && kept {
       return ns_ext(&mut k, pid, n, eimg, flags);   // the same, for an ext4 mount
     }
     return k.perr;
@@ -506,8 +539,14 @@ fn mount_at(k: &mut Kernel, pid: u64, t: u64, img: u64, eimg: u64, ldev: u64, n:
     if s >= MNT_N {
       return EINVAL;                        // not a mount
     }
-    if (vfs_mount_ext(k.fs, s) || vfs_mount_vfat(k.fs, s)) && flags & MS_RDONLY == 0 {
+    if vfs_mount_vfat(k.fs, s) && flags & MS_RDONLY == 0 {
       return EROFS;                         // these are only read
+    }
+    if vfs_mount_ext(k.fs, s) {
+      let r = ex_remount(&mut k.fs, &mut k.mem, i, flags & MS_RDONLY != 0);
+      if r != EX_OK {
+        return ext_errno(r);
+      }
     }
     let sz = get(k.sys, SYS_MNTSZ);
     if sz > 0 {

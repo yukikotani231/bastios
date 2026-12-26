@@ -237,8 +237,8 @@ fn xa_set(k: &mut Kernel, pid: u64, h: u64, nm: &Bytes, nl: u64, va: u64, vl: u6
   if sp == 0 {
     return EOPNOTSUPP_X;
   }
-  if h >= HFILES {
-    return EOPNOTSUPP_X;
+  if h >= EX0 {
+    return EOPNOTSUPP_X;                  // this table is lost at a reboot, and an ext4 file is not
   }
   if vl > 65536 {
     return E2BIG;                         // XATTR_SIZE_MAX

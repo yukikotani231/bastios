@@ -292,7 +292,9 @@ fn disk_wake(k: &mut Kernel) -> bool
   ensures kok(k)
 {
   let mut woke = false;
-  disk_pump(&mut k.fs.disk, k.ticks);
+  let now = k.ticks;
+  ex_tick(&mut k.fs, now);
+  disk_pump(&mut k.fs.disk, now);
   let mut sleeping = 0;
   let moved = k.fs.disk.q.moved;
   let done = k.fs.disk.q.done;

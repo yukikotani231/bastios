@@ -907,12 +907,19 @@ fn lock_line(k: &Kernel, obs: u64, i: u64, n: u64, o: &mut Bytes, at: u64) -> u6
   } else {
     a = put_n(&mut o, a, vpid_of(k, obs, who));
   }
-  a = put_s(&mut o, a, " 00:00:");
   let mut fh = 0;
   if file > 0 {
     fh = (file - 1) % HFILES;
   }
-  a = put_n(&mut o, a, INO_FILES + fh);
+  if fh >= EX0 {                            // as stat numbers it: EXT_DEV + the mount, and the inode
+    a = put_s(&mut o, a, " 00:");
+    a = put_h(&mut o, a, 32 + x4_mount_of(k.fs, fh - EX0));
+    a = put_s(&mut o, a, ":");
+    a = put_n(&mut o, a, x4_ino_of(k.fs, fh - EX0));
+  } else {
+    a = put_s(&mut o, a, " 00:00:");
+    a = put_n(&mut o, a, INO_FILES + fh);
+  }
   a = put_c(&mut o, a, 32);
   a = put_n(&mut o, a, get(k.locks, i * LK_W + 3));
   a = put_c(&mut o, a, 32);

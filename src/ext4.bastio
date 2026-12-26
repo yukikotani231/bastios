@@ -41,6 +41,27 @@ const XM_FLAGS: u64 = 6;              // the mount flags kept (MS_NOSUID, ..)
 const XM_SRC: u64 = 7;                // what /proc/mounts calls the device (ext_source, src/lxmount.bastio)
 const XM_BASE: u64 = 8;               // where in the image's file the file system starts (a loop device's offset)
 const XM_G: u64 = 16;
+// For writing (src/ext4j.bastio, src/ext4w.bastio); all 0 on a read-only mount.
+const XM_SEED: u64 = 28;              // what every checksum of the file system starts from
+const XM_JINO: u64 = 29;              // the journal's inode; 0: it has none
+const XM_JLEN: u64 = 30;              // blocks of the journal
+const XM_JFIRST: u64 = 31;            // the first one of its log
+const XM_JHEAD: u64 = 32;             // where the next transaction goes
+const XM_JSEQ: u64 = 33;              // and its number
+const XM_JFEAT: u64 = 34;             // the journal's incompatible features (XJ_*)
+const XM_JSEED: u64 = 35;             // what the journal's checksums start from
+const XM_NM: u64 = 36;                // slots in state XC_META
+const XM_ND: u64 = 37;                // slots in state XC_DATA
+const XM_ERR: u64 = 38;               // 1: a write failed or the file system is damaged: nothing more is written
+const XM_LIM: u64 = 39;               // slots a transaction may change
+const XM_LOOSE: u64 = 40;             // 1: data has been written home since the last flush
+const XM_FIRST: u64 = 41;             // the first block of group 0
+const XM_XISZ: u64 = 42;              // bytes a new inode has past the first 128
+const XM_INO1: u64 = 43;              // the first inode that is not reserved
+const XM_PEND: u64 = 44;              // blocks in the table of pending frees
+const XM_LOG: u64 = 45;               // where the journal's last transaction starts, + 1; 0: the log is empty
+
+const XM_SINCE: u64 = 46;            // the tick the running transaction was first seen at, + 1; 0: nothing is to be written
 
 const XD_FILE: u64 = 1;               // the device is a file, in memory or on the disk
 const XD_PART: u64 = 2;               // the device is a partition of the machine's disk
@@ -50,11 +71,15 @@ const XD_PART: u64 = 2;               // the device is a partition of the machin
 // the chains that find a slot by its key.
 const XC_MIN: u64 = 512;              // slots on a small machine (2 MiB)
 const XC_BIG: u64 = 4096;             // slots with memory to spare (16 MiB)
-const XC_W: u64 = 4;
+const XC_W: u64 = 5;
 const XC_KEY: u64 = 0;                // x4_key of the block held; 0: none
-const XC_STATE: u64 = 1;
+const XC_STATE: u64 = 1;              // XC_CLEAN, XC_DATA or XC_META
 const XC_STAMP: u64 = 2;              // `seq` when it was last asked for
 const XC_NEXT: u64 = 3;               // the next slot of its chain, + 1
+const XC_KIND: u64 = 4;               // what checksum the block has (XK_*, src/ext4j.bastio), once that is known
+const XC_CLEAN: u64 = 0;              // the device has the same
+const XC_DATA: u64 = 1;               // changed, and may be written home at any time
+const XC_META: u64 = 2;               // changed by the running transaction: written home only once that is in the journal
 const XC_HN: u64 = 4096;              // chain heads
 const XC_KEEP: u64 = 64;              // a slot asked for less than this many gets ago is not given away: a caller may use a slot until it has asked for this many others
 const XNONE: u64 = 18446744073709551615;
@@ -79,7 +104,7 @@ const X_BLK_MAX: u64 = 281474976710656;   // 2^48: no file system has more block
 const X_ROOT_INO: u64 = 2;
 const X_LINK_MAX: u64 = 4095;         // the longest symbolic link
 
-const XI_READ: u64 = 25538;           // the incompatible features it reads: filetype, extents, 64bit, mmp, flex_bg, csum_seed, largedir
+const XI_READ: u64 = 25542;           // the incompatible features it reads: filetype, recover (the journal is replayed first), extents, 64bit, mmp, flex_bg, csum_seed, largedir
 const XI_64BIT: u64 = 128;
 const XI_FILETYPE: u64 = 2;
 const XF_EXTENTS: u64 = 524288;       // inode flags: EXT4_EXTENTS_FL
@@ -116,19 +141,36 @@ struct ExtFs {
   dc: Buf,              // recently found names
   ld: u64,              // where x4_list stopped: the directory (x4_ikey),
   lp: u64,              // and an offset in it at which an entry starts
-  tmp: Bytes,           // what xd_read read
+  tmp: Bytes,           // what xd_read read, or xd_write is to write
+  nd: u64,              // slots of the cache that are not clean
+  pd: Buf,              // blocks the running transactions freed (XPD_*, src/ext4w.bastio): not used again before those are safe
+  pn: u64,              // rows of pd in use
+  ct: Buf,              // the table for CRC-32C; empty until the first writable mount
+  jb: Bytes,            // the journal descriptor being built or read
+  wd: u64,              // a directory (x4_ikey) whose blocks before wl have no room for a new entry
+  wl: u64,
+  pad: Bytes,           // 4 KiB of the disk being put together from smaller writes (xd_put_sectors, src/extfs.bastio),
+  padl: u64,            // their first sector / 8 + 1 (0: none), and
+  padm: u64,            // the mount that wrote to them last
+  why: u64,             // why the last operation that changes files failed (an XE_ or EX_ code): the file layer's own answers are only yes or no
 }
+const XPD_N: u64 = 512;                // rows of pd
+const XPD_W: u64 = 3;
+const XPD_LEN: u64 = 1536;
+const XCRC_N: u64 = 256;
 
 spec fn ex_ok(x: &ExtFs) -> bool {
   len(x.tab) == XM_LEN && x.cn <= XC_BIG && len(x.ck) == x.cn * XC_W && blen(x.cd) == x.cn * 4096
     && len(x.ch) == XC_HN && x.sn <= XR_N && len(x.sl) == x.sn * XR_W && len(x.sh) == x.sn && len(x.dc) == XN_LEN && blen(x.tmp) == 4096
+    && len(x.pd) == XPD_LEN && x.pn <= XPD_N && (len(x.ct) == 0 || len(x.ct) == XCRC_N) && blen(x.jb) == 4096 && blen(x.pad) == 4096
 }
 
 fn ex_new() -> ExtFs
   ensures ex_ok(result)
 {
   return ExtFs { tab: alloc(XM_LEN), on: 0, cn: 0, ck: alloc(0), ch: alloc(XC_HN), cd: balloc(0), hand: 0, seq: XC_KEEP, sn: 0, sl: alloc(0), sh: alloc(0),
-    sfree: 0, dc: alloc(XN_LEN), ld: 0, lp: 0, tmp: balloc(4096) };
+    sfree: 0, dc: alloc(XN_LEN), ld: 0, lp: 0, tmp: balloc(4096), nd: 0, pd: alloc(XPD_LEN),
+    pn: 0, ct: alloc(0), jb: balloc(4096), wd: 0, wl: 0, pad: balloc(4096), padl: 0, padm: 0, why: 0 };
 }
 
 fn ex_free(x: ExtFs) {
@@ -140,6 +182,10 @@ fn ex_free(x: ExtFs) {
   free(x.sh);
   free(x.dc);
   bfree(x.tmp);
+  free(x.pd);
+  free(x.ct);
+  bfree(x.jb);
+  bfree(x.pad);
 }
 
 fn xm_get(v: &Vfs, m: u64, f: u64) -> u64
@@ -153,7 +199,7 @@ fn xm_get(v: &Vfs, m: u64, f: u64) -> u64
 
 fn xm_set(v: &mut Vfs, m: u64, f: u64, x: u64)
   requires vfs_ok(v)
-  ensures vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
 {
   if m < XM_N && f < XM_W {
     v.ex.tab = set(v.ex.tab, m * XM_W + f, x);
@@ -201,7 +247,7 @@ fn xc_get(v: &Vfs, s: u64, f: u64) -> u64
 
 fn xc_set(v: &mut Vfs, s: u64, f: u64, x: u64)
   requires vfs_ok(v)
-  ensures vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
 {
   if s < v.ex.cn && f < XC_W {
     v.ex.ck = set(v.ex.ck, s * XC_W + f, x);
@@ -240,7 +286,62 @@ fn xc_find(v: &Vfs, k: u64) -> u64
   return XNONE;
 }
 
-/// Takes slot s out of the cache.
+/// Adds one to word f of mount m.
+fn xm_inc(v: &mut Vfs, m: u64, f: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let x = xm_get(v, m, f);
+  if x < X_BLK_MAX {
+    xm_set(&mut v, m, f, x + 1);
+  }
+}
+
+/// Takes one from it, down to 0.
+fn xm_dec(v: &mut Vfs, m: u64, f: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let x = xm_get(v, m, f);
+  if x > 0 {
+    xm_set(&mut v, m, f, x - 1);
+  }
+}
+
+/// Gives slot s the state st and keeps the counts of changed slots.
+fn xc_state(v: &mut Vfs, s: u64, st: u64)
+  requires vfs_ok(v)
+  ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
+{
+  let was = xc_get(v, s, XC_STATE);
+  let k = xc_get(v, s, XC_KEY) / X_BLK_MAX;
+  if s >= v.ex.cn || was == st || k == 0 {
+    return;
+  }
+  if was != XC_CLEAN {
+    if v.ex.nd > 0 {
+      v.ex.nd = v.ex.nd - 1;
+    }
+    if was == XC_META {
+      xm_dec(&mut v, k - 1, XM_NM);
+    } else {
+      xm_dec(&mut v, k - 1, XM_ND);
+    }
+  }
+  if st != XC_CLEAN {
+    if v.ex.nd < XC_BIG {
+      v.ex.nd = v.ex.nd + 1;
+    }
+    if st == XC_META {
+      xm_inc(&mut v, k - 1, XM_NM);
+    } else {
+      xm_inc(&mut v, k - 1, XM_ND);
+    }
+  }
+  xc_set(&mut v, s, XC_STATE, st);
+}
+
+/// Takes slot s out of the cache. What was changed in it is lost.
 fn xc_drop(v: &mut Vfs, s: u64)
   requires vfs_ok(v)
   ensures vfs_ok(v) && v.ex.cn == old(v.ex.cn)
@@ -249,6 +350,7 @@ fn xc_drop(v: &mut Vfs, s: u64)
   if k == 0 || s >= v.ex.cn {
     return;
   }
+  xc_state(&mut v, s, XC_CLEAN);
   let h = x4_hash(k);
   let nx = xc_get(v, s, XC_NEXT);
   let mut p = get(v.ex.ch, h);
@@ -270,8 +372,8 @@ fn xc_drop(v: &mut Vfs, s: u64)
     }
   }
   xc_set(&mut v, s, XC_KEY, 0);
-  xc_set(&mut v, s, XC_STATE, 0);
   xc_set(&mut v, s, XC_NEXT, 0);
+  xc_set(&mut v, s, XC_KIND, 0);
 }
 
 /// A slot to put another block in: a free one, or one not asked for
@@ -297,7 +399,7 @@ fn xc_victim(v: &mut Vfs) -> u64
       v.ex.hand = h + 1;
       return h;
     }
-    if xc_get(v, h, XC_STATE) == 0 && st <= v.ex.seq {
+    if xc_get(v, h, XC_STATE) == XC_CLEAN && st <= v.ex.seq {
       let age = v.ex.seq - st;
       if age >= n / 2 {
         v.ex.hand = h + 1;
@@ -326,7 +428,8 @@ fn xc_put(v: &mut Vfs, s: u64, m: u64, b: u64)
   let k = x4_key(m, b);
   let h = x4_hash(k);
   xc_set(&mut v, s, XC_KEY, k);
-  xc_set(&mut v, s, XC_STATE, 0);
+  xc_set(&mut v, s, XC_STATE, XC_CLEAN);
+  xc_set(&mut v, s, XC_KIND, 0);
   xc_set(&mut v, s, XC_STAMP, v.ex.seq);
   xc_set(&mut v, s, XC_NEXT, get(v.ex.ch, h));
   if s < v.ex.cn {
@@ -660,9 +763,13 @@ fn x4_ino_at(v: &Vfs, g: Ext, l: Loc) -> Ino
       nsec = 0;
     }
   }
-  let mut sec = x32(v, s, at + 16);
-  if sec >= 0x80000000 && epoch == 0 {
-    sec = 0;                             // before 1970
+  let mut sec = x32(v, s, at + 16);        // signed: the upper half of its range is before what the epoch bits say
+  if sec >= 0x80000000 {
+    if epoch == 0 {
+      sec = 0;                             // before 1970
+    } else {
+      epoch = epoch - 1;
+    }
   }
   let mode = x16(v, s, at);
   let mut size = x32(v, s, at + 4);
@@ -1162,6 +1269,20 @@ fn x4_dev(v: &mut Vfs, g: Ext, ino: u64) -> u64
   return x32(v, l.s, l.at + 44);
 }
 
+/// Is inode `ino`, a symbolic link, a short one, whose target is in the
+/// inode? Then it has no blocks, but for one of extended attributes.
+fn x4_fast(v: &mut Vfs, g: Ext, ino: u64) -> bool
+  requires vfs_ok(v) && ext_ok(g)
+  ensures vfs_ok(v)
+{
+  let l = x4_iloc(&mut v, g, ino);
+  if g.err != 0 || !l.ok {
+    return false;
+  }
+  let n = x32(v, l.s, l.at + 28);
+  return x32(v, l.s, l.at + 4) < 60 && (n == 0 || (x32(v, l.s, l.at + 104) != 0 && n <= g.bs / 512));
+}
+
 /// Copies up to n bytes of inode `ino` from offset off to the start of the
 /// transfer buffer: a file's, a symbolic link's target, or a device node's
 /// number (4 bytes). Returns the count, short at the end of the file, or
@@ -1187,12 +1308,12 @@ fn x4_read(v: &mut Vfs, g: Ext, ino: u64, off: u64, n: u64) -> u64
     return 0;
   }
   let want = smaller(n, i.size - off);
-  if t == XT_LNK && i.size < 60 && i.blocks == 0 {
+  if t == XT_LNK && x4_fast(&mut v, g, ino) {
     // A short link's target is in the inode, where the block map would be.
     let l = x4_iloc(&mut v, g, ino);
     let mut k = 0;
     while k < want
-      invariant k <= want && want <= 4096 && vfs_ok(v) && off < 60 && (l.ok ==> l.at <= 4096)
+      invariant k <= want && want <= 4096 && vfs_ok(v) && off < X_BLK_MAX && (l.ok ==> l.at <= 4096)
     {
       let c = x8(v, l.s, smaller(l.at, 4096) + 40 + off + k);
       bset(&mut v.xfer, k, cast[u8](c));
@@ -1466,6 +1587,13 @@ fn x4_open(v: &mut Vfs, m: u64, kind: u64, dev: u64, size: u64) -> u64
   xm_set(&mut v, m, XM_DEV, dev);
   xm_set(&mut v, m, XM_SIZE, size);
   xm_set(&mut v, m, XM_OPEN, 0);
+  let mut f = XM_G;
+  while f < XM_W
+    invariant f <= XM_W && vfs_ok(v)
+  {
+    xm_set(&mut v, m, f, 0);
+    f = f + 1;
+  }
   let e = x4_super(&mut v, m);
   if e.err != 0 {
     xm_set(&mut v, m, XM_KIND, 0);
@@ -1507,6 +1635,7 @@ fn x4_forget(v: &mut Vfs, m: u64)
     c = c + 1;
   }
   v.ex.ld = 0;
+  v.ex.wd = 0;
 }
 
 /// m + 1, for a mount number.
