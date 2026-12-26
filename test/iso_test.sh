@@ -2810,6 +2810,18 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             good = emptypx != winpx and backpx == winpx
             print(("ok  " if good else "FAIL"), f"({name}) Ctrl-Alt-2 shows another desktop and Ctrl-Alt-1 brings the windows back ({winpx}, {emptypx}, {backpx})")
             fails += not good
+            # Ctrl-Alt-End opens the power dialog; Escape closes it again.
+            monitor("sendkey ctrl-alt-end")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            dlg = screen_text_at(px, w, (w - 408) // 2 + 124, (h - 96) // 2 + 14, 20, 1)[0]
+            monitor("sendkey esc")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            gone = screen_text_at(px, w, (w - 408) // 2 + 124, (h - 96) // 2 + 14, 20, 1)[0]
+            good = dlg == "Power off or restart" and gone != dlg
+            print(("ok  " if good else "FAIL"), f"({name}) Ctrl-Alt-End opens the power dialog and Escape closes it ({dlg!r}, {gone!r})")
+            fails += not good
             monitor("sendkey ctrl-alt-shift-2")
             time.sleep(1.0)
             w, h, px = screendump()
@@ -2830,6 +2842,35 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
         mark = len(out)
         q.stdin.write(b"\r"); q.stdin.flush()
         until(b"# ", mark)
+        # /etc/bwm.autolock (seconds without input) locks the screen by itself; Enter unlocks (root has no password in this image).
+        mark = len(out)
+        q.stdin.write(b"printf 4 > /etc/bwm.autolock; bwm -n -c bterm\r"); q.stdin.flush()
+        good = until(b"bterm: window", mark)
+        if good:
+            def lock_word2():
+                w, h, px = screendump()
+                return screen_text_at(px, w, (w - 280) // 2 + (280 - 48) // 2, (h - 110) // 2 + 30, 6, 1)[0].strip()
+            end = time.time() + 20
+            word = lock_word2()
+            while word != "Locked" and time.time() < end:
+                time.sleep(0.5)
+                word = lock_word2()
+            good = word == "Locked"
+            print(("ok  " if good else "FAIL"), f"({name}) the screen locks by itself after /etc/bwm.autolock seconds without input ({word!r})")
+            fails += not good
+            monitor("sendkey ret")
+            time.sleep(1.0)
+        else:
+            print("FAIL", f"({name}) the autolock test could not start bwm")
+            fails += 1
+        monitor("sendkey ctrl-q")
+        until(b"bwm: bye", mark)
+        time.sleep(0.5)
+        mark = len(out)
+        q.stdin.write(b"\r"); q.stdin.flush()
+        until(b"# ", mark)
+        q.stdin.write(b"rm -f /etc/bwm.autolock\r"); q.stdin.flush()
+        time.sleep(0.5)
         # bwm -m asks the display for a smaller mode; the boot mode is back when bwm ends.
         mark = len(out)
         q.stdin.write(b"bwm -n -m 800x600\r"); q.stdin.flush()
@@ -3898,8 +3939,20 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
         print(("ok  " if good else "FAIL"), f"({name}) {line!r}")
         fails += not good
     if ok:
-        q.stdin.write(b"halt\r"); q.stdin.flush()
-        until(b"pages free at power off", 0)
+        got = False
+        if not diag and not usb and not nvme and not stick:
+            # The power dialog of bwm powers the machine off: P chooses Power off.
+            q.stdin.write(b"bwm -n\r"); q.stdin.flush()
+            time.sleep(4)
+            monitor("sendkey ctrl-alt-end")
+            time.sleep(1.0)
+            monitor("sendkey p")
+            got = until(b"pages free at power off", 0)
+            print(("ok  " if got else "FAIL"), f"({name}) P in the power dialog of bwm powers the machine off")
+            fails += not got
+        if not got:
+            q.stdin.write(b"halt\r"); q.stdin.flush()
+            until(b"pages free at power off", 0)
         booted = re.search(rb"BastiOS 0.2: (\d+) pages of memory", out)
         off = re.search(rb"BastiOS: (\d+) pages free at power off", out)
         good = booted and off and booted.group(1) == off.group(1) and int(booted.group(1)) > 10000
