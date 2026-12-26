@@ -89,14 +89,16 @@ int main(void) {
         else pass();
     }
     if (begin("another process with thousands of mappings reads back whole in 64 KiB and 4096 byte pieces")) {
-        int p[2]; pipe(p);
+        /* Two pipes: with one, the child could read back its own "r"
+         * before the parent did, and both then waited for good. */
+        int p[2], q[2]; pipe(p); pipe(q);
         pid_t c = fork();
         if (c == 0) {
             char *m = mmap(NULL, 6000 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             for (size_t i = 0; i < 6000; i += 2) mprotect(m + i * page, page, PROT_READ | PROT_WRITE);
             int ef = open("/proc/self/exe", O_RDONLY);
             for (int i = 0; i < 1500; i++) mmap(NULL, page, i % 2 ? PROT_READ : PROT_READ | PROT_WRITE, MAP_PRIVATE, ef, (i % 7) * page);
-            char x; write(p[1], "r", 1); read(p[0], &x, 1); _exit(0);
+            char x; write(p[1], "r", 1); read(q[0], &x, 1); _exit(0);
         }
         char r; read(p[0], &r, 1);
         char path[64]; snprintf(path, sizeof path, "/proc/%d/maps", c);
@@ -107,7 +109,7 @@ int main(void) {
         if (!same) fail("the pieces differ: %zu and %zu bytes", na, nb);
         else if (bl) fail("bad line [%s] (%zu bytes)", bl, nb);
         else pass();
-        write(p[1], "x", 1); int st; waitpid(c, &st, 0);
+        write(q[1], "x", 1); int st; waitpid(c, &st, 0);
     }
     return done();
 }
