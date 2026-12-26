@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 permissions:
   contents: read
 # A pull request run is replaced by the next push to the same branch. A run on
@@ -23,10 +24,36 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
       kernel: ${{ steps.diff.outputs.kernel }}
+      compat: ${{ steps.diff.outputs.compat }}
+      full: ${{ steps.scope.outputs.full }}
+      test_parts: ${{ steps.scope.outputs.test_parts }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # How much of the suite this run is for. main and the branch the kernel
+      # changes are combined on (claude/batch-integration) get all of it, and
+      # a pull request can ask for it with the label full-ci or [full ci] in
+      # its title or in its last commit message. Any other pull request gets
+      # the short set: the build with its proofs and the boot tests (test
+      # x86-64), and the compat jobs when it touches test/compat, the
+      # Makefile or the workflow.
+      - id: scope
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
+          HEAD_REF: ${{ github.head_ref }}
+          LAST: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          full=false
+          if [ "$GITHUB_EVENT_NAME" = push ] || [ "$HEAD_REF" = claude/batch-integration ]; then full=true; fi
+          case " $LABELS " in *" full-ci "*) full=true ;; esac
+          case "$TITLE" in *"[full ci]"*) full=true ;; esac
+          if git log -1 --format=%B "$LAST" 2>/dev/null | grep -qF '[full ci]'; then full=true; fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          all='[{"part":"x86-64","lanes":"a b","cache":"x86-64"},{"part":"x86-64 c","lanes":"c","cache":"x86-64"},{"part":"x86-64 e","lanes":"e","cache":"x86-64"},{"part":"x86-64 f","lanes":"f","cache":"x86-64"},{"part":"x86-64 g","lanes":"g","cache":"x86-64"},{"part":"x86-64 h","lanes":"h","cache":"x86-64"},{"part":"aarch64","lanes":"d","cache":"aarch64"}]'
+          short='[{"part":"x86-64","lanes":"a b","cache":"x86-64"}]'
+          if [ "$full" = true ]; then echo "test_parts=$all" >> "$GITHUB_OUTPUT"; else echo "test_parts=$short" >> "$GITHUB_OUTPUT"; fi
       - id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -39,7 +66,7 @@ jobs:
           # merged before it. A pull request with no usable base (a forced
           # push) runs everything too.
           if [ "$GITHUB_EVENT_NAME" = push ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            echo "code=true" >> "$GITHUB_OUTPUT"; echo "kernel=true" >> "$GITHUB_OUTPUT"; exit 0
+            echo "code=true" >> "$GITHUB_OUTPUT"; echo "kernel=true" >> "$GITHUB_OUTPUT"; echo "compat=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           files=$(git diff --name-only "$BASE" "$HEAD")
           echo "$files"
@@ -52,6 +79,7 @@ jobs:
           # change to those alone starts only the compat jobs.
           other=$guides$(echo "$code" | grep -vE '^test/compat/([a-z0-9_]+\.txt|[a-z0-9_]+disk\.py)$' | grep -vE '^$' || true)
           if echo "$code" | grep -qx 'test/compat/alpinedisk.py'; then other="$other alpinedisk"; fi
+          if echo "$files" | grep -qE '^(test/compat/|Makefile$|\.github/)'; then echo "compat=true" >> "$GITHUB_OUTPUT"; else echo "compat=false" >> "$GITHUB_OUTPUT"; fi
           if [ -n "$other" ]; then echo "kernel=true" >> "$GITHUB_OUTPUT"; else echo "kernel=false" >> "$GITHUB_OUTPUT"; fi
   # test/all.sh in seven parts that run on runners of their own (LANES, see
   # test/all.sh): the x86-64 boots in six, the shell and network tests
@@ -68,28 +96,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - part: x86-64
-            lanes: a b
-            cache: x86-64
-          - part: x86-64 c
-            lanes: c
-            cache: x86-64
-          - part: x86-64 e
-            lanes: e
-            cache: x86-64
-          - part: x86-64 f
-            lanes: f
-            cache: x86-64
-          - part: x86-64 g
-            lanes: g
-            cache: x86-64
-          - part: x86-64 h
-            lanes: h
-            cache: x86-64
-          - part: aarch64
-            lanes: d
-            cache: aarch64
+        include: ${{ fromJSON(needs.changes.outputs.test_parts) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -158,7 +165,7 @@ jobs:
   native:
     name: native (${{ matrix.part }})
     needs: changes
-    if: needs.changes.outputs.kernel == 'true'
+    if: needs.changes.outputs.kernel == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -207,7 +214,7 @@ jobs:
   # job or tools/ci-kvm.sh; for any other pull request it only says so.
   bench-kvm:
     needs: changes
-    if: needs.changes.outputs.kernel == 'true'
+    if: needs.changes.outputs.kernel == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -313,7 +320,7 @@ jobs:
   # this shows what they add up to for the work people run. It only reports.
   workloads-kvm:
     needs: changes
-    if: needs.changes.outputs.kernel == 'true'
+    if: needs.changes.outputs.kernel == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     continue-on-error: true
@@ -404,7 +411,7 @@ jobs:
   # workflow.
   pcid-kvm:
     needs: changes
-    if: needs.changes.outputs.kernel == 'true'
+    if: needs.changes.outputs.kernel == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     continue-on-error: true
@@ -469,7 +476,7 @@ jobs:
   # DHCP, TCP and IPv6 through the ENA queues.
   ena:
     needs: changes
-    if: needs.changes.outputs.kernel == 'true'
+    if: needs.changes.outputs.kernel == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -543,7 +550,7 @@ jobs:
   compat:
     name: compat (${{ matrix.part }})
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && (needs.changes.outputs.full == 'true' || needs.changes.outputs.compat == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
@@ -752,7 +759,7 @@ jobs:
   compat-aarch64:
     name: compat-aarch64 (${{ matrix.part }})
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && (needs.changes.outputs.full == 'true' || needs.changes.outputs.compat == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
@@ -883,7 +890,7 @@ jobs:
   compat-ltp:
     name: compat-ltp (${{ matrix.shard }})
     needs: changes
-    if: needs.changes.outputs.kernel == 'true'
+    if: needs.changes.outputs.kernel == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
