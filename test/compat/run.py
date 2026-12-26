@@ -909,6 +909,11 @@ def main():
     debian = load_applets(os.path.join(HERE, "debian.txt"))
     alsa = load_applets(os.path.join(HERE, "alsa.txt"))
     server = load_applets(os.path.join(HERE, "server.txt"))
+    if args.arch == "aarch64":
+        # Redis on arm64 refuses to start if /proc/self/smaps shows no
+        # Shared_Dirty page after a fork (a check for an old kernel bug that
+        # BastiOS, which reports no shared pages, would fail).
+        server = [(n, c.replace("/usr/bin/redis-server --port", "/usr/bin/redis-server --ignore-warnings ARM64-COW-BUG --port"), x) for n, c, x in server]
     db = load_applets(os.path.join(HERE, "db.txt"))
     node = load_applets(os.path.join(HERE, "node.txt"))
     go = load_applets(os.path.join(HERE, "go.txt"))
@@ -1148,12 +1153,12 @@ def main():
         disk = os.path.join(args.out, "alsa-run.img")
         disk_copy(args.alsa_disk, disk)
         lanes.append(("alsa", disk, [("alsa", "Sound (alsa-utils)", applets_lane(alsa, 120))]))
-    if args.server_disk and lane_chosen("server") and args.arch == "x86_64":
+    if args.server_disk and lane_chosen("server"):
         # Ubuntu's Redis, memcached and nginx (glibc), reached over loopback.
         disk = os.path.join(args.out, "server-run.img")
         disk_copy(args.server_disk, disk)
         lanes.append(("server", disk, [("server", "Servers (Redis, memcached, nginx)", applets_lane(server, 300))]))
-    if args.db_disk and lane_chosen("db") and args.arch == "x86_64":
+    if args.db_disk and lane_chosen("db"):
         disk = os.path.join(args.out, "db-run.img")
         disk_copy(args.db_disk, disk)
         lanes.append(("db", disk, [("db", "Databases (MariaDB)", applets_lane(db, 300))], "1G"))
