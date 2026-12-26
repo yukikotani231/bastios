@@ -460,6 +460,7 @@ fn finish(s: &mut Sys, cpu: &mut Cpu, mmu: &Mmu, p: u64, fpu: Frame, v: u64) -> 
     }
     ino_before(&mut s.k, p);                // src/lxinotify.bastio
     let nr = pget(s.k.procs, p, F_REGS + R_LXNR);
+    pc_balance(&mut s.k);                 // src/lxmem.bastio
     let what = linux_syscall(&mut s.con, &mut s.k, mmu, p);
     ino_after(&mut s.k, p);
     set_clock(&mut s, cpu);
@@ -990,6 +991,7 @@ fn main(con: &mut Serial, pool: &mut Pool, win: &mut MmioSpace, mmu: &mut Mmu, c
   vec_free(s.k.spaces);
   vec_free(s.k.fpus);
   free(s.k.mem.bm);
+  free(s.k.mem.room);
   free(s.k.procs);
   queue_free(s.k.q);
   free(s.k.line);
