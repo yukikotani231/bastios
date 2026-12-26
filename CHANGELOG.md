@@ -15,6 +15,7 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- An edge-triggered epoll entry on a UDP, raw, netlink or connected unix socket is reported once per edge (something arrived, or for a unix socket the peer read, wrote or closed), not on every `epoll_wait` because the socket can be written to. Go's runtime watches every descriptor for both directions this way, so an idle Go program with such a socket (`tailscaled`) kept a processor busy (`test/compat/progs/t_etsock.c`).
 - `pread64` on a `/proc` file reads its text from the offset and keeps the descriptor's position (it was `EBADF`; `maps` and `smaps`, read from a cursor, still are). The .NET runtime reads `/proc/PID/stat` this way, and `dotnet` stopped in `Process.StartTime`.
 - bterm: clipboard history. The four selections before the current one are kept in `/tmp/bwm.clip.1` to `.4`, and Alt-Shift-1 to Alt-Shift-4 paste them.
 - bwm: Keep on top in the window menu keeps a window above the others, however they are raised.
