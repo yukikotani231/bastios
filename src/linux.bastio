@@ -325,9 +325,6 @@ fn lx_read_call(con: &mut Con, k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64,
   ensures kok(k) && con_ok(con)
 {
   let early = rw_early(&mut k, pid, n, a, b, c);
-  if early == SK_WAIT {
-    return sock_retry(&mut k, pid, n);      // a TUN device with no packet: sleep until one goes out
-  }
   if early != NO_RESULT {
     ret(&mut k.procs, pid, early);
     return KEEP;
@@ -1174,7 +1171,6 @@ const SIOCGIFNAME: u64 = 0x8910;
 const SIOCSIFNAME: u64 = 0x8923;
 const SIOCGIFINDEX: u64 = 0x8933;
 const SIOCGIFMTU: u64 = 0x8921;
-const SIOCSIFMTU: u64 = 0x8922;
 const SIOCGIFTXQLEN: u64 = 0x8942;
 const SIOCETHTOOL: u64 = 0x8946;
 const IFREQ_SIZE: u64 = 40;
@@ -1371,9 +1367,6 @@ fn lx_ioctl(k: &mut Kernel, pid: u64, fd: u64, req: u64, arg: u64) -> u64
   if d.kind == K_DEV && d.x == DEV_KEYEV {
     return keyev_ioctl(&mut k, pid, req % 0x100000000, arg);   // src/lxkeyev.bastio
   }
-  if d.kind == K_DEV && d.x == DEV_TUN {
-    return tun_ioctl(&mut k, pid, fd, req % 0x100000000, arg);   // src/lxtun.bastio
-  }
   if d.kind == K_DEV && d.x == DEV_RTC {
     return rtc_ioctl(&mut k, pid, req % 0x100000000, arg);     // src/lxrtc.bastio
   }
@@ -1381,7 +1374,7 @@ fn lx_ioctl(k: &mut Kernel, pid: u64, fd: u64, req: u64, arg: u64) -> u64
     return ser_ioctl(&mut k, pid, req % 0x100000000, arg);   // src/lxserial.bastio
   }
   if d.kind == K_SOCK && (req == SIOCATMARK || req == SIOCGIFNAME || (req >= SIOCGIFCONF && req <= SIOCGIFADDR) || req == SIOCSIFNAME || req == SIOCGIFINDEX
-    || req == SIOCGIFMTU || req == SIOCSIFMTU || req == SIOCGIFTXQLEN || req == SIOCGIFBRDADDR || req == SIOCGIFNETMASK || req == SIOCGIFHWADDR) {
+    || req == SIOCGIFMTU || req == SIOCGIFTXQLEN || req == SIOCGIFBRDADDR || req == SIOCGIFNETMASK || req == SIOCGIFHWADDR) {
     return sock_ioctl(&mut k, pid, fd, req, arg);
   }
   if d.kind == K_SOCK && req == SIOCETHTOOL {
@@ -1507,7 +1500,7 @@ fn lx_ioctl(k: &mut Kernel, pid: u64, fd: u64, req: u64, arg: u64) -> u64
 /// never kept), and the interfaces of the caller's network namespace
 /// (src/netns.bastio): SIOCGIFCONF lists those with an address,
 /// SIOCGIFFLAGS, SIOCGIFINDEX, SIOCGIFADDR and SIOCGIFNAME read one, and
-/// SIOCSIFFLAGS (up or down), SIOCSIFNAME and SIOCSIFMTU change one.
+/// SIOCSIFFLAGS (up or down) and SIOCSIFNAME change one.
 fn sock_ioctl(k: &mut Kernel, pid: u64, fd: u64, req: u64, arg: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
@@ -1536,16 +1529,9 @@ fn sock_ioctl(k: &mut Kernel, pid: u64, fd: u64, req: u64, arg: u64) -> u64
   if i >= IFN {
     return 18446744073709551597;            // ENODEV (src/lxmore.bastio comes later)
   }
-  if req == SIOCSIFFLAGS || req == SIOCSIFNAME || req == SIOCSIFMTU {
+  if req == SIOCSIFFLAGS || req == SIOCSIFNAME {
     if !net_admin(k, pid) {
       return EPERM;
-    }
-    if req == SIOCSIFMTU {
-      let e = nic_if_set_mtu(&mut k.nic, i, get_u64(k.fs.xfer, 16) % 4294967296);
-      if e != 0 && e < 4096 {
-        return 18446744073709551615 - (e - 1);   // -e
-      }
-      return 0;
     }
     if req == SIOCSIFNAME {
       let e = nic_if_rename(&mut k.nic, ns, i, name_w(k.fs.xfer, 16, 16, 0), name_w(k.fs.xfer, 16, 16, 1));
@@ -1595,9 +1581,6 @@ fn sock_ioctl(k: &mut Kernel, pid: u64, fd: u64, req: u64, arg: u64) -> u64
     if nic_if_flags(k.nic, i) / IFF_LOOPBACK % 2 == 1 {
       bset(&mut k.fs.xfer, 16, 4);          // ARPHRD_LOOPBACK, 772
       bset(&mut k.fs.xfer, 17, 3);
-    } else if nic_if_flags(k.nic, i) / IFF_NOARP % 2 == 1 {
-      bset(&mut k.fs.xfer, 16, 254);        // ARPHRD_NONE, 65534
-      bset(&mut k.fs.xfer, 17, 255);
     } else {
       bset(&mut k.fs.xfer, 16, 1);          // ARPHRD_ETHER
     }
@@ -2200,9 +2183,6 @@ fn lx_write_fd(con: &mut Con, k: &mut Kernel, pid: u64, fd: u64, va: u64, n0: u6
   if d.kind == K_DEV && is_pty_dev(d.x) {
     return pty_write(&mut k, pid, d.x, va, n);   // src/lxpty.bastio
   }
-  if d.kind == K_DEV && d.x == DEV_TUN {
-    return tun_write(&mut k, pid, fd, va, n, false);   // src/lxtun.bastio
-  }
   if d.kind == K_DEV && d.x == DEV_DSP {
     return dsp_write(&mut k, pid, va, n);   // src/lxsnd.bastio
   }
@@ -2333,20 +2313,10 @@ fn rw_early(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64) -> u64
   if (n == LX_READ || n == LX_READV) && d.kind == K_DIR {
     return EISDIR;
   }
-  let tun = d.kind == K_DEV && d.x == DEV_TUN;
-  if tun && n == LX_READ {
-    return tun_read(&mut k, pid, a, b, c, false);   // src/lxtun.bastio
-  }
   if n == LX_READV || n == LX_WRITEV {
     let bad = iov_check(&mut k, pid, b, c);
     if bad != 0 || c == 0 {
       return bad;
-    }
-    if tun && n == LX_READV {
-      return tun_read(&mut k, pid, a, b, c, true);
-    }
-    if tun {
-      return tun_write(&mut k, pid, a, b, c, true);   // the buffers are one packet
     }
   }
   if n == LX_WRITE && c == 0 && d.kind == K_FILE {
@@ -2902,11 +2872,9 @@ fn lx_lseek(k: &mut Kernel, pid: u64, fd: u64, off: u64, whence: u64) -> u64
   if d.kind == K_DEV && is_sd(d.x) {
     return sd_seek(&mut k, pid, fd, d.x, off, whence);   // src/lxsd.bastio
   }
-  // A generated /proc file is read again from the start after a seek to 0
-  // (monitors keep /proc/stat or /proc/net/tcp open and do that), and in
-  // pieces after other seeks. maps and smaps are read from a cursor, not a
-  // byte offset (is_maps_file), so only the seek to the start means something.
-  if d.kind == K_DEV && d.x >= PROC_DEV && (!is_maps_file(d.x) || (off == 0 && whence == 0)) {
+  // Only /proc/PID/auxv and mem seek (a debugger reads them in pieces); programs that
+  // seek in the other /proc files have always been told 0 and left at the start.
+  if d.kind == K_DEV && ((d.x >= PROC_DEV + 16 && (d.x - PROC_DEV) % 16 == 2) || is_mem_file(d.x)) {   // PF_AUXV, PF_MEM
     return proc_seek(&mut k, pid, fd, off, whence);   // src/lxprocfs.bastio
   }
   if d.kind == K_DEV && d.x == DEV_FB {

@@ -352,7 +352,7 @@ fn tcp_fast_rexmit(n: &mut Net, t: u64)
 /// frames, or the loopback buffer's if `ip` is an address of this machine.
 fn mss_for(n: &Net, ip: u64) -> u64
   requires net_ok(n)
-  ensures 28 <= result && result <= TCP_MSS_LO
+  ensures result == TCP_MSS || result == TCP_MSS_LO || result == TCP_MSS_V6 || result == TCP_MSS_WG
 {
   if is_local(n, ip) {
     return TCP_MSS_LO;
@@ -360,9 +360,6 @@ fn mss_for(n: &Net, ip: u64) -> u64
   let o = route_if(n, ip);
   if o < IFN && iw(n, o, IF_KIND) == IFK_WG {
     return TCP_MSS_WG;
-  }
-  if o < IFN && iw(n, o, IF_KIND) == IFK_TUN {
-    return if_tun_mtu(n, o) - 40;
   }
   if is_v6tok(ip) {
     return TCP_MSS_V6;

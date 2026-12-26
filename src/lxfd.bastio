@@ -592,12 +592,6 @@ fn can_block(kind: u64) -> bool {
     || kind == OF_SOCK || kind == OF_TCP || kind == OF_UNIX || kind == OF_PIDFD || kind == OF_INOTIFY || kind == OF_NETLINK || kind == OF_SECCOMP;
 }
 
-/// Whether reads (or writes) of device d can wait, so that its descriptions
-/// keep O_NONBLOCK in the low bit of word 3.
-fn dev_blocks(d: u64) -> bool {
-  return d == DEV_RTC || d == DEV_PCM || d == DEV_PCMC || d == DEV_TIMER || d == DEV_DSP || d == DEV_TUN;
-}
-
 /// Whether the pool has a file layer row free: an open file holds one.
 fn row_free(k: &Kernel, pid: u64) -> bool
   requires kok(k) && pid < NPROC
@@ -706,8 +700,6 @@ fn unref_one(k: &mut Kernel, v: u64) -> u64
     ll_closed(&mut k, x);                   // src/lxlandlock.bastio
   } else if kind == OF_SECCOMP && x < SC_N {
     sc_listener_closed(&mut k, x);          // src/lxseccomp.bastio
-  } else if kind == OF_DEV && x == DEV_TUN {
-    tun_closed(&mut k, w);                  // src/lxtun.bastio
   } else if kind == OF_DEV && x == DEV_FB {
     fb_closed(&mut k);                      // src/lxfb.bastio: the console is drawn again after the last one
   } else if kind == OF_BPF && x < DVP_N {
@@ -1578,7 +1570,7 @@ fn lx_open_dev(k: &mut Kernel, pid: u64, dev: u64, flags: u64) -> u64
   if hv >= OFD_N {
     return ENFILE;
   }
-  if dev_blocks(dev) {
+  if dev == DEV_RTC || dev == DEV_PCM || dev == DEV_PCMC || dev == DEV_TIMER || dev == DEV_DSP {
     of_set(&mut k.ofd, hv, 3, flags / LO_NONBLOCK % 2);   // O_NONBLOCK, for rtc_read and pcm_writei
   }
   if dev == DEV_PCM {
@@ -1869,9 +1861,6 @@ fn lx_fcntl(k: &mut Kernel, pid: u64, fd: u64, cmd: u64, arg: u64) -> u64
     if sock {
       return LO_RDWR + of_get(k.ofd, h, 3) % 2 * LO_NONBLOCK;
     }
-    if kind == OF_DEV && dev_blocks(of_get(k.ofd, h, 2)) {
-      return LO_RDWR + of_get(k.ofd, h, 3) % 2 * LO_NONBLOCK;
-    }
     if !pipe {
       return LO_RDWR;
     }
@@ -1900,8 +1889,8 @@ fn lx_fcntl(k: &mut Kernel, pid: u64, fd: u64, cmd: u64, arg: u64) -> u64
       of_set(&mut k.ofd, h, 3, of_get(k.ofd, h, 3) / 2 * 2 + arg / LO_NONBLOCK % 2);
     }
     let rd = fd_look(k, pid, fd);
-    if rd.kind == K_DEV && dev_blocks(rd.x) && h < OFD_N {
-      of_set(&mut k.ofd, h, 3, of_get(k.ofd, h, 3) / 2 * 2 + arg / LO_NONBLOCK % 2);   // /dev/rtc0 blocks for its alarm (src/lxrtc.bastio)
+    if rd.kind == K_DEV && (rd.x == DEV_RTC || rd.x == DEV_PCM || rd.x == DEV_PCMC || rd.x == DEV_TIMER || rd.x == DEV_DSP) && h < OFD_N {
+      of_set(&mut k.ofd, h, 3, arg / LO_NONBLOCK % 2);   // /dev/rtc0 blocks for its alarm (src/lxrtc.bastio)
     }
     if h < OFD_N {
       set_async(&mut k, h, arg / LO_ASYNC % 2 == 1);   // src/lxowner.bastio

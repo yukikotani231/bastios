@@ -44,7 +44,6 @@ apps: micropython: threads and a lock
 apps: nc: a raw HTTP request to the host
 apps: netns: a new network namespace has only lo, down
 apps: netns: a veth pair on a bridge; ping across, wget out through masquerade
-apps: netns: routes beside the default one, the longest prefix first
 apps: perl: HTTP::Tiny from the host
 apps: perl: files, directories and in-place editing
 apps: perl: fork, pipes, signals and alarm
@@ -453,7 +452,6 @@ t_etsock: an idle edge-triggered unix datagram socket is reported once per messa
 t_etsock: a unix peer that closes is an edge
 t_etsock: room in a full unix stream socket is an edge
 t_etsock: an idle edge-triggered netlink socket is reported once per answer
-t_etsock: an edge-triggered /proc file is reported once
 t_etsock: FIONREAD on a TCP connection counts the bytes waiting
 t_etsock: FIONREAD on a unix stream socket counts the bytes waiting
 t_etsock: FIONREAD on a listening socket fails with EINVAL
@@ -1393,15 +1391,6 @@ t_pidapi: waitid(P_PIDFD) reaps it
 t_pidapi: waitid(P_PIDFD, WNOHANG) of a running child returns 0 with si_pid 0
 t_pidapi: waitid(P_PIDFD, WNOWAIT) reads the status and leaves the zombie
 t_net: ping6 ::1 (raw ICMPv6 socket)
-t_nldgram: three requests in one send
-t_nldgram: a peek with no buffer and MSG_TRUNC tells the length of the first answer
-t_nldgram: a buffer of that length takes it whole
-t_nldgram: a large buffer takes the second answer only
-t_nldgram: recv with MSG_TRUNC tells the length of the third
-t_nldgram: a buffer too small for it gets its start and MSG_TRUNC
-t_nldgram: and the rest of it is gone
-t_nldgram: a dump read that way is whole, up to NLMSG_DONE
-t_nldgram: nothing is left after it
 t_nlveth: a child in a new network namespace
 t_nlveth: a peer in a namespace of no process is refused
 t_nlveth: a peer name that is taken is refused
@@ -1749,9 +1738,6 @@ t_proc: CapEff is what capget says
 t_proc: dropping a capability from the bounding set shows in CapBnd
 t_proc: a memfd at a three- or four-digit descriptor opens read-only through /proc/self/fd/N
 t_proc: pread reads a /proc file from an offset and keeps the descriptor's position
-t_proc: lseek to the start of a /proc file reads it again
-t_proc: lseek inside a /proc file moves the position
-t_proc: utime in /proc/self/stat counts the time of another thread
 t_proc: pread of /proc/self/maps in pieces ends
 t_proc: the auxiliary vector names the program file (AT_EXECFN)
 t_proc: /proc/self/exe of a program run through a hard link names that link
@@ -2283,47 +2269,6 @@ t_timens: the offsets are frozen once a process is in the namespace
 t_timens: the time links name the first namespace, and NS_GET_NSTYPE says CLONE_NEWTIME
 t_timens: unshare moves the children only: they read the written offsets
 t_timens: an offset that overflows the clock is ERANGE
-t_tun: a network namespace of its own
-t_tun: TUNGETFEATURES has IFF_TUN, IFF_NO_PI and IFF_VNET_HDR
-t_tun: a read before TUNSETIFF is EBADFD
-t_tun: TUNSETIFF makes tun0
-t_tun: TUNGETIFF tells its name and flags
-t_tun: a second description of it is EBUSY
-t_tun: the link has no link-layer type, is point to point and does no ARP
-t_tun: a write while it is down is EIO
-t_tun: an address, and up
-t_tun: SIOCSIFMTU sets the MTU
-t_tun: a write of nothing while it is up is EINVAL
-t_tun: a datagram sent to its subnet is read, whole and with its checksums
-t_tun: one written is received, from the address in it
-t_tun: writev takes its buffers as one packet
-t_tun: one with a wrong UDP checksum is dropped
-t_tun: a ping written in is answered
-t_tun: packets from or to 127.0.0.1, or from its own address, are dropped
-t_tun: O_NONBLOCK reads back, and an empty device is EAGAIN
-t_tun: an edge-triggered entry on it is reported once per packet
-t_tun: a blocking read waits for a packet
-t_tun: a datagram longer than the MTU goes in fragments
-t_tun: a TCP connection opens, told an MSS that fits the MTU
-t_tun: a segment with a wrong checksum is dropped, and the right one taken
-t_tun: a route sends another subnet's packets to it
-t_tun: the same route again is EEXIST
-t_tun: unless it is to be replaced
-t_tun: a prefix with host bits is EINVAL
-t_tun: a gateway nobody can reach is ENETUNREACH
-t_tun: a dump lists it
-t_tun: the longest prefix wins
-t_tun: without it the shorter one does
-t_tun: deleting it again is ESRCH
-t_tun: a link that goes down takes its routes with it
-t_tun: the interface goes with the last descriptor
-t_tun: a device with IFF_VNET_HDR and offloads
-t_tun: the kernel finishes a checksum left to it
-t_tun: a TCP segment of 50000 bytes is cut up and received whole
-t_tun: 50000 bytes sent through it arrive in segments that fit
-t_tun: TUNSETPERSIST keeps it, and it can be opened again
-t_tun: until it is turned off
-t_tun: making one takes CAP_NET_ADMIN
 t_uring: a NOP completes with its user data
 t_uring: a full completion ring stops the kernel taking requests
 t_uring: a head written back to zero does not run old requests again
@@ -2830,7 +2775,6 @@ go: go: a type conversion library (spf13/cast) tested with go test -mod=vendor
 go: go: an error wrapping library (hashicorp/errwrap) tested with go test -mod=vendor
 go: go: a struct and slice comparison library (google/go-cmp) tested with go test -mod=vendor
 go: go: a JSON setter (tidwall/sjson) with vendored dependencies tested with go test -mod=vendor
-go: go: tailscaled on a TUN device: a tailnet of two nodes (test/compat/tailscale)
 busybox: dd one large read of a file
 java: java: a real library (Apache Commons Lang, its number, tuple, text and function packages) with its test libraries, tested with the JUnit console launcher
 java: java: a real library (Apache Commons Collections, its queue, comparator, functor, iterator and trie packages) with its test libraries, tested with the JUnit console launcher

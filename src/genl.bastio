@@ -20,6 +20,7 @@ const CTRL_ATTR_MAXATTR: u64 = 5;
 const GENL_ID_WG: u64 = 17;
 const WG_CMD_GET_DEVICE: u64 = 0;
 const GENL_FAMILIES: u64 = 2;             // nlctrl and wireguard
+const NE_NOENT: u64 = 2;
 
 /// The family number of family i.
 fn gl_id(i: u64) -> u64

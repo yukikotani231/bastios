@@ -495,8 +495,7 @@ fn lx_recvmsg(k: &mut Kernel, pid: u64, fd: u64, msg: u64, flags: u64) -> u64
     return EMSGSIZE;
   }
   let peek = flags / MSG_PEEK % 2 == 1;
-  let mut whole = udp_head(&mut k, pid, fd);   // a UDP datagram's own length
-  let nl = is_nl(k, pid, fd);
+  let whole = udp_head(&mut k, pid, fd);    // a UDP datagram's own length
   let unix = is_unix(k, pid, fd);
   let dgram = !is_tcp(k, pid, fd) && (!unix || ux_dgram(k, pid, fd));
   // A description in flight comes out first, so the recv below does not
@@ -593,9 +592,6 @@ fn lx_recvmsg(k: &mut Kernel, pid: u64, fd: u64, msg: u64, flags: u64) -> u64
         if got {
           fl = flags | MSG_DONTWAIT;
         }
-        if nl {
-          fl = fl | MSG_TRUNC;              // the datagram's length, for msg_flags
-        }
         let r = lx_recvfrom(&mut k, pid, fd, base, len, fl, name, namep);
         if r > 0x7FFFFFFFFFFFFFFF {
           if !got {
@@ -604,9 +600,6 @@ fn lx_recvmsg(k: &mut Kernel, pid: u64, fd: u64, msg: u64, flags: u64) -> u64
           stop = true;
         } else {
           got = true;
-          if nl {
-            whole = r;
-          }
           done = sat_add(done, smaller(r, len));
           stop = r < len || dgram || peek || r == 0 || held;
         }

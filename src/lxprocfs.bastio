@@ -3312,8 +3312,8 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
       let ns = net_ns(k, pid);
       let mut a = put_s(&mut o, 0, "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
       let mut r = 0;
-      while r < IFN + RTN && a + 160 < PROC_OUT
-        invariant r <= IFN + RTN && a <= PROC_OUT && blen(o) == PROC_OUT && kok(k)
+      while r < IFN && a + 160 < PROC_OUT
+        invariant r <= IFN && a <= PROC_OUT && blen(o) == PROC_OUT && kok(k)
       {
         if nic_route(k.nic, ns, r, 0) == 1 {
           let sl = nic_route(k.nic, ns, r, 1);
@@ -3323,20 +3323,11 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
             a = put_ip_hex(&mut o, a, nic_route(k.nic, ns, r, 2) % 4294967296);
             a = put_c(&mut o, a, 9);
             a = put_ip_hex(&mut o, a, nic_route(k.nic, ns, r, 3) % 4294967296);
-            // RTF_UP, RTF_GATEWAY and RTF_HOST, as Linux adds them up.
-            if nic_route(k.nic, ns, r, 3) != 0 {
-              a = put_s(&mut o, a, "\t0003\t0\t0\t");
-            } else if nic_route(k.nic, ns, r, 4) == 4294967295 {
-              a = put_s(&mut o, a, "\t0005\t0\t0\t");
+            if r == 0 {
+              a = put_s(&mut o, a, "\t0003\t0\t0\t0\t");
             } else {
-              a = put_s(&mut o, a, "\t0001\t0\t0\t");
+              a = put_s(&mut o, a, "\t0001\t0\t0\t0\t");
             }
-            if r >= IFN {
-              a = put_n(&mut o, a, nic_route(k.nic, ns, r, 5));
-            } else {
-              a = put_c(&mut o, a, 48);
-            }
-            a = put_c(&mut o, a, 9);
             a = put_ip_hex(&mut o, a, nic_route(k.nic, ns, r, 4) % 4294967296);
             a = put_s(&mut o, a, "\t0\t0\t0\n");
           }
@@ -3901,8 +3892,9 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
     a = put_s(&mut o, a, " 0 -1 0 ");
     a = put_n(&mut o, a, pf_get(k, p));       // minflt
     a = put_s(&mut o, a, " 0 0 0 ");
-    a = put_times(k, p, &mut o, a);
+    a = put_n(&mut o, a, pget(k.procs, p, F_TICKS));
     let ni = nice_of(k.procs, p);
+    a = put_s(&mut o, a, " 0 0 0 ");
     a = put_n(&mut o, a, ni);               // the priority: 20 + nice
     a = put_c(&mut o, a, 32);
     if ni < 20 {
@@ -4254,9 +4246,9 @@ fn proc_read_text(k: &mut Kernel, pid: u64, fd: u64, f: u64, va: u64, n: u64) ->
   return put;
 }
 
-/// lseek(2) on a /proc file, open in descriptor fd: the description's offset
+/// lseek(2) on a /proc/PID/auxv file, open in descriptor fd: the description's offset
 /// moves, so a reader that seeks (a debugger reading /proc/PID/auxv in
-/// pieces, a monitor reading /proc/net/tcp again) gets the part it asked for. The size is 0, as on Linux, so
+/// pieces) gets the part it asked for. The size is 0, as on Linux, so
 /// SEEK_END counts from the start.
 fn proc_seek(k: &mut Kernel, pid: u64, fd: u64, off: u64, whence: u64) -> u64
   requires kok(k) && pid < NPROC
@@ -5401,29 +5393,6 @@ fn proc_write_xfer(k: &mut Kernel, f: u64, n: u64) -> u64
   }
   k.sys = set(k.sys, SYS_PIPEMAX, size);
   return n;
-}
-
-/// The utime, stime, cutime and cstime of /proc/PID/stat, in ticks, each
-/// with a space after it: a process's own are those of all its threads, live
-/// or ended; a thread that is not its process's first shows its own alone.
-fn put_times(k: &Kernel, p: u64, o: &mut Bytes, at: u64) -> u64
-  requires kok(k) && p < NPROC && at <= PROC_OUT && blen(o) == PROC_OUT
-  ensures result <= PROC_OUT && blen(o) == PROC_OUT
-{
-  let mut u = pget(k.procs, p, F_TICKS);
-  let mut s = tm_ticks(k, p, 0);
-  if tgid(k.procs, p) == p {
-    u = group_time(k.procs, k.sys, p, 0);
-    s = group_sys_ticks(k.procs, k.sys, p);
-  }
-  let mut a = put_n(&mut o, at, u);
-  a = put_c(&mut o, a, 32);
-  a = put_n(&mut o, a, s);
-  a = put_c(&mut o, a, 32);
-  a = put_n(&mut o, a, tm_ticks(k, p, 1));
-  a = put_c(&mut o, a, 32);
-  a = put_n(&mut o, a, tm_ticks(k, p, 2));
-  return put_c(&mut o, a, 32);
 }
 
 /// The number of threads in p's thread group: 1 for a process without

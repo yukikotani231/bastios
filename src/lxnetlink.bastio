@@ -362,9 +362,8 @@ fn net_admin(k: &Kernel, pid: u64) -> bool
   return s != 0 && u != 0 && nic_ns_owner(k.nic, s) == u && ns_cap(k, pid, CAP_NET_ADMIN);
 }
 
-/// recv on a netlink socket: one datagram (nl_dgram), up to n bytes; the source
-/// (the kernel, port 0) to addr. EAGAIN or SK_WAIT if none is queued. With
-/// MSG_TRUNC its length is returned, however little was taken.
+/// recv on a netlink socket: whole answers, up to n bytes; the source
+/// (the kernel, port 0) to addr. EAGAIN or SK_WAIT if none is queued.
 fn nl_recv(k: &mut Kernel, pid: u64, fd: u64, q: u64, buf: u64, n: u64, flags: u64, addr: u64, alenp: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
@@ -376,9 +375,7 @@ fn nl_recv(k: &mut Kernel, pid: u64, fd: u64, q: u64, buf: u64, n: u64, flags: u
     }
     return SK_WAIT;
   }
-  let peek = flags / MSG_PEEK % 2 == 1;
-  let full = nic_nl_whole(k.nic, q, smaller(n, XFER), peek, XFER);
-  let got = nic_nl_take(&mut k.nic, q, &mut k.fs.xfer, smaller(n, XFER), peek);
+  let got = nic_nl_take(&mut k.nic, q, &mut k.fs.xfer, smaller(n, XFER), flags / MSG_PEEK % 2 == 1);
   if copy_to_user(&mut k.spaces, &mut k.mem, k.anon, pid, buf, k.fs.xfer, got) != got {
     return EFAULT;
   }
@@ -387,9 +384,6 @@ fn nl_recv(k: &mut Kernel, pid: u64, fd: u64, q: u64, buf: u64, n: u64, flags: u
     if r != 0 {
       return r;
     }
-  }
-  if flags / MSG_TRUNC % 2 == 1 && full > got {
-    return full;
   }
   return got;
 }

@@ -753,7 +753,7 @@ fn ep_entry_bits(k: &Kernel, pid: u64, e: u64, j: u64) -> u64
 }
 
 /// For an edge-triggered entry on descriptor fd of process pid: 1 + the
-/// count of changes of the pipe, eventfd, socket or TUN device it names, modulo
+/// count of changes of the pipe, eventfd or socket it names, modulo
 /// ET_GENS - 1 (so never 0); 0 for a kind that keeps no count.
 fn et_gen(k: &Kernel, pid: u64, fd: u64) -> u64
   requires kok(k) && pid < NPROC
@@ -769,24 +769,10 @@ fn et_gen(k: &Kernel, pid: u64, fd: u64) -> u64
   if f.kind == K_SOCK && is_tcp(k, pid, fd) {
     return tcp_et_gen(k, pid, fd);
   }
-  if f.kind == K_DEV && f.x == DEV_TUN {
-    return nic_tun_word(k.nic, tun_fd(k, pid, fd), TU_GEN) % (ET_GENS - 1) + 1;
-  }
   if f.kind == K_SOCK {
     return sock_et_gen(k, pid, fd, f.x);
   }
-  if f.kind == K_DEV && still_dev(f.x) {
-    return 1;                               // always ready: one edge, when it is added
-  }
   return 0;
-}
-
-/// Whether OF_DEV device x is always ready to read and write, so its state
-/// never changes: the /proc and /sys files but the mount tables, /dev/random
-/// and /dev/full. Go adds every file it opens to its epoll instance, so a
-/// program that keeps /proc/net/udp open would never sleep without this.
-fn still_dev(x: u64) -> bool {
-  return x == DEV_RANDOM || x == DEV_FULL || (x >= PROC_DEV && !is_mounts_dev(x));
 }
 
 /// For an edge-triggered entry on any other socket: 1 + the count of what
