@@ -55,7 +55,7 @@ $ bb kill -9 $(bb ps | bb awk '/bx11|Xvfb|x11start|fakebwm|\/usr\/bin\/|soffice|
 fakebwm: listening
 fakebwm: window 800x600 X11 :4
 fakebwm: pixels drawn
-fakebwm: shot changed
+fakebwm: shot same
 fakebwm: shot changed
 fakebwm: typed
 alive
