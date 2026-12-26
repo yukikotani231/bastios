@@ -21,6 +21,7 @@
 import "lxnsbase.bastio";
 
 const MS_REC: u64 = 0x4000;
+const MS_RATT: u64 = 0x100000000;       // ours, with MS_REC: the mounts below get the attributes in the flags too
 const MS_UNBINDABLE: u64 = 0x20000;
 const MS_PRIVATE: u64 = 0x40000;
 const MS_SLAVE: u64 = 0x80000;

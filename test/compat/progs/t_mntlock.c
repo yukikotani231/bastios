@@ -113,6 +113,19 @@ static void clone_reveals(void) {
     if (f >= 0 && syscall(429, f, "", AT_FDCWD, D "/mnt", 4) == 0) _exit(1);
     _exit(there(D "/mnt/sec/file") ? 2 : 0);
 }
+static void clone_rec(void) {
+    need(outside() && inside(0), 90);
+    struct { unsigned long set, clr, prop, ns; } a = { 1 };              /* MOUNT_ATTR_RDONLY */
+    int f = syscall(428, AT_FDCWD, D "/box", 1 | 0x8000);                /* CLONE, AT_RECURSIVE */
+    need(f >= 0 && syscall(429, f, "", AT_FDCWD, D "/mnt", 4) == 0, 1);
+    need(there(D "/mnt/pub") && there(D "/mnt/sec") && !there(D "/mnt/sec/file"), 2);
+    need(umount2(D "/mnt/sec", 0) == -1, 3);
+    need(umount2(D "/mnt", MNT_DETACH) == 0, 4);
+    f = syscall(428, AT_FDCWD, D "/box", 1 | 0x8000);
+    need(syscall(442, f, "", 0x1000 | 0x8000, &a, sizeof a) == 0, 5);     /* AT_EMPTY_PATH, AT_RECURSIVE */
+    need(syscall(429, f, "", AT_FDCWD, D "/mnt", 4) == 0, 6);
+    _exit(IS(open(D "/mnt/sec/new", O_CREAT | O_WRONLY, 0600), EROFS) ? 0 : 7);
+}
 static void layer_reveals(void) {
     need(outside() && inside(0), 90);
     if (mount("o", D "/mnt", "overlay", 0, "lowerdir=" D "/box:" D "/low") == 0 && there(D "/mnt/sec/file")) _exit(1);
@@ -317,6 +330,7 @@ int main(void) {
     CODE("a bind of a read-only mount is read-only", bind_of_ro);
     CODE("a bind does not show what a mount from outside hides", bind_reveals);
     CODE("nor does a clone of the directory", clone_reveals);
+    CODE("a recursive clone brings the mounts along, still locked", clone_rec);
     CODE("nor a layer of an overlay", layer_reveals);
     CODE("nor the old root after pivot_root", pivot_reveals);
     CODE("a masked /proc is not mounted again whole", proc_reveals);

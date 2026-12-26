@@ -2149,8 +2149,8 @@ fn ovl_source(k: &mut Kernel, pid: u64, src: &mut Bytes) -> u64
   return sl;
 }
 
-/// mount for a namespace's own mounts: a bind (MS_BIND; MS_REC changes
-/// nothing, the mounts under the source do not come along) or a special
+/// mount for a namespace's own mounts: a bind (MS_BIND; with MS_REC
+/// the mounts under the source come along) or a special
 /// file system of `kind` at the path named at user address target. The source path is at
 /// user address source (a bind's). Returns 0 or -errno.
 fn ns_mount(k: &mut Kernel, pid: u64, source: u64, target: u64, kind: u64, flags: u64) -> u64
@@ -2384,7 +2384,7 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
         sat = me_get(k, sm, ME_FLAGS);
         slk = me_get(k, sm, ME_LOCK) & LK_ATTRS;
       }
-      if (flags & MS_REC == 0 || presrc != NO_RESULT) && mp_locked_below(k, ns, k.mstr, sll) {
+      if flags & MS_REC == 0 && mp_locked_below(k, ns, k.mstr, sll) {
         bfree(src);
         return EINVAL;                      // it would show what a locked mount below the source hides
       }
@@ -2513,13 +2513,21 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
   let mut nw = alloc(MT_N + 1);
   wset(&mut nw, 0, x);
   let mut cnt = 1;
-  if flags & MS_REC != 0 && kind == MK_BIND && !nsfm && presrc == NO_RESULT && sdir && tl <= MNT_MAX && sll <= MNT_MAX {
+  if flags & MS_REC != 0 && kind == MK_BIND && !nsfm && (presrc == NO_RESULT || presrc <= FNAME_MAX) && sdir && tl <= MNT_MAX && sll <= MNT_MAX {
     cnt = ns_rbind(&mut k, ns, src, tl, sll, x, &mut nw);
     if cnt == 0 {
       free(nw);
       bfree(src);
       return k.perr;
     }
+  }
+  let mut ri = 1;
+  while flags & MS_RATT != 0 && ri < cnt && ri < MT_N
+    invariant 1 <= ri && ri <= MT_N && len(nw) == MT_N + 1 && kok(k)
+  {
+    let c = smaller(wget(nw, ri), MT_N - 1);
+    me_set(&mut k, c, ME_FLAGS, me_with(me_get(k, c, ME_FLAGS), mf));
+    ri = ri + 1;
   }
   let mut ai = 0;
   while ai < cnt && ai < MT_N

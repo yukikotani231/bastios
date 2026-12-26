@@ -723,6 +723,10 @@ fn lx_mkdir(k: &mut Kernel, pid: u64, dirfd: u64, path: u64, mode: u64) -> u64
     return EEXIST;
   }
   if cg_under(k, n) && lpath_ro(k) {
+    let there = meta_keep(&mut k, n, n);
+    if there.ok {
+      return EEXIST;
+    }
     return EROFS;                           // a container's /sys/fs/cgroup, bound read-only
   }
   if cg_under(k, n) {

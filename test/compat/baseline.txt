@@ -1136,6 +1136,7 @@ t_mntlock: a read-only or nosuid mount from outside stays so
 t_mntlock: a bind of a read-only mount is read-only
 t_mntlock: a bind does not show what a mount from outside hides
 t_mntlock: nor does a clone of the directory
+t_mntlock: a recursive clone brings the mounts along, still locked
 t_mntlock: nor a layer of an overlay
 t_mntlock: nor the old root after pivot_root
 t_mntlock: a masked /proc is not mounted again whole
