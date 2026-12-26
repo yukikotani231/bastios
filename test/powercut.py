@@ -2,7 +2,7 @@
 """Randomised power cuts: boot BastiOS on a disk, run `crashme`, kill QEMU
 after a random delay, run test/fsck.py on the image, and boot again.
 
-    test/powercut.py [--rounds N] [--seed S] [--smp N] [--drivers ata,virtio,nvme,ahci,nvme4k]
+    test/powercut.py [--rounds N] [--seed S] [--smp N] [--drivers ata,virtio,nvme,ahci,nvme4k,sd,emmc]
                      [--keep DIR] [--kernel build/bastios.elf]
 
 test/shell_test.sh does the same with a fixed list of delays; this runs
@@ -60,6 +60,10 @@ def drive_args(kind):
                 "-device", "nvme,serial=bastios,drive=nv,logical_block_size=4096,physical_block_size=4096"]
     if kind == "ahci":
         return ["-machine", "q35", "-drive", f"file={disk},format=raw,if=ide"]
+    if kind in ("sd", "emmc"):
+        # (QEMU takes only sizes that are powers of two: --disk-mb 64.)
+        return ["-drive", f"file={disk},format=raw,if=none,id=sd", "-device", "sdhci-pci",
+                "-device", ("sd-card" if kind == "sd" else "emmc") + ",drive=sd"]
     raise SystemExit(f"unknown driver {kind}")
 
 def boot(kind):

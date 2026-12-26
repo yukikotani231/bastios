@@ -2590,6 +2590,7 @@ x11b: x11b: a web browser, Firefox, draws its window on the X screen
 x11b: x11b: a mail client, Thunderbird, draws its window on the X screen
 x11b: x11b: a PDF viewer, Evince, opens a PDF and its Open dialog
 x11b: x11b: a remote desktop client, Remmina, draws its window on the X screen
+x11b: x11b: a circuit board designer, KiCad, draws its window on the X screen
 rust: rust: unpack the root, make the device nodes
 rust: rust: version
 rust: rust: compile and run a program

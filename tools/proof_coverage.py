@@ -38,7 +38,7 @@ CRITICAL = collections.OrderedDict([
     ('System-call arguments', ['linux', 'lxfd', 'lxsys', 'lxsig', 'lxproc', 'lxthread',
                                'lxrlimit', 'lxprio', 'lxperm', 'lxcred', 'lxopen2', 'lxlink',
                                'lxdir', 'lxsock', 'lxmsg', 'lxipc', 'lxmq', 'lxlock']),
-    ('Device drivers (DMA)', ['e1000', 'ena', 'virtq', 'ahci', 'nvme', 'xhci', 'hda', 'rtl8168']),
+    ('Device drivers (DMA)', ['e1000', 'ena', 'virtq', 'ahci', 'sdhci', 'nvme', 'xhci', 'hda', 'rtl8168']),
 ])
 
 

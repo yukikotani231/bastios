@@ -36,6 +36,7 @@
 
 import "lxcgroup.bastio";
 
+const OOM_BATCH: u64 = 1024;            // cached pages given back for one fault that finds no page free, before all of them
 const OOM_NONE: u64 = 0;                // not out of memory: the fault is an ordinary one
 const OOM_RETRY: u64 = 1;               // memory came back (reclaim or a victim died): run the instruction again
 const OOM_WAIT: u64 = 2;                // a victim is dying: let others run, then try again
@@ -278,6 +279,9 @@ fn oom_fault(k: &mut Kernel, con: &mut Con, p: u64, want: bool) -> u64
   }
   if find_free(&mut k.mem) < NPAGES {
     return OOM_NONE;                        // there is a page: the fault failed for another reason
+  }
+  if pc_give(&mut k, OOM_BATCH) > 0 && find_free(&mut k.mem) < NPAGES {
+    return OOM_RETRY;
   }
   if pc_reclaim(&mut k) > 0 && find_free(&mut k.mem) < NPAGES {
     return OOM_RETRY;

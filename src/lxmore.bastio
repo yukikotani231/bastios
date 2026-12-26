@@ -253,7 +253,7 @@ fn lx_copy(con: &mut Con, k: &mut Kernel, pid: u64, out: u64, outp: u64, inp: u6
     let step = smaller(XFER, total - done);
     // The read sleeps for the disk rather than waiting a bounded while
     // and taking a block it could not get for the end of the file.
-    let got = vfs_read_try(&mut k.fs, f, sat_add(ioff, done), step);
+    let got = vfs_read_try(&mut k.fs, &mut k.mem, f, sat_add(ioff, done), step);
     if got == VFS_MISS {
       if done == 0 {
         return DISK_RETRY;                  // nothing moved yet: the call restarts once the disk has caught up

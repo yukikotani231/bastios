@@ -269,6 +269,7 @@ fn lx_statfs_disk(k: &mut Kernel, pid: u64, va: u64) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
+  dead_free(&mut k.fs.disk);                // so the free blocks are what they will be
   let total = disk_space(k.fs.disk, false);
   let nfree = disk_space(k.fs.disk, true);
   let efree = disk_free_entries(k.fs.disk);
