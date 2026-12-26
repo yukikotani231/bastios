@@ -87,7 +87,7 @@ jobs:
           path: bastiolang
       - uses: ./.github/actions/apt-install
         with:
-          packages: z3 qemu-system-x86 qemu-system-arm qemu-efi-aarch64 gcc-aarch64-linux-gnu musl-tools xorriso dosfstools mtools ovmf xvfb xclip xdotool xterm x11-utils
+          packages: z3 qemu-system-x86 qemu-system-arm qemu-efi-aarch64 gcc-aarch64-linux-gnu musl-tools xorriso dosfstools mtools ovmf ovmf-ia32 xvfb xclip xdotool xterm x11-utils
       - name: Tool versions
         run: |
           echo "bastiolang $(git -C bastiolang rev-parse HEAD)"
