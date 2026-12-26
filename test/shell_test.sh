@@ -322,7 +322,9 @@ steps = [
     # on its way leave their slots to the next ones.
     ("mtcp mix 1; mtcp mix 2", b"mtcp: mix 2: 0 wrong, 0 short", b"\n# "),
     # 450 connections to ourselves at once is 900 in the kernel's table (it
-    # held 32, then 240), and 250 UDP sockets at once (32 before).
+    # held 32, then 240), and 250 UDP sockets at once (32 before). It expects
+    # accept in the order of the connects, whichever slots of the table the
+    # connections of `mtcp mix` still hold.
     ("mtcp many 450", b"mtcp: 450 connections and 250 udp sockets, 64 queued", b"\n# "),
     ("sleep 1; echo slept$((1+1))", b"\r\nslept2\r\n", b"\n# "),
     # More processes at once than the 32 rows the process table starts with:

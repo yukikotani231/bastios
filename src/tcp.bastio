@@ -94,6 +94,7 @@ const W_SSTH: u64 = 30;               // slow start threshold; 0: none yet
 const W_RTTV: u64 = 31;               // round trip measurements, in ticks: smoothed time | variation << 16 | resend timeout << 32; 0: no sample yet
 const W_RTTT: u64 = 32;               // the segment being timed: the sequence number whose ACK ends the sample << 32 | the tick it was sent at (low 32 bits, never 0); 0: none timed
 const W_DUPS: u64 = 33;               // duplicate ACKs in a row (3 start a fast retransmit)
+const W_ORD: u64 = 35;                // a listener's: connections that came in on it so far; such a connection's: which one it was (accept takes the oldest)
 const FAM_REUSE: u64 = 16;
 const TCP_CORK_TICKS: u64 = 20;       // 200 ms, as Linux
 
@@ -1162,6 +1163,11 @@ fn tcp_in(n: &mut Net, total: u64)
       tset(&mut n, t, W_TIMER, 0);
       tset(&mut n, t, W_TRIES, 0);
       tset(&mut n, t, W_STATE, T_ESTABLISHED);
+      let lis = tw(n, t, W_PARENT);
+      if lis < TCBS && tw(n, lis, W_ORD) < 18446744073709551615 {
+        tset(&mut n, lis, W_ORD, tw(n, lis, W_ORD) + 1);
+        tset(&mut n, t, W_ORD, tw(n, lis, W_ORD));
+      }
     } else {
       // A shut window that reopens without taking our probe: the peer
       // had no room for the probe byte and dropped it. Go back to it, or
@@ -1480,7 +1486,8 @@ fn tcp_listen_on(n: &mut Net, want: u64, fam: u64, reuse: bool) -> u64
 }
 
 /// A connection that came in on listener `lis` and is established, now
-/// held by the caller; NO_SOCK if none is ready yet.
+/// held by the caller: the one that has waited longest, as accept promises
+/// on Linux. NO_SOCK if none is ready yet.
 fn tcp_take(n: &mut Net, lis: u64) -> u64
   requires net_ok(n)
   ensures net_ok(n) && (result < TCBS || result == NO_SOCK)
@@ -1488,17 +1495,23 @@ fn tcp_take(n: &mut Net, lis: u64) -> u64
   if !tcb_held(n, lis) || tw(n, lis, W_STATE) != T_LISTEN {
     return NO_SOCK;
   }
+  let mut best = TCBS;
+  let mut ord = 0;
   let mut t = 0;
   while t < TCBS
-    invariant t <= TCBS && net_ok(n)
+    invariant t <= TCBS && best <= TCBS && net_ok(n)
   {
-    if tw(n, t, W_PARENT) == lis && tw(n, t, W_HELD) == 0 && synced(tw(n, t, W_STATE)) {
-      tset(&mut n, t, W_HELD, 1);
-      return t;
+    if tw(n, t, W_PARENT) == lis && tw(n, t, W_HELD) == 0 && synced(tw(n, t, W_STATE)) && (best == TCBS || tw(n, t, W_ORD) < ord) {
+      best = t;
+      ord = tw(n, t, W_ORD);
     }
     t = t + 1;
   }
-  return NO_SOCK;
+  if best >= TCBS {
+    return NO_SOCK;
+  }
+  tset(&mut n, best, W_HELD, 1);
+  return best;
 }
 
 /// An ephemeral port no connection or listener uses, or 0 if none was
