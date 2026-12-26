@@ -3209,3 +3209,11 @@ server: server: sshd accepts a key login and runs a command
 server: server: sshd forwards a port, copies a file and gives a terminal
 server: server: memcached stores and returns a value
 server: server: nginx serves a page
+db: db: unpack the root, make the device nodes
+db: db: bootstrap the system tables
+db: db: the server starts and answers a query
+db: db: create a table, insert rows and aggregate
+db: db: a join, a group by and an update
+db: db: a client over TCP on loopback
+db: db: several clients at once
+db: db: the data survives a restart
