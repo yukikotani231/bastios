@@ -2764,6 +2764,9 @@ fn dep_ok(d: &DiskFs, p: u64, i: u64) -> bool
 }
 
 /// Records that entry i (just noted by ent_lazy) follows directory p.
+/// Once only: a slot freed and used again before the commit is recorded
+/// already, and a second record would keep the 0 mask_pending puts there
+/// as the kind to restore, and so lose the entry.
 fn dep_add(d: &mut DiskFs, p: u64, i: u64)
   requires disk_ok(d) && i < DSLOTS
   ensures disk_ok(d) && d.blocks == old(d.blocks) && d.slots == old(d.slots)
@@ -2772,10 +2775,13 @@ fn dep_add(d: &mut DiskFs, p: u64, i: u64)
     return;
   }
   let jc = pd_find(d, i * DENT / BLOCK);
+  let known = entry_pending(d, i);
   if jc < PD_MAX && jc < len(d.pf) && d.pden < PDE_MAX && d.pden < len(d.pde) {
     d.pf = set(d.pf, jc, 1);
-    d.pde = set(d.pde, d.pden, i);
-    d.pden = d.pden + 1;
+    if !known {
+      d.pde = set(d.pde, d.pden, i);
+      d.pden = d.pden + 1;
+    }
   }
 }
 
