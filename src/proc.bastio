@@ -661,7 +661,8 @@ const SYS_ALSA: u64 = SYS_RTPER + 64;             // fifteen words: the ALSA str
 const SYS_ALSAC: u64 = SYS_ALSA + 15;         // eight words: the recording PCM's state, frames delivered, period, buffer, frames of the read in progress already done, the mapping's address, appl_ptr and the access (src/lxalsac.bastio)
 const SYS_ALSAF: u64 = SYS_ALSAC + 8;         // one word: whether the playback PCM's mmap buffer runs free (src/lxalsa.bastio)
 const SYS_ALSAT: u64 = SYS_ALSAF + 1;         // sixteen words: eight timer opens, each its description + 1 (0: free) and the periods it has been handed (src/lxalsa.bastio)
-const SYS_LEN: u64 = SYS_ALSAT + 16;            // host and domain names, adjtimex state (src/lxsys.bastio), then from SYS_PQ the POSIX queues (src/lxmq.bastio), then from SYS_PR prctl state (src/lxprctl.bastio), then from SYS_RL resource limits, then from SYS_DL SCHED_DEADLINE parameters (src/lxprio.bastio), then from SYS_JC stop reports, then from SYS_TM CPU times, then from SYS_RB robust futex lists, then from SYS_CAP capabilities, then from SYS_IOP I/O priorities, then from SYS_AT access times (src/lxmisc.bastio), then from SYS_LR locked ranges (src/lxrlimit.bastio), then from SYS_PT a word per process for ptrace (src/lxptrace.bastio), then from SYS_SEAL the memfd seals (src/lxmore.bastio), then SYS_BUSY, the timer ticks all processes have run (/proc/stat)
+const SYS_BSLOT: u64 = SYS_ALSAT + 16;        // one word: the system slot this kernel was started from, 1 (a) or 2 (b), 0 if the boot loader named none (src/lxbootslot.bastio)
+const SYS_LEN: u64 = SYS_BSLOT + 1;             // host and domain names, adjtimex state (src/lxsys.bastio), then from SYS_PQ the POSIX queues (src/lxmq.bastio), then from SYS_PR prctl state (src/lxprctl.bastio), then from SYS_RL resource limits, then from SYS_DL SCHED_DEADLINE parameters (src/lxprio.bastio), then from SYS_JC stop reports, then from SYS_TM CPU times, then from SYS_RB robust futex lists, then from SYS_CAP capabilities, then from SYS_IOP I/O priorities, then from SYS_AT access times (src/lxmisc.bastio), then from SYS_LR locked ranges (src/lxrlimit.bastio), then from SYS_PT a word per process for ptrace (src/lxptrace.bastio), then from SYS_SEAL the memfd seals (src/lxmore.bastio), then SYS_BUSY, the timer ticks all processes have run (/proc/stat)
 const SYS_PIPEMAX: u64 = 150;          // /proc/sys/fs/pipe-max-size (0: PIPE_CAP), past the adjtimex words (src/lxsys.bastio)
 const AT_N: u64 = 32;
 const LR_N: u64 = 4;
@@ -1410,7 +1411,7 @@ fn nr_open(k: &Kernel) -> u64
 
 // ---------------------------------------------------------------- programs
 
-const NPROGS: u64 = 44;
+const NPROGS: u64 = 45;
 const LDSO_PROG: u64 = 25;            // musl's dynamic linker, the interpreter of musl programs
 
 fn prog_name(i: u64) -> Str {
@@ -1545,6 +1546,9 @@ fn prog_name(i: u64) -> Str {
   }
   if i == 43 {
     return "mrec";
+  }
+  if i == 44 {
+    return "bstboot";
   }
   return "(file)";                    // a program loaded from a file
 }

@@ -3,7 +3,8 @@
 `make installer` builds `build/bastios-installer.iso`, a live image that
 installs BastiOS and an Alpine Linux userland on a disk and makes the disk
 bootable. The image boots by BIOS and by UEFI, from a CD or written to a USB
-stick (`dd`). It needs `dosfstools`, `mtools` and `xorriso` on the build host.
+stick (`dd`). It needs `dosfstools`, `mtools`, `xorriso`, and for the boot loader
+`autoconf`, `automake`, `nasm` and an x86 GCC (or `clang` with `lld`) on the build host.
 
 ## Using it
 
@@ -18,17 +19,21 @@ of it. Use a machine with a single disk that you can erase, or a virtual one.
 
 ## What is written
 
-A GPT with three partitions at fixed places:
+A GPT with six partitions at fixed places:
 
 | partition | start sector | size | holds |
 | --- | --- | --- | --- |
 | BIOS boot | 2048 | 1 MiB | Limine's second stage, for BIOS |
-| EFI system (FAT32) | 4096 | 48 MiB | Limine (`/EFI/BOOT/BOOTX64.EFI`), its menu, `/boot/bastios.elf` |
-| BastiOS | 102400 | the rest | the BastiOS file system, with Alpine Linux under `/a` |
+| EFI system (FAT32) | 4096 | 48 MiB | Limine (`/EFI/BOOT/BOOTX64.EFI`, and `BOOTIA32.EFI` for 32-bit UEFI) and its menu |
+| system slot a (FAT16) | 102400 | 64 MiB | the kernel, `/bastios.elf` |
+| system slot b (FAT16) | 233472 | 64 MiB | empty, until the first update |
+| boot state | 364544 | 1 MiB | which slot starts |
+| BastiOS | 366592 | the rest | the BastiOS file system, with Alpine Linux under `/a` |
 
 The kernel finds the BastiOS partition by its type GUID
 (`e0c9ea2a-d5f1-45b3-a799-0a7bec83d701`) in the GPT of an internal disk. A GPT
-disk without such a partition is left alone, as before. From the installed
+disk without such a partition is left alone, as before. The two slots are for
+updates that can be undone: see [updating.md](updating.md). From the installed
 system, `ash` then `/disk/alpine` is Alpine Linux's shell.
 
 ## How it works
@@ -40,7 +45,7 @@ system, `ash` then `/disk/alpine` is Alpine Linux's shell.
 - Everything the installer carries is built into the kernel image at build
   time (`tools/mkinitextra.py`): `binstall`, a BusyBox, the payload and the
   Alpine root. The payload (`tools/mkinstall.py`) holds Limine's boot code and
-  the non-zero blocks of the BIOS boot and EFI system partitions, which do not
+  the non-zero blocks of the partitions before the file system, which do not
   depend on the disk.
 - `binstall write` erases the old tables first, writes the data, then the
   backup GPT, the primary GPT and the protective MBR last, and reads
@@ -52,7 +57,8 @@ system, `ash` then `/disk/alpine` is Alpine Linux's shell.
 The kernel's changes (the partition offset, the raw access) are inside the
 existing proofs. The installer program, the boot loader, and the host tools
 that build the payload are trusted. `bstdisk` is limited to root in install
-mode, so a normal system gains no new way to touch a raw disk.
+mode. A normal system can only reach the slots and the boot state with it
+([updating.md](updating.md)).
 
 ## Testing
 

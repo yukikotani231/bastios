@@ -6,6 +6,7 @@
 #   make usb        build/bastios-usb.img: the ISO plus a partition for the files
 #   make run-usb    boot that image from a USB stick in QEMU
 #   make installer  build/bastios-installer.iso: installs BastiOS and Alpine on a disk (docs/install.md)
+#   make update  build/bastios-update.bup: a new version for an installed disk (docs/updating.md)
 #   make run-iso    boot the ISO in QEMU (run-uefi: under UEFI firmware)
 #   make test       boot it in QEMU and drive the shell over the serial line
 #   make fuzz       fuzz the system calls (SEED, SEEDS, CALLS, SMP)
@@ -74,7 +75,7 @@ build build/user:
 UCFLAGS := $(CFLAGS) -fpie
 UPROGS  := sh hello spin true bench fstest crashme diskbench
 UASM    := fault straddle
-ELFPROGS := elfexec elfpie elfbad mhello fpucheck mtest mudp mtcp mtime mdir mmisc mspawn sysfuzz mthread mdyn ash mkfs mtone mrec malsa mmouse mns mseccomp mcont mcloud mfd mproc mbig mfb mkeyev bwm bhello bterm mhog mpc mext4 mserial mtlb
+ELFPROGS := elfexec elfpie elfbad mhello fpucheck mtest mudp mtcp mtime mdir mmisc mspawn sysfuzz mthread mdyn ash mkfs mtone mrec malsa mmouse mns mseccomp mcont mcloud mfd mproc mbig mfb mkeyev bwm bhello bterm mhog mpc mext4 mserial mtlb bstboot
 UBINS   := $(UPROGS:%=build/user/%.bin) $(UASM:%=build/user/%.bin) $(ELFPROGS:%=build/user/%.elf) build/user/ld-musl.so build/user/vdso.so
 
 # Which backend built the kernel and the user programs, rewritten only when it
@@ -169,8 +170,10 @@ build/user/vdso.so: user/vdso.c user/vdso.ld user/vdso.map | build/user
 # A C program against musl libc, static PIE (the musl-tools package).
 MUSLCC ?= musl-gcc
 
-build/user/mhello.elf build/user/mtest.elf build/user/mudp.elf build/user/mtcp.elf build/user/mtime.elf build/user/mdir.elf build/user/mmisc.elf build/user/mspawn.elf build/user/mthread.elf build/user/mkfs.elf build/user/mtone.elf build/user/mrec.elf build/user/malsa.elf build/user/mmouse.elf build/user/mns.elf build/user/mseccomp.elf build/user/mcont.elf build/user/mcloud.elf build/user/mfd.elf build/user/mproc.elf build/user/mbig.elf build/user/mfb.elf build/user/mkeyev.elf build/user/mhog.elf build/user/mpc.elf build/user/mext4.elf build/user/mserial.elf build/user/mtlb.elf: build/user/%.elf: user/%.c | build/user
+build/user/mhello.elf build/user/mtest.elf build/user/mudp.elf build/user/mtcp.elf build/user/mtime.elf build/user/mdir.elf build/user/mmisc.elf build/user/mspawn.elf build/user/mthread.elf build/user/mkfs.elf build/user/mtone.elf build/user/mrec.elf build/user/malsa.elf build/user/mmouse.elf build/user/mns.elf build/user/mseccomp.elf build/user/mcont.elf build/user/mcloud.elf build/user/mfd.elf build/user/mproc.elf build/user/mbig.elf build/user/mfb.elf build/user/mkeyev.elf build/user/mhog.elf build/user/mpc.elf build/user/mext4.elf build/user/mserial.elf build/user/mtlb.elf build/user/bstboot.elf: build/user/%.elf: user/%.c | build/user
 	$(MUSLCC) -static-pie -O2 -o $@ $<
+
+build/user/bstboot.elf: user/bootstate.h
 
 # bwm draws text with the console's font.
 build/user/font8x8.h: src/font8x8.bin | build/user
@@ -343,6 +346,32 @@ build/bastios-usb.img: build/bastios-gpt.iso tools/mkusb.py
 
 usb: build/bastios-usb.img
 
+# Limine with the boot state (docs/updating.md), for installed disks: the
+# same version from its sources, with boot/limine-ab added. It has to be
+# built because Limine itself never writes to a disk, and a loader that
+# falls back must count its tries before it starts a kernel. Needs autoconf,
+# automake, nasm, mtools, and clang with lld or an x86 GCC. The one file that
+# Limine's bootstrap would take from another host is fetched first, by hash.
+LIMINE_AB := build/limine-ab
+STB_URL := https://raw.githubusercontent.com/nothings/stb/5c205738c191bcb0abc65c4febfa9bd25ff35234/stb_image.h
+$(LIMINE_AB)/limine: boot/limine-ab/abstate.c boot/limine-ab/abstate.h boot/limine-ab/limine.patch user/bootstate.h | build
+	rm -rf $(LIMINE_AB) $(LIMINE_AB)-src
+	git -c advice.detachedHead=false clone -q --depth 1 --branch $(LIMINE_TAG:-binary=) $(LIMINE_GIT) $(LIMINE_AB)-src
+	git -C $(LIMINE_AB)-src apply $(CURDIR)/boot/limine-ab/limine.patch
+	cp boot/limine-ab/abstate.c boot/limine-ab/abstate.h user/bootstate.h $(LIMINE_AB)-src/common/lib/
+	curl -fsSL --retry 5 -o $(LIMINE_AB)-src/common/lib/stb_image.h.nopatch $(STB_URL)
+	mkdir -p $(LIMINE_AB)-src/build
+	(cd $(LIMINE_AB)-src && ./bootstrap && cd build && ../configure --enable-bios --enable-uefi-x86-64 --enable-uefi-ia32 \
+	  && $(MAKE)) > $(LIMINE_AB).log 2>&1 || { tail -n 30 $(LIMINE_AB).log; exit 1; }
+	mkdir -p $(LIMINE_AB)
+	cp $(LIMINE_AB)-src/build/bin/* $(LIMINE_AB)-src/COPYING $(LIMINE_AB)/ && touch $@
+
+# A system update for installed disks (docs/updating.md).
+build/bastios-update.bup: tools/mkupdate.py build/bastios.elf
+	tools/mkupdate.py $@ --kernel build/bastios.elf --version "$(VERSION)"
+
+update: build/bastios-update.bup
+
 # The installer image (docs/install.md): the same kernel with the installer
 # and everything it installs built in as files (/install), booted by a menu
 # entry with the boot option `install`. It is written to a CD or a USB stick
@@ -351,6 +380,8 @@ usb: build/bastios-usb.img
 # Linux's root file system and a fuller BusyBox come from the compat suite's
 # sources. Needs mkfs.fat and mcopy (dosfstools, mtools) besides xorriso.
 INSTALL_DIR := build/installer
+# What `bstboot` calls this system.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo unknown)
 INSTALL_FILES := $(INSTALL_DIR)/binstall.elf build/compat/busybox $(INSTALL_DIR)/pay $(INSTALL_DIR)/root.tgz installer/run.sh installer/profile
 ALPINE_BASE_IMAGE ?= $(ALPINE_BASE)
 
@@ -360,8 +391,8 @@ $(INSTALL_DIR):
 $(INSTALL_DIR)/binstall.elf: user/binstall.c | $(INSTALL_DIR)
 	$(MUSLCC) -static-pie -O2 -Wall -Wextra -Werror -o $@ $<
 
-$(INSTALL_DIR)/pay: tools/mkinstall.py tools/mkusb.py build/bastios.elf boot/limine.conf build/limine/limine | $(INSTALL_DIR)
-	tools/mkinstall.py $@ --kernel build/bastios.elf --limine build/limine --conf boot/limine.conf
+$(INSTALL_DIR)/pay: tools/mkinstall.py tools/mkupdate.py tools/mkusb.py build/bastios.elf boot/limine-installed.conf $(LIMINE_AB)/limine | $(INSTALL_DIR)
+	tools/mkinstall.py $@ --kernel build/bastios.elf --limine $(LIMINE_AB) --conf boot/limine-installed.conf --version "$(VERSION)"
 
 $(INSTALL_DIR)/root.tgz: tools/alpineroot.py test/compat/alpinedisk.py | $(INSTALL_DIR)
 	tools/alpineroot.py $@ $(ALPINE_BASE_IMAGE) $(ALPINE_CACHE)
@@ -1287,6 +1318,6 @@ clean:
 .PRECIOUS: build/user/%.c build/user/%.s build/user/%.o build/user/%.elf
 FORCE:
 
-.PHONY: FORCE all run disk usb installer run-usb test crashsim fuzz bench bench-workloads bench-net bench-compare smpbench buildbench threadbench forkbench diskbench iobench netbench compat compat-disks compat-baseline compat-host compat-ltp compat-ltp-baseline clean
+.PHONY: FORCE all run disk usb installer update run-usb test crashsim fuzz bench bench-workloads bench-net bench-compare smpbench buildbench threadbench forkbench diskbench iobench netbench compat compat-disks compat-baseline compat-host compat-ltp compat-ltp-baseline clean
 
 endif

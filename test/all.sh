@@ -70,6 +70,8 @@ tests=(
   "iso UEFI|g|ISO_PART=b test/iso_test.sh"
   "iso UEFI, USB stick, hardware report|h|ISO_PART=c test/iso_test.sh"
   "install|e|test/install_test.sh"
+  "boot slots BIOS, UEFI|e|make -s build/limine-ab/limine && test/bootslot_test.py bios uefi"
+  "update|e|make -s build/limine-ab/limine && test/update_test.py"
   "nmi|c|test/nmi_test.sh"
   "stackguard|c|test/stackguard_test.sh"
   "memory|c|test/memory_test.sh"
