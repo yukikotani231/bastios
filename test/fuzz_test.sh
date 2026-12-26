@@ -83,6 +83,7 @@ send(b"mkdir /dev; : > /dev/null\r")
 read_until(PROMPT, mark, 30)
 
 alive = True
+through = 0
 # PAR fuzzers at once (seeds seed, seed+1, ...), so the processors run
 # system calls against each other.
 for seed in range(first, first + seeds, par):
@@ -122,9 +123,15 @@ for seed in range(first, first + seeds, par):
         fail(f"seeds {group}: the shell stopped answering")
         alive = False
         break
+    through += len(made)
     how = ", ".join(f"seed {a.decode()} {b.decode()} calls" for a, b in made)
     how += "".join(f"; a fuzzer was killed: {k.decode()}" for k in killed)
     print(f"ok   {how or 'every fuzzer ended early'}")
+
+# A run may end early (a random exit, a seccomp filter that kills), but when
+# none gets through its calls, something ends them all: the fuzzer has a gap.
+if alive and seeds >= 6 and not through:
+    fail("no fuzzer made all its calls")
 
 # Hostile executables (sysfuzz's ELF mode): ELFRUNS damaged images, each
 # exec'd by a child that is killed if it runs on.

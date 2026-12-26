@@ -412,7 +412,7 @@ static int tame(u64 n, u64 *a) {
         a[0] = a[1] = lx(39, 0, 0, 0, 0, 0, 0); a[2] = 0; return 1;
     case 13:                                          /* rt_sigaction: never a handler */
         if (a[0] == 13 || a[0] == 17) return 0;       /* keep SIGPIPE ignored, SIGCHLD default */
-        if (a[1] != 0) a[1] = (u64)buf;               /* all zeros: SIG_DFL */
+        if (a[1] != 0) { a[1] = (u64)buf; *(u64 *)buf = 1; }   /* SIG_IGN, as at the start */
         return 1;
     case 35:                                          /* nanosleep: zero time */
         a[0] = (u64)buf; return 1;
@@ -432,7 +432,7 @@ static int tame(u64 n, u64 *a) {
     case 9:                                           /* mmap: never over ourselves */
         if ((a[3] & 0x100010) && hits_mine(a[0], a[1])) return 0;
         return 1;
-    case 11: case 10: case 28: case 149: case 150: case 325:   /* munmap, mprotect, madvise, mlock(2) */
+    case 11: case 10: case 28: case 149: case 150: case 325: case 329:   /* munmap, (pkey_)mprotect, madvise, mlock(2) */
         return !hits_mine(a[0], a[1]);
     case 25:                                          /* mremap */
         return !hits_mine(a[0], a[1]) && !((a[3] & 2) && hits_mine(a[4], a[2]));
@@ -1187,10 +1187,11 @@ u64 elf_main(u64 *sp) {
         return (u64)(elf == 1 ? elf_fuzz : obj_fuzz)(seed, argc >= 3 ? calls : 50, verbose);
     }
 
-    /* SIGPIPE: ignored, so a write to a pipe nobody reads fails with EPIPE
-     * instead of ending the run. */
+    /* Signals: ignored, so a write to a pipe nobody reads fails with EPIPE,
+     * and a child whose exit signal is a random one (clone), a timer or a
+     * queue's notice does not end the run. SIGCHLD stays: `wait4` needs it. */
     struct { u64 handler, flags, restorer, mask; } ign = { 1, 0, 0, 0 };
-    lx(13, 13, (u64)&ign, 0, 8, 0, 0);
+    for (u64 g = 1; g <= 64; g++) if (g != 17) lx(13, g, (u64)&ign, 0, 8, 0, 0);
 
     if (lx(9, BUF_AT, BUF_SIZE, 3, 0x32, ~0ul, 0) != BUF_AT) {   /* MAP_PRIVATE|ANONYMOUS|FIXED */
         say("sysfuzz: cannot map the buffer\n");
