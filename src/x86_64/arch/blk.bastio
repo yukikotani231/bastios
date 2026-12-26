@@ -472,6 +472,37 @@ fn virtio_blk_mmio(m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, lo2: u64,
   }
 }
 
+/// The first virtio block device on PCI, if there is one whose ports are
+/// clear of plo .. phi and the low pages it needs are free.
+fn virtio_blk_pci(ports: &mut Ports, pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, lo2: u64, hi2: u64, msi: u64,
+  plo: u64, phi: u64) -> Vblk
+  requires pci_ok(pci) && mem_ok(m) && msi <= 4294967295
+  requires forall k: u64 :: ATA_IO <= k && k < ATA_IO + 8 ==> port_free(ports, k)
+  requires port_free(ports, ATA_CTL)
+  requires forall k: u64 :: VIRTIO_PORTS_LO <= k && k < 65536 && !(plo <= k && k < phi) ==> port_free(ports, k)
+  requires forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) ==> mmio_free(win, a)
+  ensures pci_ok(pci) && mem_ok(m) && (result is Vblk::Some ==> blk_ok(result.Some) && result.Some is Blk::Virtio)
+  ensures forall k: u64 :: ATA_IO <= k && k < ATA_IO + 8 ==> port_free(ports, k)
+  ensures port_free(ports, ATA_CTL)
+  ensures forall k: u64 :: VIRTIO_PORTS_LO <= k && k < 65536 && !(plo <= k && k < phi)
+    && !(result is Vblk::Some && blk_holds(result.Some, k)) ==> port_free(ports, k)
+  ensures forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2)
+    && !(result is Vblk::Some && blk_claims(result.Some, a)) ==> mmio_free(win, a)
+{
+  let dev = pci_find(&mut pci, VIRTIO_VENDOR, VIRTIO_BLK);
+  if dev < PCI_NONE {
+    let base = pci_io_bar(&mut pci, dev);
+    if base >= VIRTIO_PORTS_LO && base + VIO_PORTS <= 65536 && (base + VIO_PORTS <= plo || base >= phi)
+      && get(m.bm, 0) == 1 && get(m.bm, 1) == 1 && get(m.bm, 2) == 1 && get(m.bm, 3) == 1
+      && get(m.bm, VIRTIO_DATA_AT) == 1 {
+      pci_enable(&mut pci, dev);
+      let msix = virtio_msix(&mut pci, &mut win, dev, lo, hi, lo2, hi2, msi);
+      return Vblk::Some(virtio_blk_start(&mut m, Vt::Port(port_claim(&mut ports, base, VIO_PORTS)), msix));
+    }
+  }
+  return Vblk::Nothing;
+}
+
 /// Picks the disk, from devices clear of lo .. hi and lo2 .. hi2 in the
 /// device window: an NVMe drive (see `nvme_find`), else the first virtio
 /// block device on PCI, given the four lowest pages for its queue and
@@ -496,16 +527,9 @@ fn blk_new(ports: &mut Ports, pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, l
     Drive::Sd(h) => { unreachable; },
     Drive::None => {},
   }
-  let dev = pci_find(&mut pci, VIRTIO_VENDOR, VIRTIO_BLK);
-  if dev < PCI_NONE {
-    let base = pci_io_bar(&mut pci, dev);
-    if base >= VIRTIO_PORTS_LO && base + VIO_PORTS <= 65536 && (base + VIO_PORTS <= plo || base >= phi)
-      && get(m.bm, 0) == 1 && get(m.bm, 1) == 1 && get(m.bm, 2) == 1 && get(m.bm, 3) == 1
-      && get(m.bm, VIRTIO_DATA_AT) == 1 {
-      pci_enable(&mut pci, dev);
-      let msix = virtio_msix(&mut pci, &mut win, dev, lo, hi, lo2, hi2, msi);
-      return virtio_blk_start(&mut m, Vt::Port(port_claim(&mut ports, base, VIO_PORTS)), msix);
-    }
+  match virtio_blk_pci(&mut ports, &mut pci, &mut m, &mut win, lo, hi, lo2, hi2, msi, plo, phi) {
+    Vblk::Some(b) => { return b; },
+    Vblk::Nothing => {},
   }
   if pci_absent(&mut pci) && get(m.bm, 0) == 1 && get(m.bm, 1) == 1 && get(m.bm, 2) == 1 && get(m.bm, 3) == 1
     && get(m.bm, VIRTIO_DATA_AT) == 1 {
