@@ -972,7 +972,7 @@ fn redirect_in(n: &mut Net, plen: u64, shi: u64, slo: u64, thi: u64, tlo: u64)
     return;
   }
   let until = ticks_on(n.now, PMTU_TICKS);
-  if thi == dhi && tlo == dlo {
+  if thi == dhi && tlo == dlo && r6_room(n, dhi, dlo, 128, 0, R6_PRIO_LINK) {
     r6_add(&mut n, IF_ETH, dhi, dlo, 128, 0, R6_PRIO_LINK, RTPROT_REDIRECT, until);
     return;
   }
@@ -980,7 +980,7 @@ fn redirect_in(n: &mut Net, plen: u64, shi: u64, slo: u64, thi: u64, tlo: u64)
     return;
   }
   let gw = v6_token(&mut n, thi, tlo, IF_ETH + 1);
-  if gw != NO_SOCK && !v6_own(n, 0, gw) {
+  if gw != NO_SOCK && !v6_own(n, 0, gw) && r6_room(n, dhi, dlo, 128, gw, R6_PRIO_LINK) {
     r6_add(&mut n, IF_ETH, dhi, dlo, 128, gw, R6_PRIO_LINK, RTPROT_REDIRECT, until);
   }
 }
@@ -999,8 +999,8 @@ fn ra_route(n: &mut Net, hi: u64, lo: u64, plen: u64, gw: u64, secs: u64, pref: 
     }
     return;
   }
-  if pref == 2 {
-    return;                           // reserved
+  if pref == 2 || !r6_room(n, hi, lo, plen, gw, R6_PRIO_RA) {
+    return;                           // 2 is reserved
   }
   r6_add(&mut n, IF_ETH, hi, lo, plen, gw, R6_PRIO_RA, RTPROT_RA, dhcp_at(n.now, secs));
   let r = r6_find(n, IF_ETH, hi, lo, plen, gw, R6_PRIO_RA);
@@ -1099,6 +1099,46 @@ fn dns6_set(n: &mut Net, hi: u64, lo: u64, until: u64)
   v6_wake(&mut n, until);
 }
 
+/// How many of our addresses were made from routers' prefixes.
+fn a6_autos(n: &Net) -> u64
+  requires net_ok(n)
+  ensures result <= A6N
+{
+  let mut k = 0;
+  let mut r = 0;
+  while r < A6N && r < n.a6_n
+    invariant r <= A6N && k <= r
+  {
+    if a6w(n, r, A_IF) != 0 && a6w(n, r, A_FLAGS) / A6_AUTO % 2 == 1 {
+      k = k + 1;
+    }
+    r = r + 1;
+  }
+  return k;
+}
+
+/// May what the link says put in this route of the card's: it is there
+/// already, or there are fewer than R6_RAS of the card's?
+fn r6_room(n: &Net, hi: u64, lo: u64, plen: u64, gw: u64, prio: u64) -> bool
+  requires net_ok(n)
+{
+  if r6_find(n, IF_ETH, hi, lo, plen, gw, prio) < R6N {
+    return true;
+  }
+  let mut k = 0;
+  let mut r = 0;
+  while r < R6N && r < n.r6_n
+    invariant r <= R6N && k <= r
+  {
+    if r6w(n, r, R_NS) != 0 && r6w(n, r, R_IF) == IF_ETH
+      && (r6w(n, r, R_PROTO) == RTPROT_RA || r6w(n, r, R_PROTO) == RTPROT_REDIRECT || r6w(n, r, R_PROTO) == RTPROT_KERNEL) {
+      k = k + 1;
+    }
+    r = r + 1;
+  }
+  return k < R6_RAS;
+}
+
 /// The prefix information option at o: whether its addresses are on the
 /// link, and whether to make one of our own from it (RFC 4862 5.5.3), for
 /// how long. An address is not cut to less than two hours by one message
@@ -1119,7 +1159,7 @@ fn ra_prefix(n: &mut Net, o: u64)
   if flags / 128 == 1 {
     let phi = pfx_hi(hi, plen);
     let plo = pfx_lo(lo, plen);
-    if valid != 0 {
+    if valid != 0 && r6_room(n, phi, plo, plen, 0, R6_PRIO_LINK) {
       r6_add(&mut n, IF_ETH, phi, plo, plen, 0, R6_PRIO_LINK, RTPROT_KERNEL, dhcp_at(n.now, valid));
     } else {
       let w = r6_find(n, IF_ETH, phi, plo, plen, 0, R6_PRIO_LINK);
@@ -1139,7 +1179,7 @@ fn ra_prefix(n: &mut Net, o: u64)
   let until = dhcp_at(n.now, valid);
   let fresh = dhcp_at(n.now, pref);
   if r >= A6N {
-    if valid != 0 {
+    if valid != 0 && a6_autos(n) < A6_AUTOS {
       a6_add(&mut n, IF_ETH, hi, n.iid, 64, A6_NOPFX + A6_AUTO, until, fresh);
     }
     return;
@@ -1148,6 +1188,7 @@ fn ra_prefix(n: &mut Net, o: u64)
     return;                           // put in by hand: not the routers' to change
   }
   a6set(&mut n, r, A_PREF, fresh);
+  v6_wake(&mut n, n.now);             // v6_tick tells of an address that is avoided from now on
   let was = a6w(n, r, A_VALID);
   let two = ticks_on(n.now, TWO_HOURS);
   if until > two || until > was {
@@ -1160,6 +1201,17 @@ fn ra_prefix(n: &mut Net, o: u64)
 }
 
 // ---------------------------------------------------------------- timers
+
+/// Tells listeners what row r of our addresses is now.
+fn a6_tell(n: &mut Net, r: u64)
+  requires net_ok(n) && r < A6N
+  ensures net_ok(n)
+{
+  let i = a6_if(n, r);
+  if i < IFN {
+    rt_event_x(&mut n, i, RTNLGRP_IPV6_IFADDR_BIT, RTM_NEWADDR, 4, r, 0, 0);
+  }
+}
 
 /// The timer side, at n.now: solicits routers until one answers, asks
 /// neighbours again or gives them up, ends the search for another node with
@@ -1212,6 +1264,17 @@ fn v6_tick(n: &mut Net, now: u64)
         a6_del(&mut n, r);
       } else {
         v6_wake(&mut n, a6w(n, r, A_VALID));
+        let fl = a6w(n, r, A_FLAGS);
+        if now < a6w(n, r, A_PREF) {
+          v6_wake(&mut n, a6w(n, r, A_PREF));
+          if fl / A6_OLD % 2 == 1 {
+            a6set(&mut n, r, A_FLAGS, fl - A6_OLD);
+            a6_tell(&mut n, r);
+          }
+        } else if fl / A6_OLD % 2 == 0 && fl < 256 {
+          a6set(&mut n, r, A_FLAGS, fl + A6_OLD);
+          a6_tell(&mut n, r);
+        }
       }
     }
     r = r + 1;
