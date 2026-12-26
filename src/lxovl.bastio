@@ -626,7 +626,7 @@ fn ovl_make_up(k: &mut Kernel, pid: u64, e: u64, p: &Bytes, rr: u64, c: u64, li:
     k.perr = ENOSPC;
     return false;
   }
-  // The copy keeps the original's mode, owner and time.
+  // The copy keeps the original's mode, owner, time and attributes.
   let nn = ovl_name(&mut k, e, 0, p, rr, c);
   if nn != NO_RESULT {
     let nh = node_at(&mut k, nn);
@@ -636,6 +636,9 @@ fn ovl_make_up(k: &mut Kernel, pid: u64, e: u64, p: &Bytes, rr: u64, c: u64, li:
       vfs_set_meta(&mut k.fs, nf, perm % 4096, mtime);
       if own != 0 {
         vfs_set_owner(&mut k.fs, nf, own % 0x100000000, own / 0x100000000);
+      }
+      if f != NO_FILE {
+        xa_copy(&mut k, f, nf);
       }
     }
   }
@@ -699,6 +702,9 @@ fn ovl_tr(k: &mut Kernel, e: u64, p: &Bytes, kl: u64, c: u64) -> u64
   }
   let mut li = ovl_find(&mut k, e, p, rr, c, 0);
   let mut hid = li >= OVL_NONE;
+  if get(k.mns, MNS_FINAL) != 0 {
+    k.mns = set(k.mns, MNS_OVT, me_token(k, e));
+  }
   let it = get(k.mns, MNS_INTENT);
   if it != OI_NONE && get(k.mns, MNS_FINAL) != 0 {
     k.mns = set(k.mns, MNS_OE, e + 1);
@@ -758,6 +764,129 @@ fn ovl_tr(k: &mut Kernel, e: u64, p: &Bytes, kl: u64, c: u64) -> u64
   }
   k.mns = set(k.mns, MNS_LRO, me_stflags(k, e));
   return n;
+}
+
+// ---------------------------------------------------------------- the way back: a file's name in the merge
+
+/// Overlay mount e's token (never 0), or 0 if its source is none.
+fn me_token(k: &Kernel, e: u64) -> u64
+  requires kok(k) && e < MT_N
+{
+  if me_slen(k, e) != OVT_LEN {
+    return 0;
+  }
+  return load_le64(k.mstr, me_key(e) + MS_ROW);
+}
+
+/// How much of the file layer's path in the first n bytes of the transfer
+/// buffer is the path of a layer of overlay mount e (the longest that
+/// fits), or NO_RESULT if it lies in none.
+fn ovl_covers(k: &Kernel, e: u64, n: u64) -> u64
+  requires kok(k) && e < MT_N && n <= FNAME_MAX
+  ensures result == NO_RESULT || result <= n
+{
+  let s = ovs_of(k, e);
+  if s >= OVS_N {
+    return NO_RESULT;
+  }
+  let nl = ovl_count(k, e);
+  let mut best = NO_RESULT;
+  let mut li = 0;
+  while li < nl
+    invariant s < OVS_N && n <= FNAME_MAX && (best == NO_RESULT || best <= n) && kok(k)
+  {
+    let sp = ovl_layer(k, s, li);
+    let l = sp.end - sp.at;
+    if l > 0 && l <= n && (best == NO_RESULT || l > best) && (l == n || bget(k.fs.xfer, l) == 47) {
+      let mut same = true;
+      let mut i = 0;
+      while same && i < l
+        invariant i <= l && l == sp.end - sp.at && sp.at <= sp.end && sp.end <= blen(k.ovb) && l <= n && n <= FNAME_MAX && kok(k)
+      {
+        if bget(k.ovb, sp.at + i) != bget(k.fs.xfer, i) {
+          same = false;
+        }
+        i = i + 1;
+      }
+      if same {
+        best = l;
+      }
+    }
+    li = li + 1;
+  }
+  return best;
+}
+
+/// Is mount e at or below process q's root?
+fn me_in_root(k: &Kernel, q: u64, e: u64) -> bool
+  requires kok(k) && q < NPROC && e < MT_N
+{
+  let rl = root_len(k, q);
+  let kl = me_klen(k, e);
+  if rl > kl {
+    return false;
+  }
+  let at = me_key(e);
+  let mut i = 0;
+  while i < rl
+    invariant i <= rl && rl <= kl && kl <= MNT_MAX && at + 2 * MS_ROW <= MSTR_LEN && kok(k)
+  {
+    if cast[u64](bget(k.mstr, at + i)) != rbyte(k.croot, k.crootx, q, i) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return rl == 0 || rl == kl || bget(k.mstr, at + rl) == 47;
+}
+
+/// ns_back for the files in the layers of overlay mounts: the name in the
+/// merge, as process q sees it. tok is the token of the mount the file was
+/// opened through. With OVT_ANY nothing says that it was: only a process
+/// with a root of its own (a container) that the file's own path lies
+/// outside of gets a name then, in the latest mount below that root.
+fn ovl_back(k: &Kernel, q: u64, tok: u64, n: u64, o: &mut Bytes) -> u64
+  requires kok(k) && q < NPROC && n <= FNAME_MAX && FNAME_MAX <= blen(o)
+  ensures result == NO_RESULT || result <= FNAME_MAX
+{
+  if tok == OVT_ANY && (root_len(k, q) == 0 || root_skip(k, q, k.fs.xfer, n) > 0) {
+    return NO_RESULT;
+  }
+  let ns = ns_of(k, q);
+  let hi = smaller(k.mt_hi, MT_N);
+  let mut best = MT_N;
+  let mut bin = false;
+  let mut cut = 0;
+  let mut e = 0;
+  while e < hi
+    invariant e <= hi && hi <= MT_N && best <= MT_N && cut <= n && n <= FNAME_MAX && q < NPROC && kok(k)
+  {
+    if me_in(k, e, ns) && me_get(k, e, ME_FLAGS) % MT_RO == MK_OVERLAY && (tok == OVT_ANY || me_token(k, e) == tok) {
+      let c = ovl_covers(k, e, n);
+      if c != NO_RESULT {
+        let inr = me_in_root(k, q, e);
+        if (inr || tok != OVT_ANY) && (best == MT_N || (inr && !bin) || (inr == bin && me_get(k, e, ME_SEQ) > me_get(k, best, ME_SEQ))) {
+          best = e;
+          bin = inr;
+          cut = c;
+        }
+      }
+    }
+    e = e + 1;
+  }
+  if best >= MT_N {
+    return NO_RESULT;
+  }
+  let kl = me_klen(k, best);
+  let at = me_key(best);
+  if kl == 0 && cut < n {
+    cut = cut + 1;                          // a mount on "/": no "/" before the rest
+  }
+  if kl + (n - cut) > FNAME_MAX {
+    return NO_RESULT;
+  }
+  bytes_copy_span(&mut o, 0, k.mstr, at, at + kl);
+  bytes_copy_span(&mut o, kl, k.fs.xfer, cut, n);
+  return kl + (n - cut);
 }
 
 // ---------------------------------------------------------------- names removed and moved
@@ -1401,6 +1530,40 @@ fn ovl_source(k: &mut Kernel, pid: u64, src: &mut Bytes) -> u64
   return r;
 }
 
+/// Makes the directory "work" in the workdir b[s..t], as Linux's overlayfs
+/// does (Docker looks for it there); nothing is ever kept in it.
+fn ovl_workdir(k: &mut Kernel, b: &Bytes, s: u64, t: u64)
+  requires kok(k) && s <= t && t <= blen(b) && t - s <= FNAME_MAX
+  ensures kok(k)
+{
+  let n = t - s;
+  if n + 5 > FNAME_MAX {
+    return;
+  }
+  let mut again = 0;
+  while again < 2
+    invariant again <= 2 && s <= t && t <= blen(b) && n == t - s && n + 5 <= FNAME_MAX && kok(k)
+  {
+    bytes_copy_span(&mut k.fs.xfer, 0, b, s, t);
+    bset(&mut k.fs.xfer, n, 47);
+    bset(&mut k.fs.xfer, n + 1, 119);
+    bset(&mut k.fs.xfer, n + 2, 111);
+    bset(&mut k.fs.xfer, n + 3, 114);
+    bset(&mut k.fs.xfer, n + 4, 107);
+    if again == 0 {
+      if !vfs_mkdir(&mut k.fs, n + 5) {
+        return;                             // there already
+      }
+    } else {
+      let f = vfs_lookup(&mut k.fs, n + 5);
+      if f != NO_FILE {
+        vfs_set_meta(&mut k.fs, f, 0, NO_FILE);
+      }
+    }
+    again = again + 1;
+  }
+}
+
 /// ovl_source for the options d[0..dl], with b to gather the layers in.
 fn ovl_layers(k: &mut Kernel, pid: u64, d: &Bytes, dl: u64, b: &mut Bytes, src: &mut Bytes) -> u64
   requires kok(k) && pid < NPROC && blen(src) == PBUF && blen(d) == OVL_DATA + 1 && dl <= OVL_DATA && blen(b) == OVS_MAX
@@ -1441,6 +1604,19 @@ fn ovl_layers(k: &mut Kernel, pid: u64, d: &Bytes, dl: u64, b: &mut Bytes, src: 
     pl = ovl_push(&mut k, pid, d, up / OPT_AT, up % OPT_AT, &mut b, 0, tx, 0);
     if pl == NO_RESULT {
       return NO_RESULT;
+    }
+    let wo = opt_value(d, dl, "workdir");
+    if wo == NO_RESULT {
+      k.perr = EINVAL;
+      return NO_RESULT;
+    }
+    // Resolved like a layer; the first lower layer then takes its place.
+    let w = ovl_push(&mut k, pid, d, wo / OPT_AT, wo % OPT_AT, &mut b, 1, tx, pl);
+    if w == NO_RESULT {
+      return NO_RESULT;
+    }
+    if pl <= w && w - pl <= FNAME_MAX {
+      ovl_workdir(&mut k, b, tx + pl, tx + w);
     }
   }
   let mut a = lo / OPT_AT;

@@ -1006,6 +1006,7 @@ fn ofd_new(k: &mut Kernel, kind: u64, x: u64) -> u64
   of_set(&mut k.ofd, h, OF_CRED, 0);
   of_set(&mut k.ofd, h, OF_ASYNC, 0);
   of_set(&mut k.ofd, h, OF_ACC, 0);
+  of_set(&mut k.ofd, h, OF_OVT, 0);
   return h;
 }
 
@@ -1731,6 +1732,7 @@ fn lx_open_node(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64, fh: u64
     vfs_close(&mut k.fs, &mut k.mem, row);
     return ENFILE;
   }
+  of_set(&mut k.ofd, h, OF_OVT, get(k.mns, MNS_OVT));
   of_set(&mut k.ofd, h, 3, flags / LO_NONBLOCK % 2);
   of_set(&mut k.ofd, h, OF_ASYNC, flags / LO_DIRECT % 2 * 2);   // O_DIRECT is kept for F_GETFL, not enforced   // kept for F_GETFL only
   let fd = fd_install(&mut k, pid, h);

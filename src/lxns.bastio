@@ -204,6 +204,7 @@ fn ns_tr_final(k: &mut Kernel, ns: u64, p: &Bytes, c: u64) -> u64
   ensures result == NO_RESULT || result <= FNAME_MAX
 {
   k.mns = set(k.mns, MNS_FINAL, 1);
+  k.mns = set(k.mns, MNS_OVT, 0);
   let r = ns_tr(&mut k, ns, p, c);
   k.mns = set(k.mns, MNS_FINAL, 0);
   return r;

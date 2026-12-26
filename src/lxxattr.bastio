@@ -511,6 +511,48 @@ fn xa_list(k: &mut Kernel, pid: u64, h: u64, va: u64, size: u64) -> u64
   return total;
 }
 
+/// Gives file t the attributes of file f (an overlay's copy-up,
+/// src/lxovl.bastio), as far as the table has room.
+fn xa_copy(k: &mut Kernel, f: u64, t: u64)
+  requires kok(k)
+  ensures kok(k)
+{
+  if !xa_any(k) || f >= HFILES || t >= HFILES || f == t || !xa_room(&mut k) {
+    return;
+  }
+  let mut e = 0;
+  let mut d = 0;
+  while e < XA_N
+    invariant e <= XA_N && d <= XA_N && f < HFILES && t < HFILES && f != t && kok(k)
+  {
+    if get(k.sys, SYS_XA + 3 * e) == f + 1 {
+      while d < XA_N && get(k.sys, SYS_XA + 3 * d) != 0
+        invariant d <= XA_N && kok(k)
+      {
+        d = d + 1;
+      }
+      if d == XA_N {
+        return;
+      }
+      let mut i = 0;
+      while i < XA_ROW
+        invariant i <= XA_ROW && e < XA_N && d < XA_N && kok(k)
+      {
+        let v = xbg(k, e * XA_ROW + i);
+        xbs(&mut k, d * XA_ROW + i, v);
+        i = i + 1;
+      }
+      if get(k.sys, XA_COUNT) < XA_N {
+        k.sys = set(k.sys, XA_COUNT, get(k.sys, XA_COUNT) + 1);
+      }
+      k.sys = set(k.sys, SYS_XA + 3 * d, t + 1);
+      k.sys = set(k.sys, SYS_XA + 3 * d + 1, get(k.sys, SYS_XA + 3 * e + 1));
+      k.sys = set(k.sys, SYS_XA + 3 * d + 2, get(k.sys, SYS_XA + 3 * e + 2));
+    }
+    e = e + 1;
+  }
+}
+
 /// removexattr.
 fn xa_remove(k: &mut Kernel, pid: u64, h: u64, nm: &Bytes, nl: u64) -> u64
   requires kok(k) && pid < NPROC && nl < XA_NAME && nl <= blen(nm)

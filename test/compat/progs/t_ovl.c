@@ -8,6 +8,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 
 #define D "/tmp/ovl/"
@@ -68,13 +69,66 @@ static int lists(const char *path, const char *want) {
 
 static int ovl(const char *opts) { return mount("overlay", D "m", "overlay", 0, opts); }
 
-int main(void) {
+/* The path /proc says descriptor fd was opened by. */
+static int fd_is(int fd, const char *want) {
+    char link[64], got[512];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, got, sizeof got - 1);
+    if (n < 0) return 0;
+    got[n] = 0;
+    if (strcmp(got, want)) printf("%s: %s, not %s\n", link, got, want);
+    return strcmp(got, want) == 0;
+}
+
+/* Is the file made or opened at `path` with `flags` known by that name? */
+static int named(const char *path, int flags, const char *want) {
+    int fd = open(path, flags, 0644);
+    int ok = fd >= 0 && fd_is(fd, want);
+    close(fd);
+    return ok;
+}
+
+/* Copies this program to `to`. */
+static int copy_self(const char *to) {
+    char buf[4096];
+    int in = open("/proc/self/exe", O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    ssize_t n = -1;
+    while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, n) != n) return 0;
+    }
+    close(in);
+    close(out);
+    return n == 0;
+}
+
+/* Runs the program at `prog` with `root` as its root directory; it finds
+ * /proc through an open descriptor and exits with 0 if its /proc/self/exe
+ * is `prog`. */
+static int exe_in_root(const char *root, const char *prog) {
+    pid_t p = fork();
+    if (p == 0) {
+        char num[16];
+        snprintf(num, sizeof num, "%d", open("/proc", O_RDONLY | O_DIRECTORY));
+        if (chroot(root) != 0 || chdir("/") != 0) _exit(2);
+        execl(prog, "t_ovl", "exe", num, prog, (char *)NULL);
+        _exit(3);
+    }
+    int st = -1;
+    return p > 0 && waitpid(p, &st, 0) == p && st == 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "exe")) {
+        char got[256];
+        ssize_t n = readlinkat(atoi(argv[2]), "self/exe", got, sizeof got - 1);
+        return n != (ssize_t)strlen(argv[3]) || memcmp(got, argv[3], n);
+    }
     setup();
     umask(022);
     mkdir("/tmp/ovl", 0755);
     /* On a Linux host /tmp may itself be an overlay, which cannot hold an upper layer. */
     if (mount("tmpfs", "/tmp/ovl", "tmpfs", 0, NULL) != 0) printf("no tmpfs: %d\n", errno);
-    static const char *dirs[] = { "a", "b", "u", "w", "m", "a/op", "b/op", "b/dir", "b/dir/sub", "b/old", "b/keep", "b/file2dir" };
+    static const char *dirs[] = { "a", "b", "u", "w", "m", "a/op", "b/op", "b/dir", "b/dir/sub", "b/old", "b/keep", "b/file2dir", "op2", "b/at", "m2", "u3", "w3" };
     for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; i++) {
         char p[64];
         snprintf(p, sizeof p, D "%s", dirs[i]);
@@ -92,16 +146,22 @@ int main(void) {
     put(D "b/file2dir/in", "in\n");
     put(D "a/file2dir", "a file\n");
     mkfifo(D "b/fifo", 0644);
+    put(D "b/at/f", "f\n");
+    char buf[16];
+    if (setxattr(D "b/at/f", "trusted.color", "blue", 4, 0) != 0) printf("setxattr: %d\n", errno);
 
     EXPECT("a whiteout is made with mknod", mknod(D "a/one", S_IFCHR, makedev(0, 0)) == 0 && whiteout(D "a/one"));
     EXPECT("a directory is marked opaque", setxattr(D "a/op", "trusted.overlay.opaque", "y", 1, 0) == 0 && opaque(D "a/op", "trusted.overlay.opaque"));
     EXPECT("mount", ovl("lowerdir=" D "a:" D "b,upperdir=" D "u,workdir=" D "w") == 0);
+    EXPECT("the workdir gets its work directory", access(D "w/work", F_OK) == 0);
+    EXPECT("an upperdir without a workdir is EINVAL", mount("overlay", D "op2", "overlay", 0, "lowerdir=" D "a,upperdir=" D "u") == -1 && errno == EINVAL);
     EXPECT("a whiteout in a lower layer hides the name", gone(D "m/one") && has(D "m/two", "two\n"));
     EXPECT("an opaque directory in a lower layer hides what is below", lists(D "m/op", "above ") && gone(D "m/op/below"));
     EXPECT("a file in place of a directory hides the directory", has(D "m/file2dir", "a file\n") && access(D "m/file2dir/in", F_OK) == -1);
-    EXPECT("the merge lists neither whiteouts nor hidden names", lists(D "m", ".wh.name dir fifo file2dir keep old op three two "));
+    EXPECT("the merge lists neither whiteouts nor hidden names", lists(D "m", ".wh.name at dir fifo file2dir keep old op three two "));
     EXPECT("a name that starts with .wh. is a name", has(D "m/.wh.name", "plain\n"));
     EXPECT("reading an attribute copies nothing up", getxattr(D "m/two", "user.none", NULL, 0) == -1 && errno == ENODATA && gone(D "u/two"));
+    EXPECT("a file copied up keeps its attributes", chmod(D "m/at/f", 0600) == 0 && has(D "u/at/f", "f\n") && getxattr(D "u/at/f", "trusted.color", buf, sizeof buf) == 4 && !memcmp(buf, "blue", 4));
     EXPECT("unlink leaves a whiteout", unlink(D "m/two") == 0 && gone(D "m/two") && whiteout(D "u/two"));
     EXPECT("a call that fails on the name keeps it hidden", chmod(D "m/two", 0600) == -1 && errno == ENOENT && open(D "m/two", O_RDWR) == -1 && errno == ENOENT && whiteout(D "u/two") && gone(D "m/two"));
     EXPECT("a file made over a whiteout", put(D "m/two", "new\n") == 0 && has(D "m/two", "new\n") && has(D "u/two", "new\n"));
@@ -154,6 +214,29 @@ int main(void) {
         if (ok) pass(); else fail("errno %d", errno);
     }
     EXPECT("userxattr: user.overlay.opaque counts, trusted. does not", mkdir(D "c", 0755) == 0 && mkdir(D "c/op", 0755) == 0 && mkdir(D "c/keep", 0755) == 0 && put(D "b/keep/k", "k") == 0 && setxattr(D "c/op", "user.overlay.opaque", "y", 1, 0) == 0 && setxattr(D "c/keep", "trusted.overlay.opaque", "y", 1, 0) == 0 && ovl("userxattr,lowerdir=" D "c:" D "b") == 0 && lists(D "m/op", "") && lists(D "m/keep", "k ") && umount(D "m") == 0);
+    /* Two mounts that share a lower layer, as two containers of one image do. */
+    EXPECT("two mounts over one layer", copy_self(D "b/at/prog") && ovl("lowerdir=" D "b,upperdir=" D "u3,workdir=" D "w3") == 0 && mount("overlay", D "m2", "overlay", 0, "lowerdir=" D "b:" D "c") == 0);
+    EXPECT("an open file is known by its name in the merge", named(D "m/at/f", O_RDONLY, D "m/at/f") && named(D "m2/at/f", O_RDONLY, D "m2/at/f") && named(D "b/at/f", O_RDONLY, D "b/at/f"));
+    EXPECT("and so is one just made, and one copied up", named(D "m/at/new", O_WRONLY | O_CREAT, D "m/at/new") && named(D "m/at/f", O_WRONLY, D "m/at/f"));
+    EXPECT("a program run in the merge as its root finds itself", exe_in_root(D "m", "/at/prog") && exe_in_root(D "m2", "/at/prog"));
+    EXPECT("unmount both", umount(D "m") == 0 && umount(D "m2") == 0);
+
+    if (begin("five hundred mounts at a time")) {
+        char p[64];
+        int n = 0;
+        ok = mkdir(D "n", 0755) == 0;
+        for (; n < 500 && ok; n++) {
+            snprintf(p, sizeof p, D "n/%d", n);
+            ok = mkdir(p, 0755) == 0 && mount(D "a", p, NULL, MS_BIND, NULL) == 0;
+        }
+        int e = errno;
+        ok = ok && has(D "n/0/file2dir", "a file\n") && has(D "n/499/file2dir", "a file\n");
+        while (n-- > 0) {
+            snprintf(p, sizeof p, D "n/%d", n);
+            umount(p);
+        }
+        if (ok) pass(); else fail("errno %d", e);
+    }
     umount("/tmp/ovl");
     return done();
 }

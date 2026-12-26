@@ -717,13 +717,15 @@ const LKC_LEASE: u64 = 3;             // a lease: the whole file, owned by a des
 const F_SETLEASE: u64 = 1024;
 const F_GETLEASE: u64 = 1025;
 const LK_WAIT: u64 = 18446744073709551000;   // not an errno: wait and run the call again
-const OFD_STRIDE: u64 = 9;
-const OFD_LEN: u64 = 36864;           // OFD_N * OFD_STRIDE
+const OFD_STRIDE: u64 = 10;
+const OFD_LEN: u64 = 40960;           // OFD_N * OFD_STRIDE
 const OF_OWNER: u64 = 4;              // who gets the I/O signal: 0, or (type + 1) * OWN_TYPE + id
 const OF_SIG: u64 = 5;                // F_SETSIG's signal (0: SIGIO)
 const OF_CRED: u64 = 6;               // the owner setter's real uid * ID_SPAN + effective uid
 const OF_ASYNC: u64 = 7;              // 1 with O_ASYNC: signal the owner when input arrives
 const OF_ACC: u64 = 8;                // the access an open did not ask for: ACC_NOWRITE, ACC_NOREAD (src/lxfd.bastio)
+const OF_OVT: u64 = 9;                // a file opened through an overlay mount: its token (src/lxovl.bastio); else 0
+const OVT_ANY: u64 = 0xFFFFFFFFFFFFFFFF;   // whichever overlay mount has the file (ovl_back)
 const ACC_NOWRITE: u64 = 1;
 const ACC_NOREAD: u64 = 2;
 const ACC_CLONE: u64 = 16;            // with ACC_PATH: a detached copy of a directory's mount, from open_tree(OPEN_TREE_CLONE) (src/lxmountapi.bastio)
@@ -854,7 +856,7 @@ fn swap_spill(tx: &mut Buf, a: u64, b: u64)
   }
 }
 
-const MT_N: u64 = 256;                // mounts of mount namespaces, in all (src/lxns.bastio)
+const MT_N: u64 = 1024;               // mounts of mount namespaces, in all (src/lxns.bastio)
 const ME_W: u64 = 9;                  // words per mount
 // After the mounts, k.mns keeps the other namespaces (src/lxns.bastio):
 // each process's UTS, IPC and PID namespace, the next id of each kind, the
@@ -977,14 +979,16 @@ const MNS_CO: u64 = MNS_IO + IO_N * 2;
 // The layers of overlay mounts (src/lxovl.bastio): OVS_N slots of OVS_W words
 // from MNS_OV, the last serial number given, and the whiteout a call has
 // taken away for now (how to mark a directory made there, 0: none; the
-// length of its path).
+// length of its path), and the token of the overlay the last whole path went
+// through (0: none).
 const OVS_N: u64 = 192;
 const OVS_W: u64 = 5;
 const MNS_OV: u64 = MNS_CO + CO_N * 2;
 const MNS_OVS: u64 = MNS_OV + OVS_N * OVS_W;
 const MNS_OVP: u64 = MNS_OVS + 1;
 const MNS_OVPL: u64 = MNS_OVS + 2;
-const MNS_LEN: u64 = MNS_OVS + 3;
+const MNS_OVT: u64 = MNS_OVS + 3;
+const MNS_LEN: u64 = MNS_OVS + 4;
 const OVB_LEN: u64 = 0x40000;                   // k.ovb: the paths of the layers of all overlay mounts, allocated by the first one
 const XAB: u64 = 4096 + MT_N * 512 + 2 * 4096;     // where k.mstr keeps the key descriptions begin (the extended attributes have k.xab)
 const XAB_LEN: u64 = 256 * 320;                 // k.xab: XA_N rows of XA_ROW bytes (src/lxxattr.bastio), allocated by the first attribute
