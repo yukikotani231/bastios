@@ -148,15 +148,19 @@ def layers(image, cache):
     for l in m["layers"]:
         path = os.path.join(cache, l["digest"].replace(":", "-") + ".tar.gz")
         if not sound(path, l["digest"]):
-            download(f"{REGISTRY}/{name}/blobs/{l['digest']}", token, path + ".part", l["size"], renew)
-            with open(path + ".part", "rb") as f:
+            # Disks are built side by side (make -j) and may share a layer:
+            # each process fetches into a file of its own.
+            part = f"{path}.{os.getpid()}.part"
+            download(f"{REGISTRY}/{name}/blobs/{l['digest']}", token, part, l["size"], renew)
+            with open(part, "rb") as f:
                 if "sha256:" + hashlib.sha256(f.read()).hexdigest() != l["digest"]:
                     sys.exit(f"alpinedisk: {image}: layer {l['digest']} does not match its digest")
-            os.rename(path + ".part", path)
+            os.rename(part, path)
         out.append(path)
-    with open(listed + ".part", "w") as f:
+    part = f"{listed}.{os.getpid()}.part"
+    with open(part, "w") as f:
         json.dump([l["digest"].replace(":", "-") + ".tar.gz" for l in m["layers"]], f)
-    os.rename(listed + ".part", listed)
+    os.rename(part, listed)
     return out
 
 def merged(paths):
