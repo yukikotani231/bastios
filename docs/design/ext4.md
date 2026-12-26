@@ -143,6 +143,9 @@ tested:
 ## Not done
 
 - Reading ahead and gathering writes: a large file moves a block at a time.
+- Sleeping while a partition reads or writes: the kernel waits for the disk
+  with its lock held, so a large commit stops every other program for as long
+  as the disk takes.
 - `fallocate` setting blocks aside, extended attributes, access times, a hash
   tree for large new directories.
 - Rows of the inode table are not taken back before the unmount, so one
