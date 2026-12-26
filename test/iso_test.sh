@@ -2795,6 +2795,32 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             good = before == after and before != (0, 0, 0)
             print(("ok  " if good else "FAIL"), f"({name}) a Keep on top window stays above a window clicked afterwards ({before}, {after})")
             fails += not good
+            # Desktops: Ctrl-Alt-2 shows an empty desktop, Ctrl-Alt-1 the windows again; Ctrl-Alt-Shift-2 sends the focused window to desktop 2.
+            w, h, px = screendump()
+            mid = (105 * w + 400) * 3                                                    # the title bar of the second window, over the first
+            winpx = tuple(px[mid:mid + 3])
+            monitor("sendkey ctrl-alt-2")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            emptypx = tuple(px[mid:mid + 3])
+            monitor("sendkey ctrl-alt-1")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            backpx = tuple(px[mid:mid + 3])
+            good = emptypx != winpx and backpx == winpx
+            print(("ok  " if good else "FAIL"), f"({name}) Ctrl-Alt-2 shows another desktop and Ctrl-Alt-1 brings the windows back ({winpx}, {emptypx}, {backpx})")
+            fails += not good
+            monitor("sendkey ctrl-alt-shift-2")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            sentpx = tuple(px[mid:mid + 3])
+            monitor("sendkey ctrl-alt-2")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            there = tuple(px[mid:mid + 3])
+            good = sentpx != winpx and there == winpx
+            print(("ok  " if good else "FAIL"), f"({name}) Ctrl-Alt-Shift-2 sends the focused window to desktop 2 ({winpx}, {sentpx}, {there})")
+            fails += not good
         else:
             print("FAIL", f"({name}) the keep on top test could not start bwm")
             fails += 1
@@ -3484,7 +3510,7 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             # The letters typed that make no kana yet show in the task bar next to the mark; Backspace takes them back.
             def bar_white():
                 w, h, px = screendump()
-                return sum(1 for y in range(744, 768) for x in range(836, 912) if tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) == (255, 255, 255))
+                return sum(1 for y in range(744, 768) for x in range(w - 52 - 12 - 160 - 76 + 48, w - 52 - 12 - 160) if tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) == (255, 255, 255))
             time.sleep(1)
             n0 = bar_white()
             monitor("sendkey k")
