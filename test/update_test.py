@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Safe updates of an installed system (docs/updating.md), in QEMU.
 
-    update_test.py [bios|uefi] [virtio|nvme|ahci] [--cuts N] [--seed S] [--only-cuts]
+    update_test.py [bios|uefi] [virtio|nvme|ahci|sd|emmc] [--cuts N] [--seed S] [--only-cuts]
 
 Needs build/bastios.elf and build/limine-ab. Makes an installed disk on the
 host (test/instdisk.py) with update files on its file system, then, driving
@@ -28,7 +28,7 @@ ap.add_argument("--seed", type=int, default=1)
 ap.add_argument("--only-cuts", action="store_true")
 args = ap.parse_args()
 firmware = "uefi" if "uefi" in args.what else "bios"
-bus = next((b for b in ("nvme", "ahci") if b in args.what), "virtio")
+bus = next((b for b in ("nvme", "ahci", "sd", "emmc") if b in args.what), "virtio")
 LOG = open(os.environ["UPDATE_LOG"], "ab") if os.environ.get("UPDATE_LOG") else None
 fails = 0
 
@@ -44,9 +44,13 @@ class Machine:
     def __init__(self, disk, tmp, limit=240):
         a = ["qemu-system-x86_64", "-cpu", "qemu64,+pdpe1gb", "-m", "512M", "-smp", "2", "-display", "none", "-monitor", "none",
              "-net", "none", "-serial", "stdio", "-drive", f"file={disk},format=raw,if=none,id=d"]
+        if bus in ("sd", "emmc"):   # QEMU takes only a power of two for a card
+            os.truncate(disk, 1 << (os.path.getsize(disk) - 1).bit_length())
         a += {"virtio": ["-device", "virtio-blk-pci,drive=d,bootindex=1"],
               "nvme": ["-device", "nvme,serial=bastios,drive=d,bootindex=1"],
-              "ahci": ["-device", "ahci,id=ahci", "-device", "ide-hd,drive=d,bus=ahci.0,bootindex=1"]}[bus]
+              "ahci": ["-device", "ahci,id=ahci", "-device", "ide-hd,drive=d,bus=ahci.0,bootindex=1"],
+              "sd": ["-device", "sdhci-pci", "-device", "sd-card,drive=d"],
+              "emmc": ["-device", "sdhci-pci", "-device", "emmc,drive=d"]}[bus]
         if firmware == "uefi":
             vars_ = os.path.join(tmp, "vars.fd")
             shutil.copy(OVMF_VARS, vars_)
