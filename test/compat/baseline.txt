@@ -1544,6 +1544,39 @@ t_openat2: open of /proc/self/exe with O_NOFOLLOW is ELOOP
 t_openat2: openat2 opens a file
 t_openat2: unknown flags are EINVAL
 t_openat2: unknown resolve flags are EINVAL
+t_ovl: a FIFO of a lower layer is copied up
+t_ovl: a bind of the mount has them all
+t_ovl: a call that fails on the name keeps it hidden
+t_ovl: a directory is marked opaque
+t_ovl: a directory made over a whiteout is opaque
+t_ovl: a directory renamed onto a hidden name shows only its own
+t_ovl: a file in place of a directory hides the directory
+t_ovl: a file made over a whiteout
+t_ovl: a file of the last is copied up
+t_ovl: a name that starts with .wh. is a name
+t_ovl: a new name in it leaves no whiteout when it goes
+t_ovl: a symbolic link over a whiteout
+t_ovl: a whiteout cannot be made inside the mount
+t_ovl: a whiteout in a lower layer hides the name
+t_ovl: a whiteout is made with mknod
+t_ovl: an attribute with another value is no mark
+t_ovl: an opaque directory in a lower layer hides what is below
+t_ovl: and stays opaque after chmod
+t_ovl: forty layers with long names
+t_ovl: mount
+t_ovl: reading an attribute copies nothing up
+t_ovl: removing the mark shows the lower names
+t_ovl: rename leaves a whiteout
+t_ovl: rename onto a hidden name
+t_ovl: rmdir of a merged directory
+t_ovl: the first and the last of them are there
+t_ovl: the merge lists neither whiteouts nor hidden names
+t_ovl: three hundred mounts, one after another
+t_ovl: unlink leaves a whiteout
+t_ovl: unlinking it again hides the lower one again
+t_ovl: unmount
+t_ovl: unmount and mount again: the same
+t_ovl: userxattr: user.overlay.opaque counts, trusted. does not
 t_ovpivot: a program and a link to it in the lower layer
 t_ovpivot: unshare a mount namespace
 t_ovpivot: mount the overlay

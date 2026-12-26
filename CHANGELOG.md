@@ -15,6 +15,7 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- Overlay mounts use the on-disk format of Linux's overlayfs: whiteouts are character devices 0:0 and opaque directories carry the `trusted.overlay.opaque` (or `user.overlay.opaque`) attribute, a mount can have up to 500 layers in a page of options, and devices and FIFOs are copied up. Docker's `overlay2`, containerd's `overlayfs` snapshotter and Podman's `overlay` driver can therefore keep their layers on it (`test/compat/progs/t_ovl.c`). The `.wh.NAME` files of before no longer hide anything.
 - `pread64` on a `/proc` file reads its text from the offset and keeps the descriptor's position (it was `EBADF`; `maps` and `smaps`, read from a cursor, still are). The .NET runtime reads `/proc/PID/stat` this way, and `dotnet` stopped in `Process.StartTime`.
 - bterm: clipboard history. The four selections before the current one are kept in `/tmp/bwm.clip.1` to `.4`, and Alt-Shift-1 to Alt-Shift-4 paste them.
 - bwm: Keep on top in the window menu keeps a window above the others, however they are raised.
