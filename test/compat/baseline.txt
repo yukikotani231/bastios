@@ -1751,6 +1751,8 @@ t_proc: lseek to the start of a /proc file reads it again
 t_proc: lseek inside a /proc file moves the position
 t_proc: utime in /proc/self/stat counts the time of another thread
 t_proc: pread of /proc/self/maps in pieces ends
+t_proc: the auxiliary vector names the program file (AT_EXECFN)
+t_proc: /proc/self/exe of a program run through a hard link names that link
 t_ptrace: PTRACE_ATTACH stops the target with SIGSTOP
 t_ptrace: PTRACE_CONT with a signal runs the handler for it
 t_ptrace: PTRACE_CONT without a signal drops the one that stopped it, and the child saw the poke
@@ -2495,11 +2497,11 @@ x11: x11: a Qt file manager, Krusader, draws its window on the X screen
 x11: x11: a GTK PDF viewer, Evince, draws its window on the X screen
 x11: x11: a media player, VLC, draws its window on the X screen
 x11b: x11b: unpack the server and the client roots
-x11b: x11b: an image editor, GIMP, draws its window on the X screen
+x11b: x11b: an image editor, GIMP, draws its window and opens its Open dialog
 x11b: x11b: an office suite, LibreOffice Writer, draws its window on the X screen
 x11b: x11b: LibreOffice Writer saves a document through its Save dialog
 x11b: x11b: LibreOffice Writer exports a PDF through its menu and a file dialog
-x11b: x11b: a vector graphics editor, Inkscape, draws its window on the X screen
+x11b: x11b: a vector graphics editor, Inkscape, draws its window and opens its Open dialog
 x11b: x11b: a network protocol analyser, Wireshark, draws its window on the X screen
 x11b: x11b: LibreOffice turns a text file into a PDF, fonts and all
 x11b: x11b: Inkscape exports an SVG drawing as a PNG
@@ -2508,6 +2510,7 @@ x11b: x11b: a 3D modeller, OpenSCAD, draws its window on the X screen
 x11b: x11b: a web browser, Firefox, draws its window on the X screen
 x11b: x11b: a mail client, Thunderbird, draws its window on the X screen
 x11b: x11b: a PDF viewer, Evince, opens a PDF and its Open dialog
+x11b: x11b: a remote desktop client, Remmina, draws its window on the X screen
 rust: rust: unpack the root, make the device nodes
 rust: rust: version
 rust: rust: compile and run a program

@@ -2659,7 +2659,14 @@ fn put_prog(k: &mut Kernel, p: u64, o: &mut Bytes, at: u64, base: bool) -> u64
     }
     return put_s(&mut o, a, prog_name(prog));
   }
-  let n = vfs_dirent(&mut k.fs, prog - NPROGS - 1);
+  // The entry exec ran the program by, if it still names that file (a hard
+  // link's own name); else the file's first name.
+  let mut ent = prog - NPROGS - 1;
+  let nh = pget(k.procs, p, F_PROGN);
+  if nh > 0 && nh - 1 < HFILES && vfs_target(&mut k.fs, nh - 1) == ent && vfs_dirent(&mut k.fs, nh - 1) != 0 {
+    ent = nh - 1;
+  }
+  let n = vfs_dirent(&mut k.fs, ent);
   if n == NO_FILE || n > XFER {
     return put_s(&mut o, at, prog_name(prog));
   }
@@ -2983,10 +2990,10 @@ fn mountinfo_text(k: &mut Kernel, p: u64, o: &mut Bytes) -> u64
 /// just above them; 0 if the vector is not found (found as /proc/PID/auxv
 /// finds it).
 fn auxv_random(k: &mut Kernel, p: u64, top: u64) -> u64
-  requires kok(k) && p < NPROC && top >= 320
+  requires kok(k) && p < NPROC && top >= 336
   ensures kok(k)
 {
-  if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, p, USER_BASE + top - 320, &mut k.fs.xfer, 320) != 320 {
+  if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, p, USER_BASE + top - 336, &mut k.fs.xfer, 336) != 336 {
     return 0;
   }
   let mut j = 0;
@@ -3004,8 +3011,8 @@ fn auxv_random(k: &mut Kernel, p: u64, top: u64) -> u64
     return 0;
   }
   let mut e = j;
-  while e < 38 && rd64(k.fs.xfer, 8 * e) != 0
-    invariant j <= e && e <= 39 && blen(k.fs.xfer) == XBUF
+  while e < 40 && rd64(k.fs.xfer, 8 * e) != 0
+    invariant j <= e && e <= 41 && blen(k.fs.xfer) == XBUF
   {
     if rd64(k.fs.xfer, 8 * e) == 25 {
       return rd64(k.fs.xfer, 8 * (e + 1));
@@ -3026,7 +3033,7 @@ fn environ_text(k: &mut Kernel, p: u64, o: &mut Bytes) -> u64
   let w = pget(k.procs, p, F_ARGS);
   let top = w % 17592186044416;
   let alen = w / 17592186044416;
-  if alen == 0 || top < 320 {
+  if alen == 0 || top < 336 {
     return 0;
   }
   let r = auxv_random(&mut k, p, top);
@@ -4066,8 +4073,8 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
     // debugger asks for AT_ENTRY to find where a PIE program was loaded.
     let w = pget(k.procs, mp, F_ARGS);
     let top = w % 17592186044416;
-    if w / 17592186044416 != 0 && top >= 320 {
-      if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, mp, USER_BASE + top - 320, &mut k.fs.xfer, 320) == 320 {
+    if w / 17592186044416 != 0 && top >= 336 {
+      if copy_from_user(&mut k.spaces, &mut k.mem, k.anon, mp, USER_BASE + top - 336, &mut k.fs.xfer, 336) == 336 {
         let mut j = 0;
         let mut found = false;
         while j < 8 && !found
@@ -4081,20 +4088,20 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
         }
         if found {
           let mut e = j;
-          while e < 38 && rd64(k.fs.xfer, 8 * e) != 0
-            invariant j <= e && e <= 39 && blen(k.fs.xfer) == XBUF
+          while e < 40 && rd64(k.fs.xfer, 8 * e) != 0
+            invariant j <= e && e <= 41 && blen(k.fs.xfer) == XBUF
           {
             e = e + 2;
           }
           let n = 8 * (e + 2 - j);
           let mut i = 0;
-          while i < n && i < 320
-            invariant i <= 320 && 8 * j + i <= 8 * 7 + 320 && blen(o) == PROC_OUT && blen(k.fs.xfer) == XBUF
+          while i < n && i < 336
+            invariant i <= 336 && 8 * j + i <= 8 * 7 + 336 && blen(o) == PROC_OUT && blen(k.fs.xfer) == XBUF
           {
             bset(&mut o, i, bget(k.fs.xfer, 8 * j + i));
             i = i + 1;
           }
-          return smaller(n, 320);
+          return smaller(n, 336);
         }
       }
     }
