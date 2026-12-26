@@ -56,6 +56,7 @@ tests=(
   "diskfuzz|c|test/diskfuzz.py --rounds 30 --write"
   "crashsim|e|test/crashsim.py --runs 1 --boots 8 --every 8"
   "crashsim mpc|e|test/crashsim.py --workload mpc --runs 1 --boots 0 --every 4 --secs 3"
+  "crashsim names|e|test/crashsim.py --workload names --secs 6 --boots 4 --every 4"
   "crashsim sync|e|test/crashsim.py --workload sync --secs 12 --boots 9"
   "shell|a|test/shell_test.sh"
   "guide|c|test/guide_test.py"

@@ -3166,7 +3166,7 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
     }
     if what == SY_VMSTAT {
       let mut a = put_s(&mut o, 0, "nr_free_pages ");
-      a = put_n(&mut o, a, count_free(k.mem.bm));
+      a = put_n(&mut o, a, free_pages(k.mem));
       a = put_s(&mut o, a, "\nnr_file_pages ");
       a = put_n(&mut o, a, pc_count(k.fs.pc));
       a = put_s(&mut o, a, "\noom_kill ");
@@ -3588,7 +3588,7 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
   }
   if what == PF_MEMINFO && p == 0 {
     let total = pool_size(k.mem.pool) * 4;   // the RAM the pool holds
-    let free = count_free(k.mem.bm) * 4;
+    let free = free_pages(k.mem) * 4;
     let cached = smaller(pc_count(k.fs.pc), PC_N) * 4;   // the kernel gives these back when memory runs short (src/oom.bastio)
     let mut a = put_s(&mut o, 0, "MemTotal: ");
     a = put_n(&mut o, a, total);
@@ -5407,8 +5407,9 @@ fn group_size(k: &Kernel, p: u64) -> u64
   let g = tgid(k.procs, p);
   let mut n = 0;
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && n < q && kok(k)
+  let pe = pid_end(k);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && n < q && kok(k)
   {
     if in_group(k.procs, q, g) {
       n = n + 1;

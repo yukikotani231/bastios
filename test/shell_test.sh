@@ -547,6 +547,9 @@ steps = [
     # stay for the virtio and NVMe boots below.
     ("echo hl > h1; ln h1 h2; echo more >> h2; cat h1; stat -c %h h1; set -- $(ls -i h1); a=$1; set -- $(ls -i h2); [ $a = $1 ] && echo same", b"\r\nhl\r\nmore\r\n2\r\nsame\r\n", b"\n# "),
     ("rm h1; cat h2; stat -c %h h2; ls h1; rm h2; ls h2", [b"\r\nhl\r\nmore\r\n1\r\n", b"h1: No such file", b"h2: No such file"], b"\n# "),
+    # The count and the last link made are kept with the file (RamFile.nl, lk):
+    # links removed out of order, then the file's own name, then a new link.
+    ("echo m > m0; for i in 1 2 3; do ln m0 m$i; done; rm m3; stat -c %h m0; rm m0; stat -c %h m2; rm m2; ln m1 m4; stat -c %h m1; cat m4; rm m1; stat -c %h m4; rm m4; ls m1 m4", [b"\r\n3\r\n2\r\n2\r\nm\r\n1\r\n", b"m1: No such file", b"m4: No such file"], b"\n# "),
     # Named pipes are files: listed with type p, renamed and removed like
     # any file, and kept on the disk across boots (disk/pf, for the virtio
     # boot below).
@@ -1207,6 +1210,8 @@ if booted and off and booted.group(1) == off.group(1):
     print(f"ok   all {off.group(1).decode()} pages back in the pool at power off")
 else:
     print("FAIL pages at power off:", booted and booted.group(1), off and off.group(1)); fails += 1
+if b"free page count is wrong" in out:
+    print("FAIL the kept count of free pages is not the true one at power off"); fails += 1
 try:
     code = qemu.wait(timeout=max(1, deadline - time.time()))
 except subprocess.TimeoutExpired:

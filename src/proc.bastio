@@ -1303,6 +1303,7 @@ struct Kernel {
   mstr: Bytes,          // the mounts' paths, and the logical path of the last lookup
   xab: Bytes,           // the extended attributes' names and values: empty until the first is set, then XAB_LEN bytes
   naps: bool,           // a process may be in TIMEWAIT: false lets sleepers_wake skip its scan
+  found: u64,           // the file the last lx_follow ended at, its handle + 1, when the walk had to look the whole name up to tell (0: it did not): for a caller that asks about that name at once (found_f), so that it is hashed once
   undo_hi: u64,         // one past the highest SEM_UNDO entry ever made (undo_find): no later one is in use (sem_exit and undo_clear stop there)
   mt_hi: u64,           // one past the highest mount entry ever given to a namespace (me_set): no later one is in use
   pid_hi: u64,          // one past the highest process id ever handed out by new_pid_from: every row from there on is FREE (scans for a ready process stop there)
@@ -1680,6 +1681,34 @@ fn pid_taken(procs: &Buf, pid: u64, hi: u64) -> bool
   requires ptab_ok(procs) && pid < NPROC
 {
   return state(procs, pid) != FREE || id_names_group(procs, pid, hi);
+}
+
+/// n, kept in the range a walk over the process table (from 1) can end at.
+fn walk_end(n: u64) -> u64
+  ensures 1 <= result && result <= NPROC
+{
+  if n == 0 {
+    return 1;
+  }
+  if n > NPROC {
+    return NPROC;
+  }
+  return n;
+}
+
+/// Where a walk over the process table can stop: every row from there on
+/// has never been used (Kernel.pid_hi).
+fn pid_end(k: &Kernel) -> u64
+  ensures 1 <= result && result <= NPROC
+{
+  return walk_end(k.pid_hi);
+}
+
+/// The same for a function that has only the table, which grows as it fills.
+fn procs_end(procs: &Buf) -> u64
+  ensures 1 <= result && result <= NPROC
+{
+  return walk_end(len(procs) / STRIDE);
 }
 
 /// A FREE process id the table has a row for, searching from `from` on and

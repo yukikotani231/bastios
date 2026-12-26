@@ -319,7 +319,7 @@ fn lx_ustat(k: &mut Kernel, pid: u64, dev: u64, buf: u64) -> u64
   if dev % 0x100000000 != 0 {
     return EINVAL;                          // no mounted file system has that device
   }
-  let nfree = smaller(count_free(k.mem.bm), 0x7FFFFFFF);
+  let nfree = smaller(free_pages(k.mem), 0x7FFFFFFF);
   lx_fill(&mut k, 0, USTAT_SIZE);
   xfer_u64(&mut k.fs.xfer, 0, nfree);       // f_tfree (an int)
   xfer_u64(&mut k.fs.xfer, 8, NFILES);      // f_tinode

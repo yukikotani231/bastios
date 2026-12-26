@@ -680,8 +680,9 @@ fn group_time(procs: &Buf, sys: &Buf, p: u64, i: u64) -> u64
     return sat_add(t, get(sys, SYS_TM + 3 * g));
   }
   let mut q = 1;
-  while q < NPROC
-    invariant 1 <= q && q <= NPROC && ptab_ok(procs) && len(sys) == SYS_LEN
+  let pe = procs_end(procs);
+  while q < pe
+    invariant 1 <= q && q <= pe && pe <= NPROC && ptab_ok(procs) && len(sys) == SYS_LEN
   {
     if q == g || in_group(procs, q, g) {
       if i == 0 {
@@ -721,8 +722,9 @@ fn nproc_check(k: &Kernel, pid: u64) -> u64
   let lim = rl_cur(k, pid, RLIMIT_NPROC);
   let mut n = 0;
   let mut p = 1;
-  while p < NPROC
-    invariant 1 <= p && p <= NPROC && n < p
+  let pe = pid_end(k);
+  while p < pe
+    invariant 1 <= p && p <= pe && pe <= NPROC && n < p
   {
     if state(k.procs, p) != FREE && pget(k.procs, p, F_UID) % 0x100000000 == uid {
       n = n + 1;

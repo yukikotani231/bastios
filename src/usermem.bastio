@@ -925,5 +925,5 @@ fn l3_next(l3: &mut PageTable, q: u64) -> u64
   requires pt_level(l3) == 3 && q < WSEG_PAGES
   ensures q <= result && result <= WSEG_PAGES
 {
-  return w_next(&mut l3, q);
+  return w_next(&mut l3, q, WSEG_PAGES);
 }
