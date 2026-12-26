@@ -56,6 +56,6 @@ mode, so a normal system gains no new way to touch a raw disk.
 
 ## Testing
 
-`test/install_test.py [bios|uefi] [virtio|nvme|ahci]` runs the whole path in
+`test/install_test.py [bios|uefi] [virtio|nvme|ahci|sd|emmc]` runs the whole path in
 QEMU: install onto a blank disk, check the GPT and the EFI system partition on
 the host, then boot the disk alone and run Alpine's shell.

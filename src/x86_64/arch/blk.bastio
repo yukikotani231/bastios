@@ -1,8 +1,9 @@
 // The disk under the file system: the BastiOS partition of a USB stick on
 // the xHCI controller when there is one (see src/xhci.bastio and
 // blk_find), else an NVMe drive when the machine has one, else a virtio
-// block device, else a SATA disk on an AHCI controller (all four move
-// sectors by DMA), otherwise the ATA drive on the legacy IDE ports
+// block device, else a SATA disk on an AHCI controller, else an eMMC chip or
+// SD card on an SDHCI controller (all five move sectors by DMA), otherwise
+// the ATA drive on the legacy IDE ports
 // (programmed I/O). All of them read and write one 512-byte sector,
 // or one 4 KiB block of eight sectors with a single command, into a byte
 // buffer.
@@ -14,6 +15,8 @@ import "virtio_blk.bastio";
 import "virtio_mmio.bastio";
 import "nvme.bastio";
 import "ahci.bastio";
+import "sdhci.bastio";
+import "arch/scc.bastio";
 import "lapic.bastio";
 import "xhci.bastio";
 import "loopblk.bastio";
@@ -21,10 +24,12 @@ import "loopblk.bastio";
 const VIRTIO_PORTS_LO: u64 = 0x1000;  // PCI I/O BARs sit above the legacy ports
 const NVME_AT: u64 = 24;              // the NVMe drive's five pages: 24 .. 28
 const AHCI_AT: u64 = 29;              // the AHCI controller's two pages: 29, 30
+const SDH_AT: u64 = AHCI_AT;          // an SDHCI controller's two: AHCI's, which gave them back
+const SDH_EXTRA_AT: u64 = 64;         // and its batches' from here up: past every driver's numbered pages, low enough for it
 const VIRTIO_DATA_AT: u64 = 31;       // virtio's block data page (its others are 0 .. 3)
 
-enum Blk { Ata(Ata), Virtio(Virtio), Nvme(Nvme), Ahci(Ahci), Usb(Xhci), Loop(LoopDev) }
-enum Drive { None, Nvme(Nvme), Ahci(Ahci) }
+enum Blk { Ata(Ata), Virtio(Virtio), Nvme(Nvme), Ahci(Ahci), Usb(Xhci), Sd(Sdhci), Loop(LoopDev) }
+enum Drive { None, Nvme(Nvme), Ahci(Ahci), Sd(Sdhci) }
 
 /// Does the disk driver hold I/O port k in the PCI range?
 spec fn blk_holds(b: &Blk, k: u64) -> bool {
@@ -34,7 +39,7 @@ spec fn blk_holds(b: &Blk, k: u64) -> bool {
 spec fn blk_ok(b: &Blk) -> bool {
   (b is Blk::Ata ==> ata_ok(b.Ata)) && (b is Blk::Virtio ==> virtio_ok(b.Virtio))
   && (b is Blk::Nvme ==> nvme_ok(b.Nvme)) && (b is Blk::Ahci ==> ahci_ok(b.Ahci))
-  && (b is Blk::Usb ==> xhci_ok(b.Usb))
+  && (b is Blk::Usb ==> xhci_ok(b.Usb)) && (b is Blk::Sd ==> sdh_ok(b.Sd))
   && (b is Blk::Loop ==> loopdev_ok(b.Loop))
 }
 
@@ -43,11 +48,13 @@ spec fn blk_claims(b: &Blk, a: u64) -> bool {
   (b is Blk::Virtio && vt_claims(b.Virtio.io, a))
   || (b is Blk::Nvme && mmio_base(b.Nvme.regs) <= a && a < mmio_base(b.Nvme.regs) + mmio_len(b.Nvme.regs))
   || (b is Blk::Ahci && mmio_base(b.Ahci.regs) <= a && a < mmio_base(b.Ahci.regs) + mmio_len(b.Ahci.regs))
+  || (b is Blk::Sd && mmio_base(b.Sd.regs) <= a && a < mmio_base(b.Sd.regs) + mmio_len(b.Sd.regs))
 }
 
 spec fn drive_claims(d: &Drive, a: u64) -> bool {
   (d is Drive::Nvme && mmio_base(d.Nvme.regs) <= a && a < mmio_base(d.Nvme.regs) + mmio_len(d.Nvme.regs))
   || (d is Drive::Ahci && mmio_base(d.Ahci.regs) <= a && a < mmio_base(d.Ahci.regs) + mmio_len(d.Ahci.regs))
+  || (d is Drive::Sd && mmio_base(d.Sd.regs) <= a && a < mmio_base(d.Sd.regs) + mmio_len(d.Sd.regs))
 }
 
 /// `take_page`, also saying that every other page's entry is unchanged, so
@@ -116,7 +123,7 @@ fn take_extras(m: &mut Mem, want: u64) -> Extras
 fn nvme_find(pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, lo2: u64, hi2: u64, msi: u64, why: &mut u64) -> Drive
   requires pci_ok(pci) && mem_ok(m) && msi <= 4294967295
   requires forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) ==> mmio_free(win, a)
-  ensures mem_ok(m) && (result is Drive::Nvme ==> nvme_ok(result.Nvme)) && !(result is Drive::Ahci)
+  ensures mem_ok(m) && (result is Drive::Nvme ==> nvme_ok(result.Nvme)) && !(result is Drive::Ahci) && !(result is Drive::Sd)
   ensures forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) && !drive_claims(result, a) ==> mmio_free(win, a)
 {
   let dev = pci_find_class(&mut pci, NVME_CLASS);
@@ -193,7 +200,7 @@ fn nvme_find(pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, 
 fn ahci_find(pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, lo2: u64, hi2: u64, msi: u64, reset: bool) -> Drive
   requires pci_ok(pci) && mem_ok(m) && msi <= 4294967295
   requires forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) ==> mmio_free(win, a)
-  ensures mem_ok(m) && (result is Drive::Ahci ==> ahci_ok(result.Ahci)) && !(result is Drive::Nvme)
+  ensures mem_ok(m) && (result is Drive::Ahci ==> ahci_ok(result.Ahci)) && !(result is Drive::Nvme) && !(result is Drive::Sd)
   ensures forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) && !drive_claims(result, a) ==> mmio_free(win, a)
 {
   let dev = pci_find_class(&mut pci, AHCI_CLASS);
@@ -230,6 +237,118 @@ fn ahci_find(pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, 
     ahci_irq_on(&mut h);
   }
   return Drive::Ahci(h);
+}
+
+/// Page i for an SDHCI controller's batched commands, if it is a free one
+/// and within its reach.
+fn sdhci_page(m: &mut Mem, i: u64) -> Extra
+  requires mem_ok(m)
+  ensures mem_ok(m)
+{
+  if i < len(m.bm) && get(m.bm, i) == 1 {
+    return sdh_extra(&mut m, take_low_page(&mut m, i));
+  }
+  return Extra::None;
+}
+
+/// The first PCI function of an SDHCI controller from `from` on, or PCI_NONE.
+fn sdhci_next(p: &mut Pci, from: u64) -> u64
+  requires pci_ok(p)
+  ensures pci_ok(p) && result <= PCI_NONE && (result == PCI_NONE || result >= from)
+{
+  let mut d = pci_class_from(&mut p, SDHCI_CLASS + 1, from);
+  let e = pci_class_from(&mut p, SDHCI_CLASS, from);
+  if e < d {
+    d = e;
+  }
+  return d;
+}
+
+/// Starts the card on the SDHCI controller whose registers are at `at`, if
+/// they lie in the device window clear of lo .. hi and lo2 .. hi2 and the two
+/// pages from SDH_AT are free; else none (and everything it claimed or took
+/// is back), with the reason in `why`.
+fn sdhci_at(m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, lo2: u64, hi2: u64, at: u64, why: &mut u64) -> Drive
+  requires mem_ok(m) && at <= WIN_TOP
+  requires forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) ==> mmio_free(win, a)
+  ensures mem_ok(m) && (result is Drive::Sd ==> sdh_ok(result.Sd)) && !(result is Drive::Nvme) && !(result is Drive::Ahci)
+  ensures forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) && !drive_claims(result, a) ==> mmio_free(win, a)
+{
+  if at % 256 != 0 || !(at + SDH_LEN <= lo || at >= hi) || !(at + SDH_LEN <= lo2 || at >= hi2)
+    || !((at >= WIN_LO && at + SDH_LEN <= WIN_LOW_TOP) || (at >= WIN_HIGH && at + SDH_LEN <= WIN_TOP)) {
+    why = SDW_BAR;
+    return Drive::None;
+  }
+  if !pages_free(m, SDH_AT, SDH_PAGES) {
+    why = SDW_PAGES;
+    return Drive::None;
+  }
+  let f0 = take_low_page(&mut m, SDH_AT);
+  let f1 = take_low_page(&mut m, SDH_AT + 1);
+  let mut h = sdh_new(mmio_claim(&mut win, at, SDH_LEN), f0, f1, &mut why);
+  if h.sectors == 0 {
+    mmio_release(&mut win, sdh_free(h, &mut m));
+    return Drive::None;
+  }
+  // The pages of batched commands, from the low end of the pool: the
+  // controller cannot reach the top of a large one.
+  let mut extra = vec_new[Extra]();
+  let mut pages = 0;
+  let mut i = SDH_EXTRA_AT;
+  while vec_len(extra) < VIO_BATCH - 1
+    invariant mem_ok(m) && vlen(extra) <= VIO_BATCH - 1 && pages <= vlen(extra)
+  {
+    while i < len(m.bm) && get(m.bm, i) != 1
+      invariant mem_ok(m)
+    {
+      i = i + 1;
+    }
+    match sdhci_page(&mut m, i) {
+      Extra::None => {
+        i = len(m.bm);
+        vec_push(&mut extra, Extra::None);
+      },
+      Extra::Page(d) => {
+        vec_push(&mut extra, Extra::Page(d));
+        pages = pages + 1;
+      },
+    }
+  }
+  sdh_install(&mut h, extra, pages);
+  return Drive::Sd(h);
+}
+
+/// The first SDHCI controller with a card or an eMMC chip: the one whose
+/// registers are at `at` if that is not 0 (the boot option `sdhci=`), else
+/// each one on PCI, the one Atom firmware hides included (scc_unhide).
+/// `why`: why the last one looked at was not used, 0 if there is none.
+fn sdhci_find(pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, lo2: u64, hi2: u64, at: u64, why: &mut u64) -> Drive
+  requires pci_ok(pci) && mem_ok(m) && at <= WIN_TOP
+  requires forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) ==> mmio_free(win, a)
+  ensures mem_ok(m) && pci_ok(pci) && (result is Drive::Sd ==> sdh_ok(result.Sd)) && !(result is Drive::Nvme) && !(result is Drive::Ahci)
+  ensures forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) && !drive_claims(result, a) ==> mmio_free(win, a)
+{
+  if at != 0 {
+    return sdhci_at(&mut m, &mut win, lo, hi, lo2, hi2, at, &mut why);
+  }
+  scc_unhide(&mut pci);
+  let mut dev = sdhci_next(&mut pci, 0);
+  while dev < PCI_NONE
+    invariant pci_ok(pci) && mem_ok(m)
+    invariant forall a: u64 :: bar_space(a) && !(lo <= a && a < hi) && !(lo2 <= a && a < hi2) ==> mmio_free(win, a)
+  {
+    pci_enable(&mut pci, dev);
+    pci_wake(&mut pci, dev);
+    let bar = pci_mem_bar64(&mut pci, dev);
+    match sdhci_at(&mut m, &mut win, lo, hi, lo2, hi2, bar, &mut why) {
+      Drive::Sd(h) => { return Drive::Sd(h); },
+      Drive::Nvme(n) => { unreachable; },
+      Drive::Ahci(h) => { unreachable; },
+      Drive::None => {},
+    }
+    dev = sdhci_next(&mut pci, dev + 1);
+  }
+  return Drive::None;
 }
 
 /// Turns MSI-X on for virtio device `dev` (enabled) with message 0 going
@@ -339,12 +458,12 @@ fn virtio_blk_mmio(m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, lo2: u64,
 /// Picks the disk, from devices clear of lo .. hi and lo2 .. hi2 in the
 /// device window: an NVMe drive (see `nvme_find`), else the first virtio
 /// block device on PCI, given the four lowest pages for its queue and
-/// request and page 31 for block data, else a SATA disk on AHCI (see `ahci_find`), or else the ATA
-/// drive. `msi` is where a device's interrupt messages go (0 for none).
+/// request and page 31 for block data, else a SATA disk on AHCI (see `ahci_find`), else an eMMC
+/// chip or SD card (see `sdhci_find`, which takes `sd_at` and `sd_why`), or else the ATA drive. `msi` is where a device's interrupt messages go (0 for none).
 fn blk_new(ports: &mut Ports, pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, lo2: u64, hi2: u64, msi: u64,
-  plo: u64, phi: u64, reset: bool, vm: VmWhere, why: &mut u64) -> Blk
+  plo: u64, phi: u64, reset: bool, vm: VmWhere, why: &mut u64, sd_at: u64, sd_why: &mut u64) -> Blk
   requires vmw_ok(vm)
-  requires pci_ok(pci) && mem_ok(m) && msi <= 4294967295
+  requires pci_ok(pci) && mem_ok(m) && msi <= 4294967295 && sd_at <= WIN_TOP
   requires forall k: u64 :: ATA_IO <= k && k < ATA_IO + 8 ==> port_free(ports, k)
   requires port_free(ports, ATA_CTL)
   requires forall k: u64 :: VIRTIO_PORTS_LO <= k && k < 65536 && !(plo <= k && k < phi) ==> port_free(ports, k)
@@ -357,6 +476,7 @@ fn blk_new(ports: &mut Ports, pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, l
   match nv {
     Drive::Nvme(n) => { return Blk::Nvme(n); },
     Drive::Ahci(h) => { unreachable; },
+    Drive::Sd(h) => { unreachable; },
     Drive::None => {},
   }
   let dev = pci_find(&mut pci, VIRTIO_VENDOR, VIRTIO_BLK);
@@ -381,6 +501,13 @@ fn blk_new(ports: &mut Ports, pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, l
   match sd {
     Drive::Ahci(h) => { return Blk::Ahci(h); },
     Drive::Nvme(n) => { unreachable; },
+    Drive::Sd(h) => { unreachable; },
+    Drive::None => {},
+  }
+  match sdhci_find(&mut pci, &mut m, &mut win, lo, hi, lo2, hi2, sd_at, &mut sd_why) {
+    Drive::Sd(h) => { return Blk::Sd(h); },
+    Drive::Nvme(n) => { unreachable; },
+    Drive::Ahci(h) => { unreachable; },
     Drive::None => {},
   }
   return Blk::Ata(ata_new(&mut ports));
@@ -392,9 +519,9 @@ fn blk_new(ports: &mut Ports, pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, l
 /// A stick booted from is the one the user chose, so it goes before the
 /// machine's own disks, which are then left untouched.
 fn blk_find(ports: &mut Ports, pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, lo: u64, hi: u64, lo2: u64, hi2: u64, msi: u64, u: &mut Usb,
-  plo: u64, phi: u64, reset: bool, vm: VmWhere, why: &mut u64) -> Blk
+  plo: u64, phi: u64, reset: bool, vm: VmWhere, why: &mut u64, sd_at: u64, sd_why: &mut u64) -> Blk
   requires vmw_ok(vm)
-  requires pci_ok(pci) && mem_ok(m) && msi <= 4294967295 && usb_ok(u)
+  requires pci_ok(pci) && mem_ok(m) && msi <= 4294967295 && usb_ok(u) && sd_at <= WIN_TOP
   requires forall k: u64 :: ATA_IO <= k && k < ATA_IO + 8 ==> port_free(ports, k)
   requires port_free(ports, ATA_CTL)
   requires forall k: u64 :: VIRTIO_PORTS_LO <= k && k < 65536 && !(plo <= k && k < phi) ==> port_free(ports, k)
@@ -413,7 +540,7 @@ fn blk_find(ports: &mut Ports, pci: &mut Pci, m: &mut Mem, win: &mut MmioSpace, 
     },
     Usb::None => { u = Usb::None; },
   }
-  return blk_new(&mut ports, &mut pci, &mut m, &mut win, lo, hi, lo2, hi2, msi, plo, phi, reset, vm, &mut why);
+  return blk_new(&mut ports, &mut pci, &mut m, &mut win, lo, hi, lo2, hi2, msi, plo, phi, reset, vm, &mut why, sd_at, &mut sd_why);
 }
 
 /// Does the disk raise V_DISK when a command started by blk_begin ends?
@@ -425,6 +552,7 @@ fn blk_irq(b: &Blk) -> bool {
     Blk::Ata(a) => { return false; },
     Blk::Virtio(v) => { return v.irq; },
     Blk::Usb(x) => { return x.irq; },
+    Blk::Sd(h) => { return false; },
     Blk::Loop(l) => { return false; },
   }
 }
@@ -441,15 +569,17 @@ fn blk_free(ports: &mut Ports, win: &mut MmioSpace, b: Blk, m: &mut Mem)
     Blk::Nvme(n) => { mmio_release(&mut win, nvme_free(n, &mut m)); },
     Blk::Ahci(h) => { mmio_release(&mut win, ahci_free(h, &mut m)); },
     Blk::Usb(x) => { mmio_release(&mut win, xhci_free(x, &mut m)); },
+    Blk::Sd(h) => { mmio_release(&mut win, sdh_free(h, &mut m)); },
     Blk::Loop(l) => { loopdev_free(l, &mut m); },
   }
 }
 
 /// The device-window block the disk driver holds, as lo .. hi (empty
-/// unless it is NVMe or AHCI).
+/// unless it is NVMe, AHCI, SDHCI or virtio over MMIO).
 fn blk_mmio_lo(b: &Blk) -> u64
   ensures b is Blk::Nvme ==> result == mmio_base(b.Nvme.regs)
   ensures b is Blk::Ahci ==> result == mmio_base(b.Ahci.regs)
+  ensures b is Blk::Sd ==> result == mmio_base(b.Sd.regs)
   ensures b is Blk::Virtio && b.Virtio.io is Vt::Mem ==> result == mmio_base(b.Virtio.io.Mem.regs)
 {
   match b {
@@ -458,6 +588,7 @@ fn blk_mmio_lo(b: &Blk) -> u64
     Blk::Ata(a) => { return 0; },
     Blk::Virtio(v) => { return vt_mmio_lo(v.io); },
     Blk::Usb(x) => { return 0; },
+    Blk::Sd(h) => { return mmio_base(h.regs); },
     Blk::Loop(l) => { return 0; },
   }
 }
@@ -465,8 +596,9 @@ fn blk_mmio_lo(b: &Blk) -> u64
 fn blk_mmio_hi(b: &Blk) -> u64
   ensures b is Blk::Nvme ==> result == mmio_base(b.Nvme.regs) + mmio_len(b.Nvme.regs)
   ensures b is Blk::Ahci ==> result == mmio_base(b.Ahci.regs) + mmio_len(b.Ahci.regs)
+  ensures b is Blk::Sd ==> result == mmio_base(b.Sd.regs) + mmio_len(b.Sd.regs)
   ensures b is Blk::Virtio && b.Virtio.io is Vt::Mem ==> result == mmio_base(b.Virtio.io.Mem.regs) + mmio_len(b.Virtio.io.Mem.regs)
-  ensures !(b is Blk::Nvme) && !(b is Blk::Ahci) && !(b is Blk::Virtio && b.Virtio.io is Vt::Mem) ==> result == 0
+  ensures !(b is Blk::Nvme) && !(b is Blk::Ahci) && !(b is Blk::Sd) && !(b is Blk::Virtio && b.Virtio.io is Vt::Mem) ==> result == 0
 {
   match b {
     Blk::Nvme(n) => { return mmio_base(n.regs) + mmio_len(n.regs); },
@@ -474,6 +606,7 @@ fn blk_mmio_hi(b: &Blk) -> u64
     Blk::Ata(a) => { return 0; },
     Blk::Virtio(v) => { return vt_mmio_hi(v.io); },
     Blk::Usb(x) => { return 0; },
+    Blk::Sd(h) => { return mmio_base(h.regs) + mmio_len(h.regs); },
     Blk::Loop(l) => { return 0; },
   }
 }
@@ -489,6 +622,7 @@ fn blk_ports_lo(b: &Blk) -> u64
     Blk::Nvme(n) => { return 0; },
     Blk::Ahci(h) => { return 0; },
     Blk::Usb(x) => { return 0; },
+    Blk::Sd(h) => { return 0; },
     Blk::Loop(l) => { return 0; },
   }
 }
@@ -503,6 +637,7 @@ fn blk_ports_hi(b: &Blk) -> u64
     Blk::Nvme(n) => { return 0; },
     Blk::Ahci(h) => { return 0; },
     Blk::Usb(x) => { return 0; },
+    Blk::Sd(h) => { return 0; },
     Blk::Loop(l) => { return 0; },
   }
 }
@@ -517,6 +652,30 @@ fn blk_is_nvme(b: &Blk) -> bool {
 
 fn blk_is_ahci(b: &Blk) -> bool {
   return b is Blk::Ahci;
+}
+
+fn blk_is_sd(b: &Blk) -> bool {
+  return b is Blk::Sd;
+}
+
+/// For the boot log: 1 if the SDHCI disk is an eMMC chip, not an SD card,
+/// plus 2 times its data lines, plus 32 times its clock in kHz.
+fn blk_sd_mode(b: &Blk) -> u64 {
+  match b {
+    Blk::Sd(h) => {
+      let mut v = h.width % 16 * 2 + h.khz % 1000000 * 32;
+      if h.mmc {
+        v = v + 1;
+      }
+      return v;
+    },
+    Blk::Ata(a) => { return 0; },
+    Blk::Virtio(v) => { return 0; },
+    Blk::Nvme(n) => { return 0; },
+    Blk::Ahci(h) => { return 0; },
+    Blk::Usb(x) => { return 0; },
+    Blk::Loop(l) => { return 0; },
+  }
 }
 
 fn blk_is_usb(b: &Blk) -> bool {
@@ -540,6 +699,7 @@ fn blk_kbd_poll(b: &mut Blk) -> u64
     Blk::Virtio(v) => { b = Blk::Virtio(v); return 256; },
     Blk::Nvme(n) => { b = Blk::Nvme(n); return 256; },
     Blk::Ahci(h) => { b = Blk::Ahci(h); return 256; },
+    Blk::Sd(h) => { b = Blk::Sd(h); return 256; },
     Blk::Loop(l) => { b = Blk::Loop(l); return 256; },
   }
 }
@@ -552,6 +712,7 @@ fn blk_kbd(b: &Blk) -> bool {
     Blk::Virtio(v) => { return false; },
     Blk::Nvme(n) => { return false; },
     Blk::Ahci(h) => { return false; },
+    Blk::Sd(h) => { return false; },
     Blk::Loop(l) => { return false; },
   }
 }
@@ -564,6 +725,7 @@ fn blk_mouse(b: &Blk) -> bool {
     Blk::Virtio(v) => { return false; },
     Blk::Nvme(n) => { return false; },
     Blk::Ahci(h) => { return false; },
+    Blk::Sd(h) => { return false; },
     Blk::Loop(l) => { return false; },
   }
 }
@@ -579,6 +741,7 @@ fn blk_ser(b: &Blk) -> u64
     Blk::Virtio(v) => { return SER_NONE; },
     Blk::Nvme(n) => { return SER_NONE; },
     Blk::Ahci(h) => { return SER_NONE; },
+    Blk::Sd(h) => { return SER_NONE; },
     Blk::Loop(l) => { return SER_NONE; },
   }
 }
@@ -599,6 +762,7 @@ fn blk_ser_send(b: &mut Blk, src: &Bytes, n: u64) -> u64
     Blk::Virtio(v) => { b = Blk::Virtio(v); return 0; },
     Blk::Nvme(nv) => { b = Blk::Nvme(nv); return 0; },
     Blk::Ahci(h) => { b = Blk::Ahci(h); return 0; },
+    Blk::Sd(h) => { b = Blk::Sd(h); return 0; },
     Blk::Loop(l) => { b = Blk::Loop(l); return 0; },
   }
 }
@@ -611,6 +775,7 @@ fn blk_sectors(b: &Blk) -> u64 {
     Blk::Nvme(n) => { return n.sectors; },
     Blk::Ahci(h) => { return h.sectors; },
     Blk::Usb(x) => { return x.sectors; },
+    Blk::Sd(h) => { return h.sectors; },
     Blk::Loop(l) => { return l.sectors; },
   }
 }
@@ -645,6 +810,11 @@ fn blk_read(b: &mut Blk, lba: u64, buf: &mut Bytes) -> bool
     Blk::Usb(mut x) => {
       let ok = usbd_read(&mut x, lba, &mut buf);
       b = Blk::Usb(x);
+      return ok;
+    },
+    Blk::Sd(mut h) => {
+      let ok = sdh_read(&mut h, lba, &mut buf);
+      b = Blk::Sd(h);
       return ok;
     },
     Blk::Loop(mut l) => {
@@ -685,6 +855,11 @@ fn blk_write(b: &mut Blk, lba: u64, buf: &Bytes) -> bool
     Blk::Usb(mut x) => {
       let ok = usbd_write(&mut x, lba, buf);
       b = Blk::Usb(x);
+      return ok;
+    },
+    Blk::Sd(mut h) => {
+      let ok = sdh_write(&mut h, lba, buf);
+      b = Blk::Sd(h);
       return ok;
     },
     Blk::Loop(mut l) => {
@@ -728,6 +903,11 @@ fn blk_read_block(b: &mut Blk, lba: u64, out: &mut Bytes, at: u64) -> bool
       b = Blk::Usb(x);
       return ok;
     },
+    Blk::Sd(mut h) => {
+      let ok = sdh_read_block(&mut h, lba, &mut out, at);
+      b = Blk::Sd(h);
+      return ok;
+    },
     Blk::Loop(mut l) => {
       let ok = loopdev_read_block(&mut l, lba, &mut out, at);
       b = Blk::Loop(l);
@@ -767,6 +947,11 @@ fn blk_write_block(b: &mut Blk, lba: u64, src: &Bytes, at: u64) -> bool
     Blk::Usb(mut x) => {
       let ok = usbd_write_block(&mut x, lba, src, at);
       b = Blk::Usb(x);
+      return ok;
+    },
+    Blk::Sd(mut h) => {
+      let ok = sdh_write_block(&mut h, lba, src, at);
+      b = Blk::Sd(h);
       return ok;
     },
     Blk::Loop(mut l) => {
@@ -816,6 +1001,11 @@ fn blk_begin(b: &mut Blk, op: u64, lba: u64, buf: &mut Bytes, at: u64) -> bool
       b = Blk::Usb(x);
       return ok;
     },
+    Blk::Sd(mut h) => {
+      let ok = sdh_begin(&mut h, op, lba, buf, at);
+      b = Blk::Sd(h);
+      return ok;
+    },
     Blk::Loop(mut l) => {
       let ok = loopdev_begin(&mut l, op, lba, &mut buf, at);
       b = Blk::Loop(l);
@@ -837,6 +1027,7 @@ fn blk_room(b: &Blk, lba: u64, want: u64) -> u64
     Blk::Nvme(n) => { return nvme_room(n, lba, want); },
     Blk::Ahci(h) => { return ahci_room(h, lba, want); },
     Blk::Usb(x) => { return 1; },
+    Blk::Sd(h) => { return sdh_room(h, lba, want); },
     Blk::Loop(l) => { return 1; },
   }
 }
@@ -866,6 +1057,11 @@ fn blk_begin_n(b: &mut Blk, lba: u64, n: u64, wr: bool) -> bool
       return ok;
     },
     Blk::Usb(x) => { b = Blk::Usb(x); return false; },
+    Blk::Sd(mut h) => {
+      let ok = sdh_begin_n(&mut h, lba, n, wr);
+      b = Blk::Sd(h);
+      return ok;
+    },
     Blk::Loop(l) => { b = Blk::Loop(l); return false; },
   }
 }
@@ -894,6 +1090,11 @@ fn blk_stage(b: &mut Blk, j: u64, buf: &Bytes, at: u64) -> bool
       return ok;
     },
     Blk::Usb(x) => { b = Blk::Usb(x); return false; },
+    Blk::Sd(mut h) => {
+      let ok = sdh_stage(&mut h, j, buf, at);
+      b = Blk::Sd(h);
+      return ok;
+    },
     Blk::Loop(l) => { b = Blk::Loop(l); return false; },
   }
 }
@@ -918,6 +1119,10 @@ fn blk_fetch_n(b: &mut Blk, j: u64, buf: &mut Bytes, at: u64)
       b = Blk::Ahci(h);
     },
     Blk::Usb(x) => { b = Blk::Usb(x); },
+    Blk::Sd(mut h) => {
+      sdh_fetch_n(&mut h, j, &mut buf, at);
+      b = Blk::Sd(h);
+    },
     Blk::Loop(l) => { b = Blk::Loop(l); },
   }
 }
@@ -954,6 +1159,11 @@ fn blk_poll(b: &mut Blk) -> u64
       b = Blk::Usb(x);
       return r;
     },
+    Blk::Sd(mut h) => {
+      let r = sdh_step(&mut h);
+      b = Blk::Sd(h);
+      return r;
+    },
     Blk::Loop(mut l) => {
       let r = loopdev_poll(&mut l);
       b = Blk::Loop(l);
@@ -986,6 +1196,10 @@ fn blk_fetch(b: &mut Blk, buf: &mut Bytes, at: u64)
       usbd_fetch(&mut x, &mut buf, at);
       b = Blk::Usb(x);
     },
+    Blk::Sd(mut h) => {
+      sdh_fetch(&mut h, &mut buf, at);
+      b = Blk::Sd(h);
+    },
     Blk::Loop(l) => { b = Blk::Loop(l); },   // loopdev_begin read it already
   }
 }
@@ -1001,6 +1215,7 @@ fn blk_loop_swap(prev: Blk, pages: Vec[Slot], size: u64) -> LoSwap
   ensures blk_ok(result.dev)
 {
   match prev {
+    Blk::Sd(x) => { return LoSwap { dev: Blk::Sd(x), pages: pages, swapped: false }; },
     Blk::Loop(l) => {
       return LoSwap { dev: Blk::Loop(loopdev_new(pages, size)), pages: l.pages, swapped: true };
     },

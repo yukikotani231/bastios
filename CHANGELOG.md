@@ -15,6 +15,7 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- An eMMC chip or SD card on an SDHCI controller as the disk (`src/sdhci.bastio`), after NVMe, virtio and AHCI: ADMA2, high speed (up to 52 MHz) on 8, 4 or 1 data lines, up to 32 blocks a command, polled. A write is reported done only once the card says it has programmed it, so a flush has nothing to do. The controller is found on PCI; the eMMC controller that the firmware of Intel's Cherry Trail and Braswell Atoms hides from PCI is made visible again first (`src/x86_64/arch/scc.bastio`, never run on hardware), and the boot option `sdhci=<address>` names a controller by hand. Not used: HS200 and the faster modes, and the card's write cache.
 - `pread64` on a `/proc` file reads its text from the offset and keeps the descriptor's position (it was `EBADF`; `maps` and `smaps`, read from a cursor, still are). The .NET runtime reads `/proc/PID/stat` this way, and `dotnet` stopped in `Process.StartTime`.
 - bterm: clipboard history. The four selections before the current one are kept in `/tmp/bwm.clip.1` to `.4`, and Alt-Shift-1 to Alt-Shift-4 paste them.
 - bwm: Keep on top in the window menu keeps a window above the others, however they are raised.
