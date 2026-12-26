@@ -209,29 +209,6 @@ fn uc_xcount(k: &Kernel, c: u64) -> u64
   return n;
 }
 
-/// Nobody will receive channel c's other descriptions, and the message's
-/// reference to each is given up (a last one stays allocated, as for the
-/// first: see the listener close).
-fn uc_keep_xtra(k: &mut Kernel, c: u64)
-  requires kok(k) && c < UX_N
-  ensures kok(k)
-{
-  let mut i = 0;
-  while i < UX_XTRA
-    invariant i <= UX_XTRA && kok(k)
-  {
-    let f = uc_xtra(k, c, i);
-    if f > 0 && f <= OFD_N {
-      let refs = of_get(k.ofd, f - 1, 1);
-      if refs > 1 {
-        of_set(&mut k.ofd, f - 1, 1, refs - 1);
-      }
-    }
-    uc_set_xtra(&mut k, c, i, 0);
-    i = i + 1;
-  }
-}
-
 /// Takes the last of channel c's other descriptions out of it and returns
 /// its descriptor value (0 when there is none); the caller drops it.
 fn uc_take_xtra(k: &mut Kernel, c: u64) -> u64
@@ -251,15 +228,15 @@ fn uc_take_xtra(k: &mut Kernel, c: u64) -> u64
 }
 
 /// A channel nobody reads any more may still hold descriptions that were
-/// in flight to it (see ux_close): hands one to unref_value, which drops
-/// them one after another, as it does for the first. Not a call of
-/// unref_one, so the kernel stays free of recursion.
+/// in flight to it (see ux_close and ux_cycles): hands one to unref_value,
+/// which drops them one after another. Not a call of unref_one, so the
+/// kernel stays free of recursion.
 fn ux_reap(k: &mut Kernel) -> u64
   requires kok(k)
   ensures kok(k)
 {
   if !k.ux_xtra {
-    return 0;                               // no channel has held an extra description since the last scan found none
+    return 0;                               // no channel has held an extra description, or lost its reader with one in flight, since the last scan found none
   }
   let mut held = false;
   let mut c = 0;
@@ -272,6 +249,13 @@ fn ux_reap(k: &mut Kernel) -> u64
         return v;
       }
     }
+    if uc_get(k, c, 2) == 0 && uc_fly(k, c) != 0 {
+      let f = uc_fly(k, c);
+      uc_set_fly(&mut k, c, 0);
+      if f <= OFD_N {
+        return FD_OFD + f - 1;
+      }
+    }
     if uc_xtra(k, c, 0) != 0 {
       held = true;                          // a channel somebody still reads holds one
     }
@@ -279,6 +263,194 @@ fn ux_reap(k: &mut Kernel) -> u64
   }
   k.ux_xtra = held;
   return 0;
+}
+
+/// Counts in m[h] the references to description h that no descriptor
+/// holds: those of messages in flight, and the one a listener's backlog has
+/// on a connection not yet accepted. Whether a unix socket is in flight.
+fn ux_held(k: &Kernel, m: &mut Buf) -> bool
+  requires kok(k) && len(m) == OFD_N
+  ensures len(m) == OFD_N
+{
+  let mut any = false;
+  let mut c = 0;
+  while c < UX_N
+    invariant c <= UX_N && len(m) == OFD_N && kok(k)
+  {
+    let mut i = 0;
+    while i <= UX_XTRA
+      invariant i <= UX_XTRA + 1 && c < UX_N && len(m) == OFD_N && kok(k)
+    {
+      let f = uc_nth(k, c, i);
+      if f > 0 && f <= OFD_N {
+        m = set(m, f - 1, sat_add(get(m, f - 1), 1));
+        any = any || of_get(k.ofd, f - 1, 0) == OF_UNIX;
+      }
+      i = i + 1;
+    }
+    c = c + 1;
+  }
+  let mut b = 0;
+  while b < UX_LIS * UX_BACKLOG
+    invariant b <= UX_LIS * UX_BACKLOG && len(m) == OFD_N && kok(k)
+  {
+    let h = ul_wait(k, b / UX_BACKLOG, b % UX_BACKLOG);
+    if h < OFD_N {
+      m = set(m, h, sat_add(get(m, h), 1));
+    }
+    b = b + 1;
+  }
+  return any;
+}
+
+/// The i-th description of the message in flight on channel c (number +
+/// 1, or 0): the first, then the others.
+fn uc_nth(k: &Kernel, c: u64, i: u64) -> u64
+  requires kok(k) && c < UX_N && i <= UX_XTRA
+{
+  if i == 0 {
+    return uc_fly(k, c);
+  }
+  return uc_xtra(k, c, i - 1);
+}
+
+/// The i-th connection waiting to be accepted from listener l, or OFD_N.
+fn ul_wait(k: &Kernel, l: u64, i: u64) -> u64
+  requires kok(k) && l < UX_LIS && i < UX_BACKLOG
+  ensures result <= OFD_N
+{
+  let st = ul_get(k, l, 0);
+  let r = ul_ring(k, l);
+  if (st != UL_LISTEN && st != UL_SEQ) || i >= r.n {
+    return OFD_N;
+  }
+  return smaller(ul_get(k, l, 4 + ring_slot(r, i)), OFD_N);
+}
+
+/// Marks 1 in m[h], unless it is marked already; whether it did.
+fn ux_mark(m: &mut Buf, h: u64) -> bool
+  requires len(m) == OFD_N && h < OFD_N
+  ensures len(m) == OFD_N
+{
+  if get(m, h) != 0 {
+    return false;
+  }
+  m = set(m, h, 1);
+  return true;
+}
+
+/// What can be received through description h, a unix socket somebody
+/// can use, is marked in m: the message in flight to it, or the connections
+/// waiting to be accepted from it. Whether that marked a new one.
+fn ux_through(k: &Kernel, m: &mut Buf, h: u64) -> bool
+  requires kok(k) && len(m) == OFD_N && h < OFD_N
+  ensures len(m) == OFD_N
+{
+  let x = of_get(k.ofd, h, 2);
+  let mode = of_get(k.ofd, h, 3) / 2 % 8;
+  let mut new = false;
+  let mut i = 0;
+  if mode == UM_CONN {
+    while i <= UX_XTRA
+      invariant i <= UX_XTRA + 1 && len(m) == OFD_N && kok(k)
+    {
+      let f = uc_nth(k, x % UX_N, i);
+      if f > 0 && f <= OFD_N && ux_mark(&mut m, f - 1) {
+        new = true;
+      }
+      i = i + 1;
+    }
+  } else if mode == UM_LISTEN && x < UX_LIS {
+    while i < UX_BACKLOG
+      invariant i <= UX_BACKLOG && len(m) == OFD_N && kok(k) && x < UX_LIS
+    {
+      let c = ul_wait(k, x, i);
+      if c < OFD_N && ux_mark(&mut m, c) {
+        new = true;
+      }
+      i = i + 1;
+    }
+  }
+  return new;
+}
+
+/// One pass over the descriptions: those marked 1 in m become 2, with
+/// what can be received through them marked. Whether anything new was.
+fn ux_spread(k: &Kernel, m: &mut Buf) -> bool
+  requires kok(k) && len(m) == OFD_N
+  ensures len(m) == OFD_N
+{
+  let mut new = false;
+  let mut h = 0;
+  while h < OFD_N
+    invariant h <= OFD_N && len(m) == OFD_N && kok(k)
+  {
+    if get(m, h) == 1 {
+      m = set(m, h, 2);
+      if of_get(k.ofd, h, 0) == OF_UNIX && ux_through(k, &mut m, h) {
+        new = true;
+      }
+    }
+    h = h + 1;
+  }
+  return new;
+}
+
+/// Unix sockets sent over each other (or one over itself) and then closed
+/// keep each other's descriptions alive, though nobody can receive them:
+/// Linux has a collector for these, and this is it. A description with a
+/// reference that is neither a message's nor a backlog's is somebody's;
+/// what can be received through one that is somebody's is too; and a socket
+/// left over will never read again, so its channel is closed for reading,
+/// and ux_reap then drops what was in flight to it. Whether it closed one.
+fn ux_cycles(k: &mut Kernel) -> bool
+  requires kok(k)
+  ensures kok(k)
+{
+  let mut m = alloc(OFD_N);
+  if !ux_held(k, &mut m) {
+    k.ux_loop = false;                      // no unix socket is in flight
+    free(m);
+    return false;
+  }
+  let mut h = 0;
+  while h < OFD_N
+    invariant h <= OFD_N && len(m) == OFD_N && kok(k)
+  {
+    let mut root = 0;
+    if of_get(k.ofd, h, 1) > get(m, h) {
+      root = 1;
+    }
+    m = set(m, h, root);
+    h = h + 1;
+  }
+  // Each pass that marks something new marks a description in flight or in
+  // a backlog, and a chain of them passes a channel each time.
+  let mut more = true;
+  let mut pass = 0;
+  while more && pass <= 2 * UX_N
+    invariant pass <= 2 * UX_N + 1 && len(m) == OFD_N && kok(k)
+  {
+    more = ux_spread(k, &mut m);
+    pass = pass + 1;
+  }
+  let mut cut = false;
+  h = 0;
+  while h < OFD_N && !more
+    invariant h <= OFD_N && len(m) == OFD_N && kok(k)
+  {
+    if get(m, h) == 0 && of_get(k.ofd, h, 0) == OF_UNIX && of_get(k.ofd, h, 3) / 2 % 8 == UM_CONN {
+      let c = of_get(k.ofd, h, 2) % UX_N;
+      if uc_fly(k, c) != 0 || uc_xtra(k, c, 0) != 0 {
+        uc_set(&mut k, c, 2, 0);
+        k.ux_xtra = true;
+        cut = true;
+      }
+    }
+    h = h + 1;
+  }
+  free(m);
+  return cut;
 }
 
 /// Process pid's credentials as SO_PEERCRED reports them: effective uid
@@ -386,6 +558,7 @@ fn uc_new(k: &mut Kernel) -> u64
   {
     c = c + 1;
   }
+  c = grant(k, c, UX_N);
   if c >= UX_N {
     return UX_N;
   }
@@ -393,8 +566,7 @@ fn uc_new(k: &mut Kernel) -> u64
   uc_set(&mut k, c, 1, 0);
   uc_set(&mut k, c, 2, 1);
   uc_set(&mut k, c, 3, 1);
-  uc_set_fly(&mut k, c, 0);
-  uc_keep_xtra(&mut k, c);
+  uc_set_fly(&mut k, c, 0);                 // (what was in flight on it went when its reader did: ux_reap)
   return c;
 }
 
@@ -486,18 +658,7 @@ fn ux_close(k: &mut Kernel, x: u64, w: u64) -> u64
         if cx < UX_N * UX_N {
           uc_set(&mut k, cx % UX_N, 2, 0);
           uc_set(&mut k, cx / UX_N, 3, 0);
-          // A description sent to it before the accept loses a
-          // reference; if that was its last, it stays allocated (a
-          // leak, bounded by the table; Linux has a collector for this).
-          let f = uc_fly(k, cx % UX_N);
-          if f > 0 && f <= OFD_N {
-            let refs = of_get(k.ofd, f - 1, 1);
-            if refs > 1 {
-              of_set(&mut k.ofd, f - 1, 1, refs - 1);
-            }
-          }
-          uc_set_fly(&mut k, cx % UX_N, 0);
-          uc_keep_xtra(&mut k, cx % UX_N);
+          k.ux_xtra = true;                 // ux_reap drops what was sent to it before the accept
         }
         of_set(&mut k.ofd, h, 0, OF_FREE);
         of_set(&mut k.ofd, h, 1, 0);
@@ -836,6 +997,7 @@ fn ux_bind(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u64
   {
     l = l + 1;
   }
+  l = grant(k, l, UX_LIS);
   if l >= UX_LIS {
     return ENOBUFS;
   }

@@ -61,6 +61,67 @@ fn me_stflags(k: &Kernel, e: u64) -> u64
   return r;
 }
 
+/// The lock bits (LK_*) that keep the restrictions mount e has now.
+fn me_lock_attrs(k: &Kernel, e: u64) -> u64
+  requires kok(k) && e < MT_N
+  ensures result <= LK_ATTRS
+{
+  return me_stflags(k, e) % 16 * 2;
+}
+
+/// Would mount e lose a locked restriction if its flags were f?
+fn me_unlocks(k: &Kernel, e: u64, f: u64) -> bool
+  requires kok(k) && e < MT_N
+{
+  let mut st = f / 64 % 262144 * 2;
+  if f & MT_RO != 0 {
+    st = st + 1;
+  }
+  return me_get(k, e, ME_LOCK) & LK_ATTRS & !(st % 16 * 2) != 0;
+}
+
+/// Does namespace ns have a locked mount right below the mount that
+/// p[0..c] is in, somewhere under p[0..c]? Then a view of that directory
+/// without the mounts below it would show what the locked one hides.
+/// Linux's has_locked_children: a mount below another one that is itself
+/// below p goes with that one.
+fn mp_locked_below(k: &Kernel, ns: u64, p: &Bytes, c: u64) -> bool
+  requires kok(k) && c <= blen(p)
+{
+  let mut e = 0;
+  while e < MT_N
+    invariant e <= MT_N && c <= blen(p) && kok(k)
+  {
+    if me_in(k, e, ns) && me_get(k, e, ME_LOCK) % 2 == LK_MOUNT && mp_below(k, e, p, c) {
+      let mut direct = true;
+      let mut z = 0;
+      while z < MT_N && direct
+        invariant z <= MT_N && e < MT_N && c <= blen(p) && kok(k)
+      {
+        if me_in(k, z, ns) && mp_below(k, z, p, c) && mp_under(k, z, e) {
+          direct = false;
+        }
+        z = z + 1;
+      }
+      if direct {
+        return true;
+      }
+    }
+    e = e + 1;
+  }
+  return false;
+}
+
+/// Mount d, a copy of mount s, is held to what s is: lock is d's LK_MOUNT
+/// or 0.
+fn me_like(k: &mut Kernel, d: u64, s: u64, lock: u64)
+  requires kok(k) && d < MT_N && s < MT_N
+  ensures kok(k)
+{
+  me_set(&mut k, d, ME_LOCK, (me_get(k, s, ME_LOCK) & LK_ATTRS) | lock);
+  me_set(&mut k, d, ME_OUNS, me_get(k, s, ME_OUNS));
+}
+
 /// Is mount e's key a prefix of p[0..c] that ends at a "/" or at c?
 fn me_covers(k: &Kernel, e: u64, p: &Bytes, c: u64) -> bool
   requires kok(k) && e < MT_N && c <= blen(p)
@@ -339,6 +400,45 @@ fn ovl_has_upper(k: &Kernel, e: u64) -> bool
   return ovl_end(k, at, sl, s) > s;
 }
 
+/// Whether who mounted overlay mount e may do as they like with a file
+/// whose owner and group are own: root of the machine, or a user namespace
+/// that maps both. The overlay changes its upper layer by itself (copies a
+/// file up, makes its directories, hides a name), and as on Linux it does
+/// so with the rights of the process that mounted it, not of the kernel or
+/// of whoever made the call.
+fn ovl_over(k: &Kernel, e: u64, own: u64) -> bool
+  requires kok(k) && e < MT_N
+{
+  let u = me_get(k, e, ME_OUNS);
+  if u == 0 {
+    return true;
+  }
+  if u >= MNS_MAX {
+    return false;
+  }
+  let s = usr_slot(k, u);
+  return s < USR_N && um_has(k, s, 0, own % ID_SPAN) && um_has(k, s, 1, own / ID_SPAN % ID_SPAN);
+}
+
+/// Whether overlay mount e may make or remove names in the directory of
+/// the name in the first n bytes of the transfer buffer (ovl_over). False
+/// with k.perr EACCES if not.
+fn ovl_may_in(k: &mut Kernel, e: u64, n: u64) -> bool
+  requires kok(k) && e < MT_N && n <= FNAME_MAX
+  ensures kok(k)
+{
+  if me_get(k, e, ME_OUNS) == 0 {
+    return true;
+  }
+  let j = dir_part(k, n);
+  let m = meta_keep(&mut k, n, j);
+  if m.ok && ovl_over(k, e, m.own) {
+    return true;
+  }
+  k.perr = EACCES;
+  return false;
+}
+
 /// Copies p[rr..c] from layer li of overlay mount e to the upper layer,
 /// with its mode, owner and time: a directory (empty), a symbolic link or
 /// a regular file with its contents. False with k.perr if it cannot be
@@ -381,6 +481,10 @@ fn ovl_make_up(k: &mut Kernel, pid: u64, e: u64, p: &Bytes, rr: u64, c: u64, li:
     k.perr = ENOENT;
     return false;
   }
+  if !ovl_over(k, e, own) {
+    k.perr = EOVERFLOW;                     // who mounted it cannot make a file of this owner
+    return false;
+  }
   let mut tb = balloc(FNAME_MAX);
   let mut tl = 0;
   if islink {
@@ -402,6 +506,10 @@ fn ovl_make_up(k: &mut Kernel, pid: u64, e: u64, p: &Bytes, rr: u64, c: u64, li:
   if un == NO_RESULT || un == 0 {
     bfree(tb);
     k.perr = EROFS;
+    return false;
+  }
+  if !ovl_may_in(&mut k, e, un) {
+    bfree(tb);
     return false;
   }
   let mut ok = false;
@@ -655,6 +763,28 @@ fn ovl_intent_end(k: &mut Kernel)
   k.mns = set(k.mns, MNS_INTENT, OI_NONE);
 }
 
+/// The last lookup's name is taken to be in a mount with the statfs flags
+/// st: a file reached by its descriptor is still in the mount it was opened
+/// through (ACC_MNT).
+fn lpath_st_set(k: &mut Kernel, st: u64)
+  requires kok(k)
+  ensures kok(k)
+{
+  k.mns = set(k.mns, MNS_LRO, st);
+}
+
+/// Is the last lookup's name a mount of process pid's namespace, or a
+/// directory with a locked mount below it? Then it is not removed or
+/// renamed (EBUSY): what is behind a mount is not the caller's to touch
+/// by that name, and mounts are kept by name, so a locked one would no
+/// longer hide what it does.
+fn ns_busy(k: &Kernel, pid: u64) -> bool
+  requires kok(k) && pid < NPROC
+{
+  let ns = ns_of(k, pid);
+  return ns_at(k, ns) < MT_N || mp_locked_below(k, ns, k.mstr, lpath_len(k));
+}
+
 /// ns_tr for the whole path: what lx_follow returns to its caller.
 fn ns_tr_final(k: &mut Kernel, ns: u64, p: &Bytes, c: u64) -> u64
   requires kok(k) && c <= FNAME_MAX && c <= blen(p)
@@ -888,6 +1018,9 @@ fn ovl_commit(k: &mut Kernel, pid: u64) -> u64
   }
   let w2 = ovl_name(&mut k, e, 0, p, rr, a, n, 4);
   bfree(p);
+  if w2 != NO_RESULT && !ovl_may_in(&mut k, e, w2) {
+    return k.perr;
+  }
   if w2 == NO_RESULT || !vfs_mknode(&mut k.fs, &mut k.mem, w2, 0) {
     return ENOSPC;
   }
@@ -964,7 +1097,8 @@ fn ovl_clear_wh(k: &mut Kernel, pid: u64) -> bool
     bfree(p);
     return true;
   }
-  let mut ok = true;
+  let um = meta_keep(&mut k, un, un);
+  let mut ok = um.ok && ovl_over(k, e, um.own);
   let mut idx = 0;
   let mut more = true;
   while more && ok && idx < 200000
@@ -1196,7 +1330,7 @@ fn ns_reap(k: &mut Kernel)
   }
 }
 
-/// How many mounts are free.
+/// How many mounts are free, for the process whose call is being handled.
 fn ns_free(k: &Kernel) -> u64
   requires kok(k)
   ensures result <= MT_N
@@ -1210,6 +1344,9 @@ fn ns_free(k: &Kernel) -> u64
       n = n + 1;
     }
     e = e + 1;
+  }
+  if !cap_has(k, k.asker % NPROC, CAP_SYS_RESOURCE) {
+    return n - smaller(n, MT_N / 8);        // the rest is root's: see grant
   }
   return n;
 }
@@ -1240,6 +1377,9 @@ fn me_alloc(k: &mut Kernel) -> u64
 {
   if ns_free(k) == 0 {
     ns_gc(&mut k);
+    if ns_free(k) == 0 {
+      return MT_N;
+    }
   }
   let mut e = 0;
   while e < MT_N
@@ -1301,6 +1441,8 @@ fn ns_add_e(k: &mut Kernel, ns: u64, flags: u64, src: &Bytes, sl: u64) -> u64
   me_set(&mut k, e, ME_MASTER, 0);
   me_set(&mut k, e, ME_UNB, 0);
   me_set(&mut k, e, ME_MARK, 0);
+  me_set(&mut k, e, ME_LOCK, 0);
+  me_set(&mut k, e, ME_OUNS, 0);
   me_set(&mut k, e, ME_NS, ns + 1);
   return e;
 }
@@ -1435,14 +1577,44 @@ fn mo_owner(k: &Kernel, ns: u64) -> u64
   return 0;
 }
 
+/// Namespace ns has the mounts of one with another owner. What its owner
+/// does must not reach that one: a shared mount becomes a slave of its
+/// group (Linux's CL_SHARED_TO_SLAVE). And what the mounts hide or forbid
+/// stays so: each is locked, with the restrictions it has.
+fn ns_lock(k: &mut Kernel, ns: u64)
+  requires kok(k) && ns < MNS_MAX
+  ensures kok(k)
+{
+  let mut e = 0;
+  while e < MT_N
+    invariant e <= MT_N && kok(k)
+  {
+    if me_in(k, e, ns) {
+      let g = me_get(k, e, ME_PEER);
+      if g != 0 {
+        me_set(&mut k, e, ME_MASTER, g);
+        me_set(&mut k, e, ME_PEER, 0);
+      }
+      let l = (me_get(k, e, ME_LOCK) & LK_ATTRS) | me_lock_attrs(k, e) | LK_MOUNT;
+      me_set(&mut k, e, ME_LOCK, l);
+    }
+    e = e + 1;
+  }
+}
+
 /// Records the user namespace of process pid as the owner of its mount
 /// namespace, which it has just made (after the user namespace of the same
 /// call, if there was one). With no free record the namespace stays root's.
-fn mntns_own(k: &mut Kernel, pid: u64)
-  requires kok(k) && pid < NPROC
+/// Its mounts are copies of those of namespace was; if that has another
+/// owner, they are locked.
+fn mntns_own(k: &mut Kernel, pid: u64, was: u64)
+  requires kok(k) && pid < NPROC && was < MNS_MAX
   ensures kok(k)
 {
   let ns = ns_of(k, pid);
+  if ns != was && mo_owner(k, was) != nsk_of(k, NSK_USER, pid) {
+    ns_lock(&mut k, ns);
+  }
   let mut i = 0;
   while ns != 0 && i < MO_N
     invariant i <= MO_N && kok(k)
@@ -1850,13 +2022,27 @@ fn ovl_push(k: &mut Kernel, pid: u64, d: &Bytes, s: u64, t: u64, src: &mut Bytes
     bset(&mut k.fs.xfer, i, bget(d, s + i));
     i = i + 1;
   }
-  let n = lx_path_xfer(&mut k, pid, t - s, OFD_N, true);
+  let n = perm_walk(&mut k, pid, lx_path_xfer(&mut k, pid, t - s, OFD_N, true));
   if n == NO_RESULT {
     return NO_RESULT;
   }
   if n == 0 {
     k.perr = EINVAL;                        // the top directory is no layer
     return NO_RESULT;
+  }
+  if mp_locked_below(k, ns_of(k, pid), k.mstr, lpath_len(k)) {
+    k.perr = EINVAL;                        // the layer would show what a locked mount in it hides
+    return NO_RESULT;
+  }
+  i = 0;
+  while i < n
+    invariant i <= n && n <= FNAME_MAX && kok(k)
+  {
+    if bget(k.fs.xfer, i) == 58 {
+      k.perr = EINVAL;                      // a ":" (a link led there): it would read as two layers
+      return NO_RESULT;
+    }
+    i = i + 1;
   }
   if dir_at(&mut k, n) == NO_FILE {
     let f = vfs_lookup(&mut k.fs, n);
@@ -1923,6 +2109,11 @@ fn ovl_source(k: &mut Kernel, pid: u64, src: &mut Bytes) -> u64
       bfree(d);
       return NO_RESULT;
     }
+    if lpath_ro(k) {
+      bfree(d);
+      k.perr = EINVAL;                      // the upper layer is in a read-only mount
+      return NO_RESULT;
+    }
   }
   let lo = opt_value(d, dl, "lowerdir");
   if lo == NO_RESULT {
@@ -1958,8 +2149,8 @@ fn ovl_source(k: &mut Kernel, pid: u64, src: &mut Bytes) -> u64
   return sl;
 }
 
-/// mount for a namespace's own mounts: a bind (MS_BIND; MS_REC changes
-/// nothing, the mounts under the source do not come along) or a special
+/// mount for a namespace's own mounts: a bind (MS_BIND; with MS_REC
+/// the mounts under the source come along) or a special
 /// file system of `kind` at the path named at user address target. The source path is at
 /// user address source (a bind's). Returns 0 or -errno.
 fn ns_mount(k: &mut Kernel, pid: u64, source: u64, target: u64, kind: u64, flags: u64) -> u64
@@ -2006,6 +2197,143 @@ fn dir_resolved(k: &mut Kernel, pid: u64, h: u64) -> u64
   return perm_walk(&mut k, pid, r);
 }
 
+/// Mount flags f with the restrictions of mount flags g added.
+fn me_with(f: u64, g: u64) -> u64 {
+  return f | (g & (MT_RO | MT_NOSUID | MT_NODEV | MT_NOEXEC | MT_NOSYMF));
+}
+
+/// Is mount e of kind `kind` (MK_PROC or MK_SYS), or a bind of all of that
+/// file system?
+fn me_shows(k: &Kernel, e: u64, kind: u64) -> bool
+  requires kok(k) && e < MT_N
+{
+  let mk = me_get(k, e, ME_FLAGS) % MT_RO;
+  if mk == kind {
+    return true;
+  }
+  let at = me_key(e) + MS_ROW;
+  let mut name = "proc";
+  if kind == MK_SYS {
+    name = "sys";
+  }
+  let l = slen(name);
+  if mk != MK_BIND || me_slen(k, e) != l {
+    return false;
+  }
+  let mut i = 0;
+  while i < l
+    invariant i <= l && l == slen(name) && l <= 4 && at + MS_ROW <= MSTR_LEN && kok(k)
+  {
+    if bget(k.mstr, at + i) != sget(name, i) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// May process pid mount a new view of /proc or /sys (kind) with mount(2)
+/// flags `flags`? The machine's root may. Another needs one that its mount
+/// namespace shows already with nothing locked over parts of it, and as
+/// writable as the new one: otherwise a container that sees a masked /proc
+/// could mount itself a whole one. Linux's mount_too_revealing.
+fn ns_may_show(k: &Kernel, pid: u64, kind: u64, flags: u64) -> bool
+  requires kok(k) && pid < NPROC
+{
+  if cap_has(k, pid, CAP_SYS_ADMIN) {
+    return true;
+  }
+  let ns = ns_of(k, pid);
+  if root_len(k, pid) == 0 {
+    // The machine's own, which has no entry in the table.
+    let mut b = balloc(8);
+    let mut l = 3;
+    bset(&mut b, 0, 115);                   // "sys"
+    bset(&mut b, 1, 121);
+    bset(&mut b, 2, 115);
+    if kind == MK_PROC {
+      bset(&mut b, 0, 112);                 // "proc"
+      bset(&mut b, 1, 114);
+      bset(&mut b, 2, 111);
+      bset(&mut b, 3, 99);
+      l = 4;
+    }
+    let ok = !mp_locked_below(k, ns, b, l) && mp_exact(k, ns, b, l) >= MT_N;
+    bfree(b);
+    if ok {
+      return true;
+    }
+  }
+  let mut e = 0;
+  while e < MT_N
+    invariant e <= MT_N && kok(k)
+  {
+    if me_in(k, e, ns) && me_shows(k, e, kind) && (flags % 2 == 1 || kind == MK_SYS || me_get(k, e, ME_LOCK) / 2 % 2 == 0) {
+      let mut b = balloc(MS_ROW);
+      let l = me_klen(k, e);
+      let at = me_key(e);
+      bytes_copy_span(&mut b, 0, k.mstr, at, at + l);
+      let ok = !mp_locked_below(k, ns, b, l);
+      bfree(b);
+      if ok {
+        return true;
+      }
+    }
+    e = e + 1;
+  }
+  return false;
+}
+
+/// The source of a new mount of kind `kind` at the path in the first n
+/// bytes of the transfer buffer, for the kinds that find it themselves:
+/// written to src, and its length returned (the sl bytes already there for
+/// the other kinds). NO_RESULT if there is no room for it.
+fn ns_kind_src(k: &mut Kernel, pid: u64, kind: u64, n: u64, src: &mut Bytes, sl: u64) -> u64
+  requires kok(k) && pid < NPROC && n <= FNAME_MAX && sl <= FNAME_MAX && blen(src) == PBUF
+  ensures kok(k) && blen(src) == PBUF && (result <= FNAME_MAX || result == NO_RESULT)
+{
+  if kind == MK_CGROUP && !xfer_is(k.fs.xfer, 0, n, "sys/fs/cgroup") {
+    // The host's tree, which a process in a cgroup namespace sees from the
+    // root of that namespace (src/lxcgroup.bastio): a container's cgroupfs.
+    let cgp = "sys/fs/cgroup";
+    let mut i = 0;
+    while i < 13 && i < slen(cgp)
+      invariant i <= 13 && blen(src) == PBUF && kok(k)
+    {
+      bset(&mut src, i, sget(cgp, i));
+      i = i + 1;
+    }
+    return 13;
+  }
+  if kind == MK_MQUEUE {
+    // The queues of the caller's IPC namespace (src/lxmq.bastio).
+    let dn = mq_fs_mount(&mut k, pid);
+    if dn == NO_RESULT {
+      return NO_RESULT;
+    }
+    let mut i = 0;
+    while i < dn
+      invariant i <= dn && dn <= 18 && blen(src) == PBUF && kok(k)
+    {
+      bset(&mut src, i, bget(k.fs.xfer, i));
+      i = i + 1;
+    }
+    return dn;
+  }
+  if kind == MK_CGROUP {
+    // Nothing behind it: the directory itself, as the file layer has it.
+    let mut i = 0;
+    while i < n
+      invariant i <= n && n <= FNAME_MAX && blen(src) == PBUF && kok(k)
+    {
+      bset(&mut src, i, bget(k.fs.xfer, i));
+      i = i + 1;
+    }
+    return n;
+  }
+  return sl;
+}
+
 /// ns_mount with the target relative to directory descriptor tdfd, and a
 /// bind's source either at user address source or, if presrc is not
 /// NO_RESULT, already in the first presrc bytes of the transfer buffer (as
@@ -2023,6 +2351,13 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
   let mut sll = 0;
   let mut spg = 0;
   let mut smt = 0;
+  let mut sat = 0;
+  let mut slk = 0;
+  let mut oun = nsk_of(k, NSK_USER, pid);
+  if (kind == MK_PROC || kind == MK_SYS) && !ns_may_show(k, pid, kind, flags) {
+    bfree(src);
+    return EPERM;
+  }
   if kind == MK_BIND {
     let mut n = presrc;
     if presrc == NO_RESULT {
@@ -2044,6 +2379,14 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
           bfree(src);
           return EINVAL;
         }
+        // A bind is as restricted as the mount it shows a part of, and as
+        // hard to loosen.
+        sat = me_get(k, sm, ME_FLAGS);
+        slk = me_get(k, sm, ME_LOCK) & LK_ATTRS;
+      }
+      if flags & MS_REC == 0 && mp_locked_below(k, ns, k.mstr, sll) {
+        bfree(src);
+        return EINVAL;                      // it would show what a locked mount below the source hides
       }
       if sll <= MNT_MAX {
         bytes_copy_span(&mut src, MP_SKB, k.mstr, 0, sll);
@@ -2085,6 +2428,7 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
       let oe = ns_at(k, ns);
       if oe < MT_N && me_get(k, oe, ME_FLAGS) % MT_RO == MK_OVERLAY {
         ovf = me_get(k, oe, ME_FLAGS);
+        oun = me_get(k, oe, ME_OUNS);
         sl = me_slen(k, oe);
         let at = me_key(oe) + MS_ROW;
         let mut oi = 0;
@@ -2126,43 +2470,10 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
     }
     return EISDIR;                          // a file onto a directory
   }
-  if kind == MK_CGROUP && !xfer_is(k.fs.xfer, 0, n, "sys/fs/cgroup") {
-    // The host's tree, which a process in a cgroup namespace sees from the
-    // root of that namespace (src/lxcgroup.bastio): a container's cgroupfs.
-    let cgp = "sys/fs/cgroup";
-    let mut i = 0;
-    while i < 13 && i < slen(cgp)
-      invariant i <= 13 && blen(src) == PBUF && kok(k)
-    {
-      bset(&mut src, i, sget(cgp, i));
-      i = i + 1;
-    }
-    sl = 13;
-  } else if kind == MK_MQUEUE {
-    // The queues of the caller's IPC namespace (src/lxmq.bastio).
-    let dn = mq_fs_mount(&mut k, pid);
-    if dn == NO_RESULT {
-      bfree(src);
-      return ENOMEM;
-    }
-    let mut i = 0;
-    while i < dn
-      invariant i <= dn && dn <= 18 && blen(src) == PBUF && kok(k)
-    {
-      bset(&mut src, i, bget(k.fs.xfer, i));
-      i = i + 1;
-    }
-    sl = dn;
-  } else if kind == MK_CGROUP {
-    // Nothing behind it: the directory itself, as the file layer has it.
-    let mut i = 0;
-    while i < n
-      invariant i <= n && n <= FNAME_MAX && blen(src) == PBUF && kok(k)
-    {
-      bset(&mut src, i, bget(k.fs.xfer, i));
-      i = i + 1;
-    }
-    sl = n;
+  sl = ns_kind_src(&mut k, pid, kind, n, &mut src, sl);
+  if sl > FNAME_MAX {
+    bfree(src);
+    return ENOMEM;
   }
   let mut mf = kind;
   if nsfm {
@@ -2181,6 +2492,7 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
   if presrc != NO_RESULT && flags % 2 == 1 && mf & MT_RO == 0 {
     mf = mf + MT_RO;                        // a clone attached by move_mount takes read-only from its attributes (mount(2)'s MS_BIND needs a remount)
   }
+  mf = me_with(mf, sat);
   let tl = lpath_len(k);
   if tl <= MNT_MAX {
     bytes_copy_span(&mut src, MP_TKB, k.mstr, 0, tl);
@@ -2194,19 +2506,34 @@ fn ns_mount_at(k: &mut Kernel, pid: u64, source: u64, presrc: u64, tdfd: u64, ta
     me_set(&mut k, x, ME_PEER, spg);
     me_set(&mut k, x, ME_MASTER, smt);
   }
+  me_set(&mut k, x, ME_LOCK, slk);
+  me_set(&mut k, x, ME_OUNS, oun);
   // The mount, and with MS_REC the mounts below the source (as copies of
   // them), are attached: below a shared mount they are shared and reach its peers.
   let mut nw = alloc(MT_N + 1);
   wset(&mut nw, 0, x);
   let mut cnt = 1;
-  if flags & MS_REC != 0 && kind == MK_BIND && !nsfm && presrc == NO_RESULT && sdir && tl <= MNT_MAX && sll <= MNT_MAX {
+  if flags & MS_REC != 0 && kind == MK_BIND && !nsfm && (presrc == NO_RESULT || presrc <= FNAME_MAX) && sdir && tl <= MNT_MAX && sll <= MNT_MAX {
     cnt = ns_rbind(&mut k, ns, src, tl, sll, x, &mut nw);
+    if cnt == 0 {
+      free(nw);
+      bfree(src);
+      return k.perr;
+    }
+  }
+  let mut ri = 1;
+  while flags & MS_RATT != 0 && ri < cnt && ri < MT_N
+    invariant 1 <= ri && ri <= MT_N && len(nw) == MT_N + 1 && kok(k)
+  {
+    let c = smaller(wget(nw, ri), MT_N - 1);
+    me_set(&mut k, c, ME_FLAGS, me_with(me_get(k, c, ME_FLAGS), mf));
+    ri = ri + 1;
   }
   let mut ai = 0;
   while ai < cnt && ai < MT_N
     invariant ai <= MT_N && len(nw) == MT_N + 1 && kok(k)
   {
-    mp_attach(&mut k, ns, smaller(wget(nw, ai), MT_N - 1));
+    mp_attach(&mut k, ns, smaller(wget(nw, ai), MT_N - 1), ai != 0);
     ai = ai + 1;
   }
   free(nw);
@@ -2245,10 +2572,10 @@ fn tmpfs_name(k: &mut Kernel, t: u64) -> u64
 /// A tmpfs on a directory of the disk, which the file layer's own tmpfs
 /// mounts (src/lxmount.bastio) only make over memory: a new directory in
 /// memory, mounted over it for the caller's namespace as a bind. The target
-/// is the name of the last lookup, n bytes in the transfer buffer. This is
-/// how a container's /dev and /run come about on a root file system that
+/// is the name of the last lookup, n bytes in the transfer buffer; flags are
+/// mount(2)'s. This is how a container's /dev and /run come about on a root file system that
 /// lives on the disk.
-fn ns_tmpfs(k: &mut Kernel, pid: u64, n: u64, ro: bool) -> u64
+fn ns_tmpfs(k: &mut Kernel, pid: u64, n: u64, flags: u64) -> u64
   requires kok(k) && pid < NPROC && n <= FNAME_MAX
   ensures kok(k)
 {
@@ -2291,8 +2618,8 @@ fn ns_tmpfs(k: &mut Kernel, pid: u64, n: u64, ro: bool) -> u64
       vfs_quota_set(&mut k.fs, tf, get(k.sys, SYS_MNTSZ));
     }
   }
-  let mut mf = MK_BIND + MT_OWN;
-  if ro {
+  let mut mf = MK_BIND + MT_OWN + mt_attrs(flags);
+  if flags % 2 == 1 {
     mf = mf + MT_RO;
   }
   let ns = ns_of(k, pid);
@@ -2301,8 +2628,15 @@ fn ns_tmpfs(k: &mut Kernel, pid: u64, n: u64, ro: bool) -> u64
   if x >= MT_N {
     return ENOMEM;
   }
-  mp_attach(&mut k, ns, x);
+  mp_attach(&mut k, ns, x, false);
   return 0;
+}
+
+/// Is mount e an overlay without an upper layer?
+fn ovl_no_upper(k: &Kernel, e: u64) -> bool
+  requires kok(k) && e < MT_N
+{
+  return me_get(k, e, ME_FLAGS) % MT_RO == MK_OVERLAY && !ovl_has_upper(k, e);
 }
 
 /// MS_REMOUNT with MS_BIND: makes the latest mount at the target read-only
@@ -2323,6 +2657,11 @@ fn ns_remount(k: &mut Kernel, pid: u64, target: u64, flags: u64) -> u64
   let mut f = fl % MT_RO + (fl / MT_OWN % 2) * MT_OWN + mt_attrs(flags);
   if flags % 2 == 1 {
     f = f + MT_RO;
+  } else if ovl_no_upper(k, e) {
+    return EROFS;                           // there is no layer to write to
+  }
+  if me_unlocks(k, e, f) {
+    return EPERM;                           // it came from a namespace of another owner like this
   }
   me_set(&mut k, e, ME_FLAGS, f);
   return 0;
@@ -2343,6 +2682,12 @@ fn ns_set_attrs(k: &mut Kernel, pid: u64, set: u64, clr: u64) -> u64
   let cur = me_stflags(k, e) % 16384;
   let st = (cur & !clr) | set;
   let f = fl % MT_RO + (fl / MT_OWN % 2) * MT_OWN + (st / 2 * 2) * 32 + (st % 2) * MT_RO;
+  if st % 2 == 0 && ovl_no_upper(k, e) {
+    return EROFS;
+  }
+  if me_unlocks(k, e, f) {
+    return EPERM;
+  }
   me_set(&mut k, e, ME_FLAGS, f);
   return 0;
 }
@@ -2353,8 +2698,10 @@ fn ns_set_attrs(k: &mut Kernel, pid: u64, set: u64, clr: u64) -> u64
 /// x is shared too, and every peer of that mount and every slave of its
 /// group gets a copy of x where the same directory is: peers' copies are
 /// peers of x, slaves' copies are slaves of x's group. A copy that cannot
-/// be made (the table is full, the name is too long) is not made.
-fn mp_attach(k: &mut Kernel, ns: u64, x: u64)
+/// be made (the table is full, the name is too long) is not made. A copy in
+/// a namespace of another owner is locked there: with the restrictions it
+/// has, and, if x came along with the mount it is on (below), to its place.
+fn mp_attach(k: &mut Kernel, ns: u64, x: u64, below: bool)
   requires kok(k) && ns < MNS_MAX && x < MT_N
   ensures kok(k)
 {
@@ -2398,6 +2745,14 @@ fn mp_attach(k: &mut Kernel, ns: u64, x: u64)
               ns_keep(&mut k, kb, kl2);
               let c = ns_add_e(&mut k, qns, xf, sb, xsl);
               if c < MT_N {
+                me_like(&mut k, c, x, me_get(k, x, ME_LOCK) % 2);
+                if mo_owner(k, qns) != mo_owner(k, ns) {
+                  let mut lk = me_lock_attrs(k, c);
+                  if below {
+                    lk = lk | LK_MOUNT;
+                  }
+                  me_set(&mut k, c, ME_LOCK, lk);
+                }
                 if me_get(k, q, ME_PEER) == mg {
                   me_set(&mut k, c, ME_PEER, xg);
                   me_set(&mut k, c, ME_MASTER, xm);
@@ -2493,11 +2848,14 @@ fn mp_detach(k: &mut Kernel, ns: u64, x: u64)
 /// and the source's (sll bytes) at MP_SKB. The new mounts are marked (2),
 /// and added to nw from index 1 (nw[0] is the mount of the target itself),
 /// least deep first; unbindable mounts and everything below them stay
-/// behind. Returns how many there are in nw.
+/// behind. Returns how many there are in nw. A locked mount must come along,
+/// locked again: if it cannot, all are taken back and the result is 0, with
+/// k.perr.
 fn ns_rbind(k: &mut Kernel, ns: u64, b: &Bytes, tl: u64, sll: u64, x: u64, nw: &mut Buf) -> u64
   requires kok(k) && ns < MNS_MAX && x < MT_N && tl <= MNT_MAX && sll <= MNT_MAX && blen(b) == PBUF && len(nw) == MT_N + 1
-  ensures kok(k) && len(nw) == MT_N + 1 && result >= 1 && result <= MT_N
+  ensures kok(k) && len(nw) == MT_N + 1 && result <= MT_N
 {
+  let mut left = 0;                         // why a locked mount stays behind
   let mut e = 0;
   while e < MT_N
     invariant e <= MT_N && kok(k)
@@ -2539,6 +2897,8 @@ fn ns_rbind(k: &mut Kernel, ns: u64, b: &Bytes, tl: u64, sll: u64, x: u64, nw: &
       if tl > 0 {
         sep = 1;
       }
+      let ylk = me_get(k, y, ME_LOCK) % 2;
+      let mut got = false;
       if !skip && rs <= yl && tl + sep + (yl - rs) <= MNT_MAX && cnt < MT_N {
         let yat = me_key(y);
         bytes_copy_span(&mut ys, 0, k.mstr, yat + MS_ROW, yat + MS_ROW + ysl);
@@ -2556,8 +2916,16 @@ fn ns_rbind(k: &mut Kernel, ns: u64, b: &Bytes, tl: u64, sll: u64, x: u64, nw: &
           me_set(&mut k, c, ME_PEER, yp);
           me_set(&mut k, c, ME_MASTER, ym);
           me_set(&mut k, c, ME_MARK, 2);
+          me_like(&mut k, c, y, ylk);
           wset(&mut nw, cnt, c);
           cnt = cnt + 1;
+          got = true;
+        }
+      }
+      if !got && ylk == LK_MOUNT {
+        left = ENOMEM;
+        if skip {
+          left = EPERM;
         }
       }
     }
@@ -2566,6 +2934,17 @@ fn ns_rbind(k: &mut Kernel, ns: u64, b: &Bytes, tl: u64, sll: u64, x: u64, nw: &
   bfree(sk);
   bfree(ys);
   bfree(nk);
+  if left != 0 {
+    let mut j = 0;
+    while j < cnt
+      invariant j <= cnt && cnt <= MT_N && len(nw) == MT_N + 1 && kok(k)
+    {
+      me_release(&mut k, smaller(wget(nw, j), MT_N - 1));
+      j = j + 1;
+    }
+    k.perr = left;
+    return 0;
+  }
   // Least deep first, so that a mount is shared before what is on it is attached.
   let mut i = 1;
   while i < cnt
@@ -2660,16 +3039,39 @@ fn ns_prop_apply(k: &mut Kernel, pid: u64, n: u64, mode: u64, rec: bool) -> u64
   return 0;
 }
 
+/// The deepest mount of namespace ns below mount e that was mounted after
+/// it, or MT_N: one that is on e, or on one that is.
+fn ns_on(k: &Kernel, ns: u64, e: u64) -> u64
+  requires kok(k) && e < MT_N
+  ensures result <= MT_N
+{
+  let mut best = MT_N;
+  let mut y = 0;
+  while y < MT_N
+    invariant y <= MT_N && best <= MT_N && e < MT_N && kok(k)
+  {
+    if me_in(k, y, ns) && mp_under(k, e, y) && me_get(k, y, ME_SEQ) > me_get(k, e, ME_SEQ) {
+      if best == MT_N || me_klen(k, y) > me_klen(k, best) || (me_klen(k, y) == me_klen(k, best) && me_get(k, y, ME_SEQ) > me_get(k, best, ME_SEQ)) {
+        best = y;
+      }
+    }
+    y = y + 1;
+  }
+  return best;
+}
+
 /// umount2 of a namespace's own mount: removes the latest mount at the
-/// last lookup's logical path. False if there is none (the file layer's
-/// mounts are tried next).
-fn ns_umount(k: &mut Kernel, pid: u64) -> bool
+/// last lookup's logical path, and with detach (MNT_DETACH) the mounts on
+/// it. 0, or NO_RESULT if there is none (the file layer's mounts are tried
+/// next), or EINVAL for one that is locked.
+fn ns_umount(k: &mut Kernel, pid: u64, detach: bool) -> u64
   requires kok(k) && pid < NPROC
   ensures kok(k)
 {
-  let e = ns_at(k, ns_of(k, pid));
+  let ns = ns_of(k, pid);
+  let e = ns_at(k, ns);
   if e >= MT_N {
-    return false;
+    return NO_RESULT;
   }
   // Only the old root that pivot_root stacked there goes from the root's
   // own path: umount2(".") run again (crun does, until it fails) finds the
@@ -2677,11 +3079,94 @@ fn ns_umount(k: &mut Kernel, pid: u64) -> bool
   // still in the old root's detached mount.
   let n = lpath_len(k);
   if me_get(k, e, ME_FLAGS) % MT_RO != MK_OLDROOT && (pid + 1) * CWD_STRIDE <= len(k.croot) && row_is(k.croot, k.crootx, pid, k.mstr, 0, n) {
-    return false;
+    return NO_RESULT;
   }
-  mp_detach(&mut k, ns_of(k, pid), e);     // the copies at the mount's peers go with it
+  if me_get(k, e, ME_LOCK) % 2 == LK_MOUNT {
+    return EINVAL;                          // it hides something that this namespace's owner may not see
+  }
+  let mut i = 0;
+  while i < MT_N && detach
+    invariant i <= MT_N && ns < MNS_MAX && e < MT_N && kok(k)
+  {
+    let y = ns_on(k, ns, e);
+    if y >= MT_N {
+      i = MT_N;
+    } else {
+      mp_detach(&mut k, ns, y);
+      me_release(&mut k, y);
+      i = i + 1;
+    }
+  }
+  mp_detach(&mut k, ns, e);                // the copies at the mount's peers go with it
   me_release(&mut k, e);
-  return true;
+  return 0;
+}
+
+/// After pivot_root put the old root's mount (o, at the key of the last
+/// lookup) in place: the locked mounts that were below the old root
+/// orl[0..rl] are below it there too, still locked, except the new root
+/// nr[0..nl] and what is in it. False with k.perr if they do not fit.
+fn ns_old_locked(k: &mut Kernel, ns: u64, o: u64, orl: &Bytes, rl: u64, nr: &Bytes, nl: u64) -> bool
+  requires kok(k) && ns < MNS_MAX && o < MT_N && rl <= FNAME_MAX && blen(orl) == PBUF && nl <= FNAME_MAX && blen(nr) == PBUF
+  ensures kok(k)
+{
+  let mut key = balloc(PBUF);
+  let mut src = balloc(PBUF);
+  let kl = me_klen(k, o);
+  let oat = me_key(o);
+  bytes_copy_span(&mut key, 0, k.mstr, oat, oat + kl);
+  let mut sep = 0;
+  if kl > 0 {
+    bset(&mut key, kl, 47);
+    sep = 1;
+  }
+  let oseq = me_get(k, o, ME_SEQ);
+  let mut err = 0;
+  let mut y = 0;
+  while y < MT_N && err == 0
+    invariant y <= MT_N && ns < MNS_MAX && kl <= MNT_MAX && sep <= 1 && rl <= FNAME_MAX && blen(orl) == PBUF && nl <= FNAME_MAX && blen(nr) == PBUF && blen(key) == PBUF && blen(src) == PBUF && kok(k)
+  {
+    if me_in(k, y, ns) && me_get(k, y, ME_LOCK) % 2 == LK_MOUNT && me_get(k, y, ME_SEQ) < oseq && mp_below(k, y, orl, rl) && !(me_klen(k, y) >= nl && me_starts(k, y, nr, nl)) {
+      let yl = me_klen(k, y);
+      let ysl = me_slen(k, y);
+      let yat = me_key(y);
+      let mut rs = rl;
+      if rl > 0 {
+        rs = rl + 1;
+      }
+      if rs <= yl {
+        if kl + sep + (yl - rs) > MNT_MAX {
+          err = ENAMETOOLONG;
+        } else {
+          bytes_copy_span(&mut key, kl + sep, k.mstr, yat + rs, yat + yl);
+          bytes_copy_span(&mut src, 0, k.mstr, yat + MS_ROW, yat + MS_ROW + ysl);
+          let yf = me_get(k, y, ME_FLAGS);
+          ns_keep(&mut k, key, kl + sep + (yl - rs));
+          let c = ns_add_e(&mut k, ns, yf, src, ysl);
+          if c < MT_N {
+            me_like(&mut k, c, y, LK_MOUNT);
+          } else {
+            err = ENOMEM;
+          }
+        }
+      }
+    }
+    y = y + 1;
+  }
+  bfree(key);
+  bfree(src);
+  k.perr = err;
+  return err == 0;
+}
+
+/// Is p[0..c] mount e's key or a directory above it?
+fn me_starts(k: &Kernel, e: u64, p: &Bytes, c: u64) -> bool
+  requires kok(k) && e < MT_N && c <= blen(p)
+{
+  if me_klen(k, e) != c {
+    return mp_below(k, e, p, c);
+  }
+  return me_covers(k, e, p, c);
 }
 
 /// Is the logical path the first n bytes of k.mstr row `row` of table t
@@ -2774,6 +3259,8 @@ fn lx_pivot_root(k: &mut Kernel, pid: u64, new_root: u64, put_old: u64) -> u64
     return ENOTDIR;
   }
   let nl = lpath_len(k);
+  let nm = ns_at(k, ns);
+  let nlk = nm < MT_N && me_get(k, nm, ME_LOCK) % 2 == LK_MOUNT;
   let mut nr = balloc(PBUF);
   i = 0;
   while i < nl
@@ -2782,7 +3269,7 @@ fn lx_pivot_root(k: &mut Kernel, pid: u64, new_root: u64, put_old: u64) -> u64
     bset(&mut nr, i, bget(k.mstr, i));
     i = i + 1;
   }
-  let mut bad = ns == 0 || ns_at(k, ns) >= MT_N || (nl == rl && row_is(k.croot, k.crootx, pid, nr, 0, nl));
+  let mut bad = ns == 0 || nm >= MT_N || nlk || (nl == rl && row_is(k.croot, k.crootx, pid, nr, 0, nl));
   // put_old: new_root or under it, a directory.
   let m = lx_path_at(&mut k, pid, AT_FDCWD, put_old);
   if m == NO_RESULT {
@@ -2817,12 +3304,42 @@ fn lx_pivot_root(k: &mut Kernel, pid: u64, new_root: u64, put_old: u64) -> u64
     bfree(nr);
     return EINVAL;
   }
-  // The old root goes on put_old (the last lookup).
-  if !ns_add(&mut k, ns, MK_OLDROOT, ophys, ol) {
+  // The old root goes on put_old (the last lookup), as restricted as the
+  // mount it is in.
+  let om = mp_cover(k, ns, orl, rl, MT_N);
+  let mut oat = 0;
+  let mut olk = 0;
+  if om < MT_N {
+    oat = me_get(k, om, ME_FLAGS);
+    olk = me_get(k, om, ME_LOCK) & LK_ATTRS;
+  }
+  let o = ns_add_e(&mut k, ns, me_with(MK_OLDROOT, oat), ophys, ol);
+  if o >= MT_N {
     bfree(orl);
     bfree(ophys);
     bfree(nr);
     return ENOMEM;
+  }
+  me_set(&mut k, o, ME_LOCK, olk);
+  if !ns_old_locked(&mut k, ns, o, orl, rl, nr, nl) {
+    let pe = k.perr;
+    let mut j = 0;
+    while j < MT_N
+      invariant j <= MT_N && ns < MNS_MAX && o < MT_N && kok(k)
+    {
+      let y = ns_on(k, ns, o);              // what it added
+      if y >= MT_N {
+        j = MT_N;
+      } else {
+        me_release(&mut k, y);
+        j = j + 1;
+      }
+    }
+    me_release(&mut k, o);
+    bfree(orl);
+    bfree(ophys);
+    bfree(nr);
+    return pe;
   }
   // Every process of the namespace with the old root moves to the new one.
   let mut q = 0;

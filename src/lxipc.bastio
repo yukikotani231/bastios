@@ -373,6 +373,7 @@ fn ipc_get(k: &mut Kernel, pid: u64, kind: u64, key: u64, flg: u64) -> Got
     {
       f = f + 1;
     }
+    f = grant(k, f, IPC_SETS);
     if f >= IPC_SETS {
       return Got { r: ENOSPC, slot: IPC_SETS, fresh: false };
     }

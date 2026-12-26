@@ -15,9 +15,10 @@
 // sizes, raising a hard limit, message queue sizes), CAP_SYS_NICE
 // (priorities and policies), CAP_IPC_LOCK (mlock past RLIMIT_MEMLOCK),
 // CAP_NET_BIND_SERVICE (ports below 1024), CAP_SYS_ADMIN (host names,
-// namespaces), CAP_SYS_BOOT (reboot) and CAP_SETPCAP (the bounding set).
-// The others (file permissions, credentials, signals) still test for an
-// effective user of root.
+// namespaces), CAP_SYS_BOOT (reboot), CAP_SETPCAP (the bounding set),
+// CAP_SETUID and CAP_SETGID (credentials), CAP_CHOWN, CAP_MKNOD (device
+// nodes) and CAP_KILL. File permissions (CAP_DAC_OVERRIDE, CAP_FOWNER)
+// still test for a file-system user of root.
 
 import "lxprctl.bastio";
 
@@ -79,6 +80,38 @@ fn cap_has(k: &Kernel, p: u64, c: u64) -> bool
   return (cap_eff(k, p) >> c) % 2 == 1;
 }
 
+/// Slot s of a table of n that all processes share (n: none), found free
+/// for the process whose call is being handled: s, or n if it may not have
+/// it. The last eighth of each such table is kept for processes with
+/// CAP_SYS_RESOURCE, so that what ordinary users and containers use up does
+/// not keep the machine's root from logging in and ending them (Linux keeps
+/// open files, pseudo-terminals and disk blocks back in the same way).
+/// Slots are handed out from the lowest, so the last ones go last.
+fn grant(k: &Kernel, s: u64, n: u64) -> u64
+  requires kok(k) && s <= n
+  ensures result <= n && (result == s || result == n)
+{
+  if s >= n - n / 8 && !cap_has(k, k.asker % NPROC, CAP_SYS_RESOURCE) {
+    return n;
+  }
+  return s;
+}
+
+/// Is process p root with every capability?
+fn cap_all(k: &Kernel, p: u64) -> bool
+  requires kok(k) && p < NPROC
+  ensures result ==> is_root(k.procs, p)
+{
+  return cap_eff(k, p) == CAP_FULL;
+}
+
+/// Has process p, whatever its user ids, not given up capability c? For the
+/// checks that go by the file-system user id.
+fn cap_kept(k: &Kernel, p: u64, c: u64) -> bool
+  requires kok(k) && p < NPROC && c <= CAP_LAST
+{
+  return ((cap_word(k, p, CAPW_EFF) | cap_word(k, p, CAPW_PERM)) >> c) % 2 == 0;
+}
 
 /// The effective set capget shows and capset starts from: as cap_eff, and
 /// for the root of a user namespace what it has not dropped (it holds it in

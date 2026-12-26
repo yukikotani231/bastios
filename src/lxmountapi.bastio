@@ -415,7 +415,15 @@ fn lx_move_mount(k: &mut Kernel, pid: u64, from_dfd: u64, from_path: u64, to_dfd
     if dl == NO_RESULT {
       return k.perr;
     }
-    let r = ns_mount_at(&mut k, pid, 0, dl, to_dfd, tp, MK_BIND, st_to_ms(of_get(k.ofd, cd, OF_ACC) / 32 % 16384));
+    let acc = of_get(k.ofd, cd, OF_ACC);
+    let mut mf = st_to_ms(acc / 32 % 16384) % MS_REC;
+    if acc & ACC_REC != 0 {
+      mf = mf + MS_REC;
+      if acc & ACC_RATT != 0 {
+        mf = mf + MS_RATT;
+      }
+    }
+    let r = ns_mount_at(&mut k, pid, 0, dl, to_dfd, tp, MK_BIND, mf);
     if r == 0 {
       of_set(&mut k.ofd, cd, OF_ACC, ACC_PATH);   // attached: it is a handle again
     }
@@ -533,7 +541,11 @@ fn lx_mount_setattr(k: &mut Kernel, pid: u64, dfd: u64, path: u64, flags: u64, u
     if acc & ACC_CLONE != 0 {
       let cur = acc / 32 % 16384;
       let nst = (cur & !clrst) | setst;
-      of_set(&mut k.ofd, h, OF_ACC, acc % 32 + nst * 32);
+      let mut mark = acc & (ACC_PATH | ACC_CLONE | ACC_REC | ACC_RATT);
+      if flags & 0x8000 != 0 && setst != 0 {
+        mark = mark | ACC_RATT;
+      }
+      of_set(&mut k.ofd, h, OF_ACC, mark | nst * 32);
       return 0;
     }
     // The directory the descriptor holds, looked up as a path.
@@ -571,8 +583,9 @@ fn lx_mount_setattr(k: &mut Kernel, pid: u64, dfd: u64, path: u64, flags: u64, u
 /// open_tree(dfd, path, flags): a handle (as O_PATH) for the path. A clone
 /// of a directory (OPEN_TREE_CLONE) is the same handle marked ACC_CLONE:
 /// move_mount binds the directory it names where the program says (a bind
-/// is a view of the same files, which is what a non-recursive clone is).
-/// A clone of a file, or a recursive one, answers ENOSYS once the arguments
+/// is a view of the same files, which is what a clone is), with the mounts
+/// below it if the clone is a recursive one.
+/// A clone of a file answers ENOSYS once the arguments
 /// are right and a program falls back to mount(2), as runc and crun do.
 fn lx_open_tree(k: &mut Kernel, pid: u64, dfd: u64, path: u64, flags: u64) -> u64
   requires kok(k) && pid < NPROC
@@ -603,7 +616,11 @@ fn lx_open_tree(k: &mut Kernel, pid: u64, dfd: u64, path: u64, flags: u64) -> u6
   if flags & OPEN_TREE_CLONE != 0 && fd < LXNFD {
     let ho = fd_ofd(k, pid, fd);
     if ho < OFD_N {
-      of_set(&mut k.ofd, ho, OF_ACC, ACC_PATH | ACC_CLONE);
+      let mut mark = ACC_PATH | ACC_CLONE;
+      if flags & 0x8000 != 0 {
+        mark = mark | ACC_REC;
+      }
+      of_set(&mut k.ofd, ho, OF_ACC, mark);
     }
   }
   return fd;

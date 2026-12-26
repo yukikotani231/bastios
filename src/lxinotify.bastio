@@ -211,6 +211,7 @@ fn ino_init(k: &mut Kernel, pid: u64, flags: u64) -> u64
   {
     i = i + 1;
   }
+  i = grant(k, i, INO_N);
   if i >= INO_N {
     return EMFILE;
   }
@@ -1399,6 +1400,7 @@ fn fan_init(k: &mut Kernel, pid: u64, flags: u64, evf: u64) -> u64
   {
     i = i + 1;
   }
+  i = grant(k, i, INO_N);
   if i >= INO_N {
     return EMFILE;
   }

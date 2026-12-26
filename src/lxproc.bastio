@@ -21,7 +21,7 @@ fn lx_fork(k: &mut Kernel, mmu: &Mmu, pid: u64) -> u64
   requires kok(k) && 1 <= pid && pid < NPROC && mmu_root(mmu) == KERNEL_ROOT
   ensures kok(k)
 {
-  let lim = nproc_check(k, pid);
+  let lim = nproc_check(&mut k, pid);
   if lim != 0 {
     return lim;                             // -EAGAIN: RLIMIT_NPROC
   }
@@ -71,6 +71,10 @@ fn lx_vfork_vm(k: &mut Kernel, mmu: &Mmu, pid: u64, stack: u64) -> u64
   requires kok(k) && 1 <= pid && pid < NPROC && mmu_root(mmu) == KERNEL_ROOT
   ensures kok(k)
 {
+  let lim = nproc_check(&mut k, pid);
+  if lim != 0 {
+    return lim;                             // -EAGAIN: RLIMIT_NPROC
+  }
   if !pidns_room(k, pid) {
     return ENOMEM;                          // the init of its PID namespace has ended
   }
@@ -370,6 +374,7 @@ fn lx_execve(k: &mut Kernel, mmu: &Mmu, pid: u64, dirfd: u64, path: u64, argv: u
     tm_vdso(&mut k, pid);                 // its new vDSO page starts out for the first time namespace
   }
   ptimer_clear(&mut k, pid);              // execve deletes POSIX timers
+  xsig_exec(&mut k, pid);
   exec_ids(&mut k, pid, ids, hide);
   match take_fpu(&mut k.fpus, pid) {
     Fpu::None => {},
@@ -496,7 +501,7 @@ fn fd_src(k: &mut Kernel, pid: u64, fd: u64) -> Src
   ensures kok(k)
 {
   let none = Src { file: false, prog: NPROGS, f: 0, size: 0 };
-  lpath_nosuid(&mut k);
+  lpath_st_set(&mut k, fd_mnt(k, pid, fd));   // the mount it was opened through
   let d = fd_look(k, pid, fd);
   if d.kind == K_BAD {
     k.perr = EBADF;
@@ -511,7 +516,7 @@ fn fd_src(k: &mut Kernel, pid: u64, fd: u64) -> Src
   if !m.ok || !may_meta(k.procs, pid, m.mode, m.own, MAY_X) {
     return none;
   }
-  if vfs_file_mflags(&mut k.fs, f) / 8 % 2 == 1 {
+  if vfs_file_mflags(&mut k.fs, f) / 8 % 2 == 1 || lpath_stflags(k) / 8 % 2 == 1 {
     return none;                            // a noexec mount (k.perr is EACCES)
   }
   let size = vfs_size(&mut k.fs, f);
@@ -1268,8 +1273,13 @@ fn path_meta(k: &mut Kernel, n: u64) -> Meta
   if dev >= DEV_PTS && dev < DEV_PTS + PTY_N && !pty_live(k, dev - DEV_PTS) {
     return none;                            // /dev/pts/N exists while pair N does
   }
+  if dev == DEV_TTY && xfer_is(k.fs.xfer, 0, n, "dev/tty") {
+    // Everyone's: what it opens is the caller's own terminal (tty_open).
+    let t = dev_meta(dev);
+    return Meta { ok: true, mode: 0x21B6, size: t.size, ino: t.ino, mtime: 0, own: TTY_GID * 0x100000000 };
+  }
   if dev != DEV_NONE {
-    return dev_meta(dev);
+    return dev_meta_k(k, dev);
   }
   let pf = proc_node(k, n);
   if pf != 0 && is_ns_file(pf) {
@@ -1420,7 +1430,7 @@ fn lx_fstat_to(k: &mut Kernel, pid: u64, fd: u64, out: u64, buf: u64) -> u64
     if d.x >= PROC_DEV {
       m = proc_file_meta(k, d.x);             // owned by the process it belongs to
     } else {
-      m = dev_meta(d.x);
+      m = dev_meta_k(k, d.x);
     }
   } else if d.kind == K_FILE {
     m = file_meta(&mut k.fs, vfs_row_file(k.fs, d.x));

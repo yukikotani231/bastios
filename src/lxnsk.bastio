@@ -206,7 +206,7 @@ fn uts_gc(k: &mut Kernel) -> u64
     }
     s = s + 1;
   }
-  return free;
+  return grant(k, free, UTS_N);
 }
 
 /// The user namespace that made the UTS namespace of pid (0 for the first).
@@ -480,7 +480,7 @@ fn tm_gc(k: &mut Kernel) -> u64
     }
     s = s + 1;
   }
-  return free;
+  return grant(k, free, TM_N);
 }
 
 /// unshare(CLONE_NEWTIME): a new namespace, offsets 0, for pid's children.
@@ -855,7 +855,7 @@ fn pn_gc(k: &mut Kernel) -> u64
     }
     s = s + 1;
   }
-  return free;
+  return grant(k, free, PN_N);
 }
 
 /// Opens slot s as the new PID namespace id inside namespace par, whose

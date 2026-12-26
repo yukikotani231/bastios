@@ -427,6 +427,7 @@ fn linux_syscall(con: &mut Con, k: &mut Kernel, mmu: &Mmu, pid: u64) -> u64
   requires con_ok(con) && kok(k) && 1 <= pid && pid < NPROC && mmu_root(mmu) == KERNEL_ROOT
   ensures kok(k) && con_ok(con)
 {
+  k.asker = pid;
   let mut n = lx_alias(k, pid, pget(k.procs, pid, F_REGS + R_LXNR));   // src/lxextra.bastio
   let sp = pget(k.procs, pid, F_REGS + R_RSP);
   if sp >= USER_BASE + 128 {
@@ -1265,8 +1266,8 @@ fn lx_ioctl(k: &mut Kernel, pid: u64, fd: u64, req: u64, arg: u64) -> u64
   ensures kok(k)
 {
   let d = fd_look(k, pid, fd);
-  if d.kind == K_BAD {
-    return EBADF;
+  if d.kind == K_BAD || fd_dev_lacks(k, pid, fd, ACC_PATH) {
+    return EBADF;                           // (an O_PATH handle on a device takes no ioctl)
   }
   // On any descriptor, as on Linux: FIONBIO sets or clears O_NONBLOCK
   // (nginx and CPython use it rather than fcntl), FIOASYNC O_ASYNC, and
@@ -2312,6 +2313,9 @@ fn rw_early(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64) -> u64
   if (n == LX_READ || n == LX_READV) && d.kind == K_DIR {
     return EISDIR;
   }
+  if d.kind == K_DEV && fd_dev_lacks(k, pid, a, rw_bit(n != LX_READ && n != LX_READV)) {
+    return EBADF;                          // a device or /proc file not opened for this
+  }
   if n == LX_READV || n == LX_WRITEV {
     let bad = iov_check(&mut k, pid, b, c);
     if bad != 0 || c == 0 {
@@ -3152,6 +3156,9 @@ fn lx_mmap_core(k: &mut Kernel, pid: u64, addr: u64, n: u64, prot: u64, flags: u
   // a writable MAP_SHARED mapping only if for writing (and not O_APPEND).
   if !anon && (mode / O_READ % 2 == 0 || (sh && prot / 2 % 2 == 1 && (mode / O_WRITE % 2 == 0 || mode / O_APPEND % 2 == 1))) {
     return EACCES;
+  }
+  if !anon && prot / 4 % 2 == 1 && (fd_mnt(k, pid, fd) / 8 == 1 || vfs_file_mflags(&mut k.fs, f) / 8 % 2 == 1) {
+    return EPERM;                           // a noexec mount
   }
   if !anon && sh && prot / 2 % 2 == 1 && seal_no_write(&mut k, pid, fd) {
     return EPERM;                           // F_SEAL_WRITE: no new writable shared mapping

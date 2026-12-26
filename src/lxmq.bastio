@@ -233,6 +233,7 @@ fn pq_create(k: &mut Kernel, pid: u64, n: u64, mode: u64, attr: u64) -> u64
   {
     q = q + 1;
   }
+  q = grant(k, q, PQ_N);
   if q >= PQ_N {
     return ENOSPC;                          // the table is full
   }

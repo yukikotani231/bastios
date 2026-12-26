@@ -1690,6 +1690,25 @@ fn nf_commit(n: &mut Net, ns: u64)
   nf_recount(&mut n);
 }
 
+/// The end of one send: a batch that it did not end is undone, as on Linux.
+/// The batch and its copy of the ruleset are the stack's, not a socket's: one
+/// left open would take in the next sender's messages, whatever namespace
+/// they are for.
+fn nf_abort(n: &mut Net)
+  requires net_ok(n)
+  ensures net_ok(n)
+{
+  if nf_x(n, NX_BATCH) != 1 {
+    return;
+  }
+  let v = nf_x(n, NX_NS);
+  if v >= 1 && v <= NNET {
+    nf_restore(&mut n, v - 1);
+  }
+  nf_wipe(&mut n, NFSL);
+  nf_xset(&mut n, NX_BATCH, 0);
+}
+
 /// The nf_tables messages in b[0..len), answered on socket q. Returns how many
 /// bytes were taken: whole messages only.
 fn nf_request(n: &mut Net, q: u64, b: &Bytes, len: u64, admin: bool) -> u64

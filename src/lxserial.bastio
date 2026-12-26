@@ -153,6 +153,7 @@ fn ser_open(k: &mut Kernel, pid: u64, flags: u64) -> u64
   if h >= OFD_N {
     return ENFILE;
   }
+  ofd_access(&mut k, h, flags);
   of_set(&mut k.ofd, h, 3, flags / LO_NONBLOCK % 2);   // O_NONBLOCK, for ser_read
   return fd_install(&mut k, pid, h);
 }

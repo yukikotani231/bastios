@@ -710,26 +710,39 @@ fn rl_locked(k: &Kernel, p: u64) -> u64
 }
 
 /// fork for a real user other than root: -EAGAIN once that user has
-/// RLIMIT_NPROC processes and threads; else 0.
-fn nproc_check(k: &Kernel, pid: u64) -> u64
+/// RLIMIT_NPROC processes and threads, or when only the slots kept for
+/// root are left; else 0.
+fn nproc_check(k: &mut Kernel, pid: u64) -> u64
   requires kok(k) && pid < NPROC
+  ensures kok(k)
 {
   let uid = pget(k.procs, pid, F_UID) % 0x100000000;
-  if uid == 0 {
+  let spare = cap_has(k, pid, CAP_SYS_RESOURCE);
+  if uid == 0 && spare {
     return 0;
   }
   let lim = rl_cur(k, pid, RLIMIT_NPROC);
   let mut n = 0;
+  let mut all = 0;
   let mut p = 1;
   while p < NPROC
-    invariant 1 <= p && p <= NPROC && n < p
+    invariant 1 <= p && p <= NPROC && n < p && all < p
   {
-    if state(k.procs, p) != FREE && pget(k.procs, p, F_UID) % 0x100000000 == uid {
-      n = n + 1;
+    if state(k.procs, p) != FREE {
+      all = all + 1;
+      if pget(k.procs, p, F_UID) % 0x100000000 == uid {
+        n = n + 1;
+      }
     }
     p = p + 1;
   }
-  if n >= lim {
+  if !spare {
+    let rows = len(k.procs) / STRIDE;
+    if all >= rows - rows / 8 && !proc_rows(&mut k) {
+      return EAGAIN;                        // the last eighth is root's: see grant
+    }
+  }
+  if n >= lim && uid != 0 {
     return EAGAIN;
   }
   return 0;

@@ -13,11 +13,13 @@
  * and a SysV set's group bits reach it through a supplementary group. */
 #include "compat.h"
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/ipc.h>
 #include <sys/mount.h>
 #include <sys/msg.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/shm.h>
 #include <sys/reboot.h>
@@ -222,6 +224,26 @@ static int no_native(void) {
     return ok && stat(name, &st) == 0;                                /* still there */
 }
 
+/* root in a sandbox: the native calls see the whole machine, so they are
+ * closed to a process with a root directory or namespaces of its own, a
+ * seccomp filter, or without its capabilities. */
+static int natives_shut(void) {
+    const char *name = "etc/passwd";
+    return native(11, 0, (long)name, strlen(name)) == -1 && native(18, 0, (long)name, strlen(name)) == -1;
+}
+static int native_chroot(void) { return mkdir("i_root", 0755) == 0 && chroot("i_root") == 0 && natives_shut(); }
+static int native_mntns(void) { return unshare(CLONE_NEWNS) == 0 && natives_shut(); }
+static int native_netns(void) { return unshare(CLONE_NEWNET) == 0 && natives_shut(); }
+static int native_seccomp(void) {
+    struct { unsigned short code; unsigned char jt, jf; unsigned k; } allow = {6, 0, 0, 0x7fff0000};
+    struct { unsigned short len; void *f; } prog = {1, &allow};
+    return prctl(22 /* PR_SET_SECCOMP */, 2, &prog) == 0 && natives_shut();
+}
+static int native_nocaps(void) {
+    unsigned h[2] = {0x20080522, 0}, d[6] = {0};
+    return syscall(SYS_capset, h, d) == 0 && natives_shut();
+}
+
 /* Run as `t_isol euid`, the program reports its effective user id. */
 static int run_euid(const char *path) {
     pid_t c = fork();
@@ -386,6 +408,13 @@ int main(int argc, char **argv) {
     /* The AArch64 lane has neither the int 0x80 door nor mkfs.bstdisk3. */
     if (bastios())
         EXPECT("native system calls are root's", in_child(no_native));
+    if (bastios()) {
+        EXPECT("not of a root with a root directory of its own", in_child(native_chroot));
+        rmdir("i_root");
+        EXPECT("nor in a namespace", in_child(native_mntns) && in_child(native_netns));
+        EXPECT("nor under a seccomp filter", in_child(native_seccomp));
+        EXPECT("nor without its capabilities", in_child(native_nocaps));
+    }
     if (bastios())
         EXPECT("a loop-mounted image is nosuid", loop_nosuid());
 #endif

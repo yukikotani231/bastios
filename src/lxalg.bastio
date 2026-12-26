@@ -157,7 +157,7 @@ fn alg_slot(k: &Kernel) -> u64
     invariant s <= ALG_N
   {
     if alg_get(k, s, ALG_ST) == 0 {
-      return s;
+      return grant(k, s, ALG_N);
     }
     s = s + 1;
   }

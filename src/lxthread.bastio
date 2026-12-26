@@ -416,6 +416,10 @@ fn lx_thread_clone(k: &mut Kernel, pid: u64, flags: u64, stack: u64, ptid: u64, 
   if flags & CLONE_VM == 0 || flags & CLONE_SIGHAND == 0 || flags & CLONE_VFORK != 0 {
     return EINVAL;
   }
+  let lim = nproc_check(&mut k, pid);
+  if lim != 0 {
+    return lim;                             // -EAGAIN: RLIMIT_NPROC counts threads too
+  }
   if !cow_break_all(&mut k, pid) {
     return ENOMEM;                          // its copy-on-write pages need copies first (src/lxcow.bastio)
   }
@@ -560,6 +564,9 @@ fn lx_clone_proc(k: &mut Kernel, mmu: &Mmu, pid: u64, flags: u64, stack: u64, pt
     if par == 0 || par >= NPROC {
       return EINVAL;                        // init has no parent to share
     }
+    if nsk_of(k, NSK_PID, pid) != 0 && get(k.mns, nsk_at(NSK_VPID, tgid(k.procs, pid))) == 1 {
+      return EINVAL;                        // nor has a PID namespace's, inside it
+    }
   }
   if flags & CLONE_PIDFD != 0 {
     // The descriptor is the parent's, so one must be free; it cannot share
@@ -599,7 +606,11 @@ fn lx_clone_proc(k: &mut Kernel, mmu: &Mmu, pid: u64, flags: u64, stack: u64, pt
   if c == 0 || c >= NPROC {
     return c;
   }
-  if flags % 256 != SIGCHLD {
+  if flags & CLONE_PARENT != 0 {
+    // Its parent did not make it: it hears what it would of the caller, not
+    // a signal the caller picks.
+    pset(&mut k.procs, c, F_XSIG, pget(k.procs, tgid(k.procs, pid), F_XSIG));
+  } else if flags % 256 != SIGCHLD {
     pset(&mut k.procs, c, F_XSIG, flags % 256 + 1);   // the exit signal the parent gets
   }
   if flags & CLONE_FS != 0 {
@@ -609,7 +620,9 @@ fn lx_clone_proc(k: &mut Kernel, mmu: &Mmu, pid: u64, flags: u64, stack: u64, pt
     lx_fd_close_all(&mut k, c, false);      // the copy fork made: the child has the parent's table instead
     fd_join(&mut k, pid, c);
   }
+  let mut was = 0;
   if flags & CLONE_NEWNS != 0 {
+    was = ns_of(k, c);
     let e = ns_unshare(&mut k, c);          // cannot fail: ns_room said so
   }
   if flags & CLONE_NEWNET != 0 {
@@ -617,7 +630,7 @@ fn lx_clone_proc(k: &mut Kernel, mmu: &Mmu, pid: u64, flags: u64, stack: u64, pt
   }
   let e2 = nsk_unshare(&mut k, c, flags & (CLONE_NEWUTS + CLONE_NEWIPC + CLONE_NEWUSER + CLONE_NEWCGROUP));   // nor this: uts_room did (src/lxnsk.bastio)
   if flags & CLONE_NEWNS != 0 {
-    mntns_own(&mut k, c);                   // after the user namespace, if the same call made one
+    mntns_own(&mut k, c, was);                   // after the user namespace, if the same call made one
   }
   if flags & CLONE_NEWNET != 0 {
     netns_own(&mut k, c);                   // after the user namespace, if the same call made one
@@ -717,6 +730,7 @@ fn lx_unshare(k: &mut Kernel, pid: u64, flags: u64) -> u64
       return e;
     }
   }
+  let was = ns_of(k, pid);
   if ns & CLONE_NEWNS != 0 {
     let e = ns_unshare(&mut k, pid);        // src/lxns.bastio
     if e != 0 {
@@ -728,7 +742,7 @@ fn lx_unshare(k: &mut Kernel, pid: u64, flags: u64) -> u64
   }
   let e = nsk_unshare(&mut k, pid, ns);     // src/lxnsk.bastio
   if e == 0 && ns & CLONE_NEWNS != 0 {
-    mntns_own(&mut k, pid);
+    mntns_own(&mut k, pid, was);
   }
   if e == 0 && ns & CLONE_NEWNET != 0 {
     netns_own(&mut k, pid);                 // after the user namespace, if the same call made one
@@ -787,6 +801,26 @@ fn traced_end(k: &mut Kernel, q: u64, tw: u64, code: u64)
   }
   if is_linux(k.procs, tr) {
     post_raw(&mut k, tr, SIGCHLD, chld_word(q, 1, code), 0, false);   // CLD_EXITED
+  }
+}
+
+/// Process pid runs a new program: it ends with SIGCHLD, and so do its
+/// children, whose exit signals it chose as the old program. The new one may
+/// have more rights (a set-user-ID one), and is not theirs to signal.
+fn xsig_exec(k: &mut Kernel, pid: u64)
+  requires kok(k) && 1 <= pid && pid < NPROC
+  ensures kok(k)
+{
+  pset(&mut k.procs, pid, F_XSIG, 0);
+  let cap = smaller(len(k.procs) / STRIDE, k.pid_hi);     // past it, every process is FREE
+  let mut c = 1;
+  while c < cap
+    invariant 1 <= c && cap <= NPROC && kok(k)
+  {
+    if pget(k.procs, c, F_PARENT) == pid {
+      pset(&mut k.procs, c, F_XSIG, 0);
+    }
+    c = c + 1;
   }
 }
 
@@ -1660,7 +1694,7 @@ fn lx_clone3_read(k: &mut Kernel, pid: u64, va: u64, size: u64) -> Clone3
   }
   let low = flags.v % 0x100000000;
   let clear = flags.v / 0x100000000;
-  if clear >= 2 || low % 256 != 0 || exit_signal.v >= 256 || (clear == 1 && low & CLONE_SIGHAND != 0) {
+  if clear >= 2 || low % 256 != 0 || exit_signal.v >= 256 || (low & CLONE_PARENT != 0 && exit_signal.v != 0) || (clear == 1 && low & CLONE_SIGHAND != 0) {
     return none;
   }
   // As Linux checks: CLONE_SIGHAND needs CLONE_VM, CLONE_THREAD needs

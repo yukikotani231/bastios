@@ -15,6 +15,8 @@
 #   CALLS       calls per run, default 3000
 #   PAR=n       fuzzers running at once, default 2 (SMP=n: processors, default 2)
 #   ELFRUNS=n   hostile executables to exec afterwards, default 100 (0: none)
+#   OBJRUNS=n   then runs of messages and objects (netlink, AF_ALG, mounts,
+#               io_uring, keys, filters, Landlock), default 60 (0: none)
 # To replay one run with every call printed: `ash`, then `sysfuzz SEED CALLS v`
 # (`make run`).
 set -u
@@ -22,11 +24,11 @@ cd "$(dirname "$0")/.."
 KERNEL=${KERNEL:-build/bastios.elf}
 SMP=${SMP:-2}
 
-python3 - "$KERNEL" "$SMP" "${1:-1}" "${2:-8}" "${3:-3000}" "${PAR:-2}" "${ELFRUNS:-100}" <<'PY'
+python3 - "$KERNEL" "$SMP" "${1:-1}" "${2:-8}" "${3:-3000}" "${PAR:-2}" "${ELFRUNS:-100}" "${OBJRUNS:-60}" <<'PY'
 import os, re, select, subprocess, sys, tempfile, time
 
 kernel, smp, first, seeds, calls, par = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
-elfruns = int(sys.argv[7])
+elfruns, objruns = int(sys.argv[7]), int(sys.argv[8])
 tmp = tempfile.TemporaryDirectory()
 disk = os.path.join(tmp.name, "disk.img")
 with open(disk, "wb") as f:
@@ -81,6 +83,7 @@ send(b"mkdir /dev; : > /dev/null\r")
 read_until(PROMPT, mark, 30)
 
 alive = True
+through = 0
 # PAR fuzzers at once (seeds seed, seed+1, ...), so the processors run
 # system calls against each other.
 for seed in range(first, first + seeds, par):
@@ -120,9 +123,15 @@ for seed in range(first, first + seeds, par):
         fail(f"seeds {group}: the shell stopped answering")
         alive = False
         break
+    through += len(made)
     how = ", ".join(f"seed {a.decode()} {b.decode()} calls" for a, b in made)
     how += "".join(f"; a fuzzer was killed: {k.decode()}" for k in killed)
     print(f"ok   {how or 'every fuzzer ended early'}")
+
+# A run may end early (a random exit, a seccomp filter that kills), but when
+# none gets through its calls, something ends them all: the fuzzer has a gap.
+if alive and seeds >= 6 and not through:
+    fail("no fuzzer made all its calls")
 
 # Hostile executables (sysfuzz's ELF mode): ELFRUNS damaged images, each
 # exec'd by a child that is killed if it runs on.
@@ -138,6 +147,26 @@ if alive and elfruns:
     elif not m or not read_until(PROMPT, mark, 20):
         fail("hostile executables: the run did not finish")
         alive = False
+    else:
+        print(f"ok   {m.group(0).decode()}")
+
+# Messages and objects (sysfuzz's object mode): each run is a child in
+# namespaces of its own; afterwards one more child checks that every kind of
+# object can still be made.
+if alive and objruns:
+    mark = len(out)
+    send(f"sysfuzz o {first} {objruns}\r".encode())
+    read_until(PROMPT, mark, 60 + 3 * objruns)
+    text = out[mark:]
+    m = re.search(rb"objects seed \d+ ran \d+ runs: [^\r\n]*", text)
+    if b"kernel fault" in text or b"bastio: out of memory" in text:
+        fail("messages and objects: the kernel stopped")
+        alive = False
+    elif not m or not read_until(PROMPT, mark, 20):
+        fail("messages and objects: the run did not finish")
+        alive = False
+    elif b"USED UP" in m.group(0):
+        fail(m.group(0).decode())
     else:
         print(f"ok   {m.group(0).decode()}")
 
