@@ -372,34 +372,59 @@ reads. That is a guess from the fit, not a profile. It is not part of
 ## Under KVM
 
 The same table from CI's `bench-kvm` job on a GitHub-hosted runner (4 host
-CPUs, `-smp 2`, `-m 512M`, median of 3 runs, 2026-10-20, with PCIDs on as
+CPUs, `-smp 2`, `-m 512M`, median of 3 runs, 2026-12-26, with PCIDs on as
 they are by default). TCG's software TLB made every system call cost tens of
 microseconds in the tables above; under KVM the cost is the kernel's own.
+For the rows in MiB/s the ratio is turned round, so that above 1 always means
+that BastiOS is slower.
 
 | Test | Unit | BastiOS | Linux | BastiOS / Linux |
 |---|---|---:|---:|---:|
-| syscall | ns | 829 | 76.1 | 10.89x |
-| open@tmp | us | 2.46 | 0.82 | 3.01x |
-| stat@tmp | us | 1.51 | 0.54 | 2.80x |
-| create@disk | us | 11.8 | 12.5 | 0.94x |
-| filemap@disk | ns/page | 306 | 229 | 1.34x |
-| fileread@disk | MiB/s | 7261 | 20844 | 2.87x |
-| filewrite@disk | MiB/s | 1004 | 2605 | 2.60x |
-| fork | us | 22.5 | 56.4 | 0.40x |
-| exec | us | 54.7 | 123 | 0.44x |
-| fault | ns/page | 1027 | 1033 | 0.99x |
-| pipelat | us | 4.15 | 21.1 | 0.20x |
-| tcplat | us | 10.1 | 26.9 | 0.37x |
+| syscall | ns | 257 | 75.4 | 3.41x |
+| open@tmp | us | 1.86 | 0.91 | 2.05x |
+| open@disk | us | 2.00 | 0.95 | 2.10x |
+| stat@tmp | us | 1.13 | 0.54 | 2.10x |
+| stat@disk | us | 1.26 | 0.53 | 2.38x |
+| create@tmp | us | 5.50 | 5.14 | 1.07x |
+| create@disk | us | 10.7 | 12.6 | 0.85x |
+| filemap@tmp | ns/page | 394 | 235 | 1.67x |
+| filemap@disk | ns/page | 303 | 222 | 1.36x |
+| fileread@disk | MiB/s | 16698 | 19478 | 1.17x |
+| filewrite@disk | MiB/s | 1239 | 2394 | 1.93x |
+| fork | us | 24.6 | 58.9 | 0.42x |
+| exec | us | 49.7 | 120 | 0.42x |
+| fault | ns/page | 947 | 1156 | 0.82x |
+| pipelat | us | 4.54 | 20.0 | 0.23x |
+| pipebw | MiB/s | 6151 | 3825 | 0.62x |
+| tcplat | us | 10.8 | 24.9 | 0.43x |
+| tcpbw | MiB/s | 2087 | 3790 | 1.82x |
 
-Where BastiOS is behind, the gap follows the number of system calls: a
-program that makes many small calls (`tar` reading 512-byte blocks, `git`
-checking out files) pays about 0.8 us for each, against 0.08 us on Linux. An
-`open` or `stat` does about as much work in the kernel as Linux does in the
-whole call. A call's 830 ns is mostly not instructions: a call executes about
-2300 of them (`bench/insnprof.py`, roughly 250 ns). The rest has not been
-measured; the candidates are the two CR3 loads, the user translations that
-the shadow table's load flushes, `sysret` and the atomic operations of the
-lock.
+`tcpbw` swings from one run to the next (2067 to 4598 MiB/s for the same
+kernel within one job), so read its row as "between even and half of Linux".
+
+The `workloads-kvm` job times programs instead of single calls (Alpine Linux
+binaries on both kernels, same runner type, same day):
+
+| Workload | BastiOS s | Linux s | BastiOS / Linux |
+|---|---:|---:|---:|
+| untar: Alpine's mini root, about 500 small files | 0.053 | 0.009 | 5.82x |
+| apk: add gcc, make and musl-dev from a local repository | 3.355 | 0.726 | 4.62x |
+| hello: gcc -O2 of one small C file, compile and link | 0.033 | 0.018 | 1.84x |
+| hello_x: /bin/true through chroot sh, ten times | 0.015 | 0.002 | 6.47x |
+| make1: make -j1 of a generated project | 3.305 | 3.446 | 0.96x |
+| make2: the same with make -j2 | 1.714 | 1.709 | 1.00x |
+| tgz: tar the gcc and header trees through gzip -1 | 0.234 | 0.237 | 0.99x |
+| git: init, add, commit, status and log | 0.021 | 0.009 | 2.28x |
+| python: five CPython starts, then a compute loop | 0.242 | 0.268 | 0.91x |
+| scan: find over the root, grep -rl over the headers | 0.022 | 0.016 | 1.39x |
+
+Where BastiOS is behind, the gap follows the number of system calls that
+look up names, and the waits for the disk: `open` and `stat` cost about twice
+Linux's, and unpacking many small files (`untar`, `apk`) waits for commits
+that Linux leaves to a later flush. A call that takes the kernel's lock
+executes about 2600 instructions before its own work starts
+(`bench/insnprof.py`); `getppid` and the other calls answered without the lock
+take about 300.
 
 ## Process-context identifiers (boot option `nopcid`)
 
