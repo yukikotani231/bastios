@@ -114,7 +114,8 @@ const RAW_ICMP6: u64 = 65538;          // S_PORT of a raw ICMPv6 socket (src/net
 const RAW_ESP: u64 = 65539;            // S_PORT of a raw ESP socket: it only sends (src/xfrm.bastio)
 const S_FAM: u64 = 8;                 // FAM_*: which peers it takes datagrams from
 const S_ERR: u64 = 9;                 // an ICMP error about a datagram it sent: 1 + 16 * (peer address * 65536 + port) + the ICMP code; 0: none
-const SOCK_FIELDS: u64 = 16;          // S_ERR + spare (a size the lx_msg_call and lx_read_call proofs still take)
+const S_GEN: u64 = 10;                // counts what arrived (datagrams, ICMP errors): an edge-triggered epoll entry's edge (src/lxevent.bastio)
+const SOCK_FIELDS: u64 = 16;          // S_GEN + spare (a size the lx_msg_call and lx_read_call proofs still take)
 // Which address family a socket (UDP here, TCP listeners in tcp.bastio)
 // answers to. The IPv4 and IPv6 sides share one port space, as on Linux,
 // except that an IPv6-only socket and an IPv4 one may hold the same port.
@@ -167,7 +168,7 @@ const CAP_NET_ADMIN: u64 = 12;          // configuring interfaces, addresses, ro
 const CAP_NET_RAW: u64 = 13;            // raw sockets (ping)
 const NLS: u64 = 32;                   // netlink sockets (src/rtnl.bastio)
 const NLQ: u64 = 16384;                // the answers each can queue, in bytes
-const NL_W: u64 = 7;                   // words per socket:
+const NL_W: u64 = 8;                   // words per socket:
 const NL_USED: u64 = 0;
 const NL_LEN: u64 = 1;                 //   bytes queued
 const NL_PORT: u64 = 2;                //   its port id
@@ -175,6 +176,7 @@ const NL_NS: u64 = 3;                  //   its namespace
 const NL_RAW: u64 = 4;                 //   1: what is queued is one raw mq_notify cookie (32 bytes), not rtnetlink messages
 const NL_PROTO: u64 = 5;               //   its netlink protocol (NETLINK_ROUTE or NETLINK_NETFILTER)
 const NL_GROUPS: u64 = 6;              //   the multicast groups it listens to, group g in bit g - 1
+const NL_GEN: u64 = 7;                 //   counts the times something was queued (S_GEN)
 const NFS: u64 = 9;                    // the packet filter's rulesets and the spare one a batch is copied to (src/nft.bastio)
 const NFP: u64 = 16384;                // bytes of rule text in each
 const NFSB: u64 = 21504;               // bytes in all in each (rule text, set elements' keys, sets' user data)
@@ -1708,6 +1710,15 @@ fn udp_room(n: &mut Net, count: u64) -> bool
   return true;
 }
 
+/// Counts an arrival on socket s, which an edge-triggered epoll entry is
+/// told of (sock_gen).
+fn sk_bump(n: &mut Net, s: u64)
+  requires net_ok(n) && s < SOCKS
+  ensures net_ok(n)
+{
+  sk_set(&mut n, s, S_GEN, sk_get(n, s, S_GEN) % 1099511627776 + 1);
+}
+
 /// Queues the payload of the received UDP datagram (ulen bytes with its
 /// header, at 34) on socket s. A datagram arriving at a full queue is
 /// dropped, which UDP allows.
@@ -1734,6 +1745,7 @@ fn udp_deliver(n: &mut Net, s: u64, ulen: u64)
     dm_set(&mut n, s, slot, 2, sport);
   }
   sk_set(&mut n, s, S_COUNT, count + 1);
+  sk_bump(&mut n, s);
 }
 
 /// Docker's embedded DNS server listens on 127.0.0.11 in each container's
@@ -1797,6 +1809,7 @@ fn raw_deliver(n: &mut Net, total: u64)
       dm_set(&mut n, s, slot, 1, src);
       dm_set(&mut n, s, slot, 2, 0);
       sk_set(&mut n, s, S_COUNT, count + 1);
+      sk_bump(&mut n, s);
     }
     s = s + 1;
   }
@@ -3032,6 +3045,7 @@ fn udp_icmp_error(n: &mut Net, total: u64)
   }
   let code = cast[u64](bget(n.pkt, 35));
   sk_set(&mut n, s, S_ERR, 1 + 16 * (be32(n.pkt, 58) * 65536 + be16(n.pkt, 64)) + code % 16);
+  sk_bump(&mut n, s);
 }
 
 /// The ICMP error that socket s holds about a datagram sent to ip:port: its

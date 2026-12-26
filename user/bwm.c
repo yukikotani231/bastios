@@ -77,7 +77,10 @@ struct fix_info {
 #define BTN_X0 60                        /* and the window buttons after it */
 #define BTN_W 120
 #define BTN_GAP 4
-#define CLOCK_W 96                       /* the date and the clock left of it */
+#define WS_N 4                           /* desktops (Ctrl-Alt-1 to 4) */
+#define WS_BOX 16                        /* each one's box in the task bar, left of the date */
+#define WS_W (WS_N * WS_BOX)
+#define CLOCK_W (96 + WS_W)              /* the desktops, the date and the clock left of it */
 #define TIME_W 48                        /* the clock itself, at the right end of that */
 #define MENU_W 52                        /* the Menu button at the right end of the task bar */
 #define MENU_ITEM_W 140                  /* the launcher menu it opens above itself */
@@ -109,6 +112,7 @@ struct win {
     int hidden;                          /* minimized: only its task bar button shows */
     int desk;                            /* minimized by Alt-F5, which Alt-F5 again brings back */
     int maxed;                           /* maximized: sx, sy, sw, sh are the frame it goes back to */
+    int ws;                              /* the desktop it is on */
     int ontop;                           /* kept above the windows that are not (the window menu's Keep on top) */
     int sx, sy, sw, sh;
     int pend;                            /* a BWM_RESIZE has been sent and not answered */
@@ -120,6 +124,9 @@ struct win {
 static struct win pool[MAXWIN];
 static struct win *z[MAXWIN];            /* z[nz - 1] is on top */
 static int nz;
+static int cur_ws;                       /* the desktop on screen: z and nz are its windows, the other desktops' are kept in zs and nzs */
+static struct win *zs[WS_N][MAXWIN];
+static int nzs[WS_N];
 static int next_id = 1;
 static void touch_bar(void);
 static void touch_all(void);
@@ -296,6 +303,7 @@ static struct win *win_new(int x, int y, int cw, int ch, const char *title, int 
             continue;
         memset(w, 0, sizeof *w);
         w->used = 1;
+        w->ws = cur_ws;
         w->id = next_id++;
         w->cli = cli;
         w->resizable = cli < 0;
@@ -319,12 +327,14 @@ static struct win *win_new(int x, int y, int cw, int ch, const char *title, int 
 
 static void win_free(struct win *w)
 {
+    struct win **zl = w->ws == cur_ws ? z : zs[w->ws];
+    int *nl = w->ws == cur_ws ? &nz : &nzs[w->ws];
     int i = 0;
-    while (i < nz && z[i] != w)
+    while (i < *nl && zl[i] != w)
         i++;
-    if (i < nz) {
-        memmove(&z[i], &z[i + 1], (nz - 1 - i) * sizeof z[0]);
-        nz--;
+    if (i < *nl) {
+        memmove(&zl[i], &zl[i + 1], (*nl - 1 - i) * sizeof zl[0]);
+        (*nl)--;
     }
     free(w->pix);
     if (w->shm)
@@ -525,7 +535,7 @@ static void draw_bar(void)
     text(scene, TERM_X + 8, y0 + 4, "Term", rgb(255, 255, 255));
     int n = 0;
     for (int i = 0; i < MAXWIN; i++) {
-        if (!pool[i].used)
+        if (!pool[i].used || pool[i].ws != cur_ws)
             continue;
         int x = BTN_X0 + n * (BTN_W + BTN_GAP);
         if (x + BTN_W > (int)W - MENU_W - 12 - CLOCK_W - (ime_on ? ime_w() : 0))
@@ -589,7 +599,13 @@ static void draw_bar(void)
     int mo, dd;
     clock_md(&mo, &dd);
     snprintf(ck, sizeof ck, "%02d-%02d", mo, dd);
-    text(scene, (int)W - MENU_W - 12 - CLOCK_W + 4, y0 + 4, ck, rgb(190, 190, 205));
+    text(scene, (int)W - MENU_W - 12 - (CLOCK_W - WS_W) + 4, y0 + 4, ck, rgb(190, 190, 205));
+    for (int d = 0; d < WS_N; d++) {                      /* the desktops: the one on screen lit, the ones with windows marked */
+        int bx = (int)W - MENU_W - 12 - CLOCK_W + d * WS_BOX;
+        fill(scene, bx + 1, y0 + 3, bx + WS_BOX - 1, H - 3, d == cur_ws ? rgb(40, 90, 200) : rgb(45, 45, 60));
+        char dn[2] = { (char)('1' + d), 0 };
+        text(scene, bx + 4, y0 + 4, dn, nzs[d] > 0 || (d == cur_ws && nz > 0) ? rgb(255, 255, 255) : rgb(110, 110, 125));
+    }
     fill(scene, (int)W - MENU_W - 4, y0 + 3, (int)W - 4, H - 3, menu_open ? rgb(40, 90, 200) : rgb(70, 70, 85));
     text(scene, (int)W - MENU_W + 2, y0 + 4, "Menu", rgb(255, 255, 255));
 }
@@ -725,7 +741,7 @@ static struct win *bar_window(int x)
 {
     int n = 0;
     for (int i = 0; i < MAXWIN; i++) {
-        if (!pool[i].used)
+        if (!pool[i].used || pool[i].ws != cur_ws)
             continue;
         int x0 = BTN_X0 + n * (BTN_W + BTN_GAP);
         if (x >= x0 && x < x0 + BTN_W)
@@ -1265,6 +1281,42 @@ static void raise_win(struct win *w)
     memmove(&z[i], &z[i + 1], (nz - 1 - i) * sizeof z[0]);
     z[nz - 1] = w;
     fix_top();
+}
+
+/* Shows desktop D: the stacking order of the one on screen is put away and D's takes its place. */
+static void ws_switch(int d)
+{
+    if (d < 0 || d >= WS_N || d == cur_ws)
+        return;
+    memcpy(zs[cur_ws], z, (size_t)nz * sizeof z[0]);
+    nzs[cur_ws] = nz;
+    cur_ws = d;
+    memcpy(z, zs[d], (size_t)nzs[d] * sizeof z[0]);
+    nz = nzs[d];
+    nzs[d] = 0;
+    sizing = NULL;
+    switch_on = 0;
+    cal_on = 0;
+    touch_all();
+}
+
+/* Sends W to desktop D, where it comes on top; the desktop on screen stays. */
+static void ws_send(struct win *w, int d)
+{
+    if (d < 0 || d >= WS_N || d == cur_ws || w->ws != cur_ws)
+        return;
+    int i = 0;
+    while (i < nz && z[i] != w)
+        i++;
+    if (i >= nz)
+        return;
+    memmove(&z[i], &z[i + 1], (nz - 1 - i) * sizeof z[0]);
+    nz--;
+    w->ws = d;
+    zs[d][nzs[d]++] = w;
+    if (sizing == w)
+        sizing = NULL;
+    touch_all();
 }
 
 /* Alt-Tab and the wheel over the task bar: the window at the bottom comes up
@@ -2848,6 +2900,14 @@ int main(int argc, char **argv)
                         menu_show((int)W - 4 - MENU_ITEM_W, (int)H - BAR_H - menu_n * MENU_ITEM_H);
                         menu_sel = 0;
                         touch_all();
+                    } else if (down && k_alt && k_ctrl && code >= 2 && code < 2 + WS_N) {
+                        if (k_shift) {                             /* Ctrl-Alt-Shift-1 to 4: send the focused window to that desktop */
+                            struct win *t = focus();
+                            if (t)
+                                ws_send(t, code - 2);
+                        } else {                                   /* Ctrl-Alt-1 to 4: show that desktop */
+                            ws_switch(code - 2);
+                        }
                     } else if (code == 15 && down && k_alt) {      /* Alt-Tab: the window at the bottom comes up */
                         cycle_windows(k_shift);
                         switch_on = nz >= 2;
@@ -3055,6 +3115,11 @@ int main(int argc, char **argv)
                     touch_all();
                     if (launch_entry(it))
                         running = 0;
+                    buttons = m[0];
+                    continue;
+                }
+                if (down && !(buttons & 1) && !menu_open && in_bar && mx >= (int)W - MENU_W - 12 - CLOCK_W && mx < (int)W - MENU_W - 12 - CLOCK_W + WS_W) {
+                    ws_switch((mx - ((int)W - MENU_W - 12 - CLOCK_W)) / WS_BOX);     /* a click on a desktop's box shows it */
                     buttons = m[0];
                     continue;
                 }
