@@ -5,8 +5,12 @@ on:
   pull_request:
 permissions:
   contents: read
+# A pull request run is replaced by the next push to the same branch. A run on
+# main gets a group of its own per commit: with one shared group, GitHub keeps
+# only the newest waiting run, so under a long queue every commit but the last
+# was dropped and main rarely got a finished result.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'push' && format('main-{0}', github.sha) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # A pull request that only touches text nobody builds or runs (docs, the

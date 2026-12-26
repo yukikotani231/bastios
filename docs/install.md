@@ -56,6 +56,9 @@ mode, so a normal system gains no new way to touch a raw disk.
 
 ## Testing
 
-`test/install_test.py [bios|uefi] [virtio|nvme|ahci]` runs the whole path in
+`test/install_test.py [bios|uefi] [virtio|nvme|ahci|sd|emmc]` runs the whole path in
 QEMU: install onto a blank disk, check the GPT and the EFI system partition on
 the host, then boot the disk alone and run Alpine's shell.
+`emmc` needs QEMU 9.1 or later, and `uefi` with `sd` or `emmc` needs an OVMF
+built with its SD/MMC driver (Ubuntu 24.04's has none, so the firmware cannot
+start from the disk it installed to).

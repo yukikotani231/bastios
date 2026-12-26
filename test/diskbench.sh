@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # How fast the disk drivers are: boots BastiOS once per driver (legacy ATA,
-# virtio, NVMe, AHCI, and NVMe with 4 KiB sectors) on a fresh 64 MiB disk
+# virtio, NVMe, AHCI, an SD card, and NVMe with 4 KiB sectors) on a fresh 64 MiB disk
 # image, runs `diskbench` (a 2 MiB file written and read back in 4 KiB
 # calls) RUNS times, and prints each run's numbers. Not a pass/fail test, and only comparable between
 # runs on the same host: under QEMU's TCG every register access and every
@@ -20,6 +20,7 @@ drivers = {
     "virtio": lambda d: ["-drive", f"file={d},format=raw,if=none,id=vd", "-device", "virtio-blk-pci,drive=vd"],
     "NVMe": lambda d: ["-drive", f"file={d},format=raw,if=none,id=nv", "-device", "nvme,serial=bench,drive=nv"],
     "AHCI": lambda d: ["-machine", "q35", "-drive", f"file={d},format=raw,if=ide"],
+    "SD card": lambda d: ["-drive", f"file={d},format=raw,if=none,id=sd", "-device", "sdhci-pci", "-device", "sd-card,drive=sd"],
     "NVMe 4K": lambda d: ["-drive", f"file={d},format=raw,if=none,id=nv", "-device",
                           "nvme,serial=bench,drive=nv,logical_block_size=4096,physical_block_size=4096"],
 
