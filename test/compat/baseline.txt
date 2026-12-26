@@ -170,6 +170,11 @@ debian: debian: mount --make-shared, findmnt shows the propagation
 debian: debian: unshare gives a mount namespace of its own
 debian: debian: util-linux mount tools see the mount table
 alsa: alsa: SDL2 plays through its ALSA backend
+alsa: alsa: PulseAudio runs on the card as a sound server
+alsa: alsa: paplay plays a file through the server
+alsa: alsa: two clients play at once through the server
+alsa: alsa: pactl lists the sink and moves the volume
+alsa: alsa: parec records from the card through the server
 alsa: alsa: aplay plays through dmix
 alsa: alsa: amixer lists the volume control
 alsa: alsa: sox converts a file
@@ -457,6 +462,12 @@ t_etsock: a thread asleep in epoll_wait is woken by data and a close (edge-trigg
 t_etsock: the same when the interest was changed with EPOLL_CTL_MOD
 t_etsock: data written before shutdown(SHUT_WR) arrives, then the end of file
 t_etsock: an edge-triggered TCP socket is reported once per edge, not on every wait
+t_etsock: an idle edge-triggered UDP socket is reported once per datagram
+t_etsock: an idle edge-triggered unix stream socket is reported once per write
+t_etsock: an idle edge-triggered unix datagram socket is reported once per message
+t_etsock: a unix peer that closes is an edge
+t_etsock: room in a full unix stream socket is an edge
+t_etsock: an idle edge-triggered netlink socket is reported once per answer
 t_etsock: FIONREAD on a TCP connection counts the bytes waiting
 t_etsock: FIONREAD on a unix stream socket counts the bytes waiting
 t_etsock: FIONREAD on a listening socket fails with EINVAL
@@ -3337,3 +3348,11 @@ server: server: sshd accepts a key login and runs a command
 server: server: sshd forwards a port, copies a file and gives a terminal
 server: server: memcached stores and returns a value
 server: server: nginx serves a page
+db: db: unpack the root, make the device nodes
+db: db: bootstrap the system tables
+db: db: the server starts and answers a query
+db: db: create a table, insert rows and aggregate
+db: db: a join, a group by and an update
+db: db: a client over TCP on loopback
+db: db: several clients at once
+db: db: the data survives a restart

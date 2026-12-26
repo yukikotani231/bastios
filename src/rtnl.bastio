@@ -229,6 +229,9 @@ fn nlw_close(n: &mut Net, q: u64)
   ensures net_ok(n)
 {
   if n.nl_at >= q * NLQ && n.nl_at <= q * NLQ + NLQ {
+    if n.nl_at - q * NLQ != get(n.nls, q * NL_W + NL_LEN) {
+      n.nls = set(n.nls, q * NL_W + NL_GEN, get(n.nls, q * NL_W + NL_GEN) % 1099511627776 + 1);
+    }
     n.nls = set(n.nls, q * NL_W + NL_LEN, n.nl_at - q * NLQ);
   }
 }
@@ -1833,6 +1836,25 @@ fn nic_nl_ns(c: &Nic, q: u64) -> u64
         return get(n.nls, q * NL_W + NL_NS);
       }
       return NNET;
+    },
+  }
+}
+
+/// Counts what has been queued on socket q (or, with nl false, what has
+/// arrived on UDP or raw socket q), for an edge-triggered epoll entry.
+fn nic_gen(c: &Nic, q: u64, nl: bool) -> u64
+  requires nic_ok(c)
+{
+  match c {
+    Nic::None => { return 0; },
+    Nic::Up(n) => {
+      if nl && q < NLS {
+        return get(n.nls, q * NL_W + NL_GEN);
+      }
+      if !nl && q < SOCKS {
+        return sk_get(n, q, S_GEN);
+      }
+      return 0;
     },
   }
 }

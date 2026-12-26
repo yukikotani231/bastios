@@ -114,3 +114,27 @@ $ SDL_AUDIODRIVER=alsa bb chroot /disk/s /usr/bin/sdlbeep 2>&1; echo status $?
 sdlbeep: driver alsa, 48000 Hz, 2 channels
 sdlbeep: ok
 status 0
+
+== alsa: PulseAudio runs on the card as a sound server
+$ cd /disk/s; echo 'pulse:x:900:900::/var/run/pulse:/bin/false' >> etc/passwd; echo 'pulse:x:900:' >> etc/group; bb mkdir -p run/pulse var/lib/pulse var/run proc; bb chown 900:900 run/pulse var/lib/pulse; bb mount -t proc proc proc; bb mknod dev/urandom c 1 9; bb mknod dev/random c 1 8; bb chmod 666 dev/urandom dev/random; cd /; bb chroot /disk/s /usr/bin/pulseaudio --system --daemonize=yes --disallow-exit --exit-idle-time=-1 -n -L 'module-alsa-sink device=hw:0,0' -L 'module-alsa-source device=hw:0,0' -L 'module-native-protocol-unix auth-anonymous=1 socket=/run/pulse/native' 2>/dev/null; bb sleep 3; export PULSE_SERVER=unix:/run/pulse/native; bb chroot /disk/s /usr/bin/pactl info 2>&1 | bb grep -e 'Default Sink' -e 'Server Name'
+Server Name: pulseaudio
+Default Sink: alsa_output.hw_0_0
+
+== alsa: paplay plays a file through the server
+$ export PULSE_SERVER=unix:/run/pulse/native; bb chroot /disk/s /usr/bin/sox -n -r 44100 -c 2 -b 16 /p.wav synth 1 sine 440 2>/dev/null; bb chroot /disk/s /usr/bin/paplay /p.wav 2>&1; echo status $?
+status 0
+
+== alsa: two clients play at once through the server
+$ export PULSE_SERVER=unix:/run/pulse/native; bb chroot /disk/s /usr/bin/paplay /p.wav & bb chroot /disk/s /usr/bin/paplay /p.wav 2>&1; echo first $?; wait $!; echo second $?
+first 0
+second 0
+
+== alsa: pactl lists the sink and moves the volume
+$ export PULSE_SERVER=unix:/run/pulse/native; bb chroot /disk/s /usr/bin/pactl list short sinks | bb cut -f2; bb chroot /disk/s /usr/bin/pactl set-sink-volume @DEFAULT_SINK@ 50%; bb chroot /disk/s /usr/bin/pactl get-sink-volume @DEFAULT_SINK@ | bb grep -c '50%'
+alsa_output.hw_0_0
+1
+
+== alsa: parec records from the card through the server
+$ export PULSE_SERVER=unix:/run/pulse/native; bb chroot /disk/s /usr/bin/pactl list short sources | bb grep -v monitor | bb cut -f2; bb chroot /disk/s /usr/bin/parec --rate=48000 --channels=2 --format=s16le 2>/dev/null | bb head -c 192000 | bb wc -c
+alsa_input.hw_0_0
+192000
