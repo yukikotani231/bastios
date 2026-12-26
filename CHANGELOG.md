@@ -20,6 +20,7 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 - An edge-triggered epoll entry on a UDP, raw, netlink or connected unix socket is reported once per edge (something arrived, or for a unix socket the peer read, wrote or closed), not on every `epoll_wait` because the socket can be written to. Go's runtime watches every descriptor for both directions this way, so an idle Go program with such a socket (`tailscaled`) kept a processor busy (`test/compat/progs/t_etsock.c`).
 - bwm: four desktops. Ctrl-Alt-1 to 4 (or a click on the number in the task bar) show one, Ctrl-Alt-Shift-1 to 4 send the focused window to one.
 - TUN devices: `/dev/net/tun` with `TUNSETIFF` and the requests user-space VPNs make, among them a `virtio_net_hdr` before each packet and TCP segments longer than the MTU, as wireguard-go writes them (`src/tun.bastio`, `src/lxtun.bastio`, `test/compat/progs/t_tun.c`). `tailscaled` v1.106.8 runs on one.
+- IPv6 as programs expect it on a home network (`src/net6.bastio`, `src/v6tab.bastio`): any number of prefixes and addresses with their lifetimes, several routers, more specific routes and redirects, duplicate address detection, neighbors that are given up when they do not answer (`EHOSTUNREACH`, where a connection used to hang), path MTU discovery with fragments for long datagrams, and MLDv2 reports. `ip -6 addr add`/`del`, `ip -6 route add`/`del`/`get` and scope ids (`fe80::1%eth0`) work, `/proc/net/tcp6` and `udp6` list the IPv6 sockets, `ICMP6_FILTER` filters. A connected UDP socket has the source address its route picks, so C libraries sort a name's addresses rightly, and connecting where there is no route is `ENETUNREACH`. The stack knew 64 neighbors, one prefix and one router before (`test/ipv6_test.sh`, `test/compat/progs/t_inet6.c`).
 - Routes other than the default one: `ip route add PREFIX dev NAME` and `via GATEWAY`, in every network namespace, longest prefix first (`src/routes.bastio`). `ip rule` now says that there is no policy routing (`EOPNOTSUPP`) instead of listing no rules.
 - `SIOCSIFMTU` and `ip link set mtu` on a TUN device.
 - `lseek` on a `/proc` file moves its position, so a program that keeps one open can read it again (it answered 0 and moved nothing). In `maps` and `smaps`, read from a cursor, only a seek to the start does.
@@ -265,6 +266,10 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 
 ### Fixed
+- `bind` binds to the address it is given. The stack told sockets apart by port alone, so a server on 127.0.0.1 or `::1` could be reached at the machine's other addresses too, and two sockets could not have one port on two addresses.
+- A connected UDP socket takes datagrams from its peer only, and hears that nobody listens there (`ECONNREFUSED`) over IPv6 as well.
+- An IPv4 packet from 240.0.0.0/8 could pass for one from an IPv6 host: the stack writes IPv6 addresses as addresses in that range. Such packets are dropped, and programs cannot name those addresses.
+- An IPv6-only or an IPv4 socket refuses the other family's addresses.
 - Netlink sockets keep datagram boundaries: a `recv` gives one answer or acknowledgement, or part of one dump, not everything queued, and `MSG_TRUNC` tells its length. Go's netlink packages wait for one datagram per acknowledgement, so `tailscaled` stopped at its first nftables request.
 - A `/proc`, `/sys`, `/dev/random` or `/dev/full` descriptor in an edge-triggered epoll set is reported once. `tailscaled` keeps `/proc/net/udp` open, and used a whole processor while idle.
 - `accept` returns connections in the order they were made, as on Linux. It took the lowest free slot of the kernel's table, so after other connections had come and gone a later one could be handed out first.

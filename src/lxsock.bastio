@@ -421,6 +421,10 @@ fn lx_bind(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u64
   if unfit != 0 {
     return bind_errno(unfit);
   }
+  let form = sin6_only(k, sk.h, sin, alen);
+  if form != 0 {
+    return form;
+  }
   let raw = sock_is_raw(k.nic, sk.s);
   if !raw && sock_port(k.nic, sk.s) != 0 {
     return EINVAL;                          // already bound
@@ -441,6 +445,22 @@ fn lx_bind(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u64
   }
   sock_bound(&mut k, sk.h, sin.ip);
   sock_dns_note(&mut k.nic, sk.s, sin.ip, sock_port(k.nic, sk.s));
+  return 0;
+}
+
+/// What bind (and connect on a TCP socket) says of an address of alen bytes
+/// that is no IPv6 one, on the AF_INET6 socket of open file description h:
+/// 0, or an error.
+fn sin6_only(k: &Kernel, h: u64, sin: &Sin, alen: u64) -> u64 {
+  if !ofd_v6(k, h) {
+    return 0;
+  }
+  if alen < SIN6_LEN - 4 {
+    return EINVAL;
+  }
+  if sin.form == SIN_V4 {
+    return EAFNOSUPPORT;
+  }
   return 0;
 }
 

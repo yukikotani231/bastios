@@ -12,8 +12,9 @@
 // next_hop and src_ip ask it first. With no row in the table (n.rt_n is 0)
 // it costs one comparison.
 //
-// Not kept: other tables and rules (`ip rule`), IPv6 routes, and the types
-// other than unicast (blackhole, throw, ...). They are refused.
+// Not kept: other tables and rules (`ip rule`), and the types other than
+// unicast (blackhole, throw, ...). They are refused. The IPv6 routes are in
+// src/v6tab.bastio.
 
 // The constants are in src/net.bastio, which needs them first.
 

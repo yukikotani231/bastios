@@ -126,6 +126,10 @@ fn lx_tcp_bind(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u64
   if unfit != 0 {
     return bind_errno(unfit);
   }
+  let form = sin6_only(k, tk.h, sin, alen);
+  if form != 0 {
+    return form;
+  }
   let why = bind_check(k, pid, sin.ip, sin.port);
   if why != 0 {
     return why;
@@ -269,6 +273,10 @@ fn lx_tcp_connect(k: &mut Kernel, pid: u64, fd: u64, addr: u64, alen: u64) -> u6
     let unfit = sin_fits(k, tk.h, sin);
     if unfit != 0 {
       return unfit;
+    }
+    let form = sin6_only(k, tk.h, sin, alen);
+    if form != 0 {
+      return form;
     }
     let to = to_local(sin);
     let ns = net_ns(k, pid);

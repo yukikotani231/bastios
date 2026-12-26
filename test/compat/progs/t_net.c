@@ -89,9 +89,13 @@ int main(void) {
         struct icmp6_hdr ih = {.icmp6_type = ICMP6_ECHO_REQUEST, .icmp6_id = htons(77), .icmp6_seq = htons(1)};
         socklen_t fl = sizeof f;
         char rb[64];
-        EXPECT("ping6 ::1 (raw ICMPv6 socket)", rs >= 0 && sendto(rs, &ih, sizeof ih, 0, (void *)&lo, sizeof lo) == sizeof ih &&
-               recvfrom(rs, rb, sizeof rb, 0, (void *)&f, &fl) == sizeof ih && (unsigned char)rb[0] == ICMP6_ECHO_REPLY &&
+        int sent = rs >= 0 && sendto(rs, &ih, sizeof ih, 0, (void *)&lo, sizeof lo) == sizeof ih;
+        ssize_t n = 0;
+        /* Without a filter the request comes in on the socket too. */
+        while (sent && (n = recvfrom(rs, rb, sizeof rb, 0, (void *)&f, &fl)) > 0 && (unsigned char)rb[0] == ICMP6_ECHO_REQUEST) ;
+        EXPECT("ping6 ::1 (raw ICMPv6 socket)", sent && n == sizeof ih && (unsigned char)rb[0] == ICMP6_ECHO_REPLY &&
                IN6_IS_ADDR_LOOPBACK(&f.sin6_addr));
+        close(rs);
     }
     return done();
 }

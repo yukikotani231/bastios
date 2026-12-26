@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netdb.h>
 #include <netinet/icmp6.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -302,6 +303,21 @@ static int rtnl_events(void) {
     return fails != 0;
 }
 
+/* What a program does with a name: look it up (the name server is one the
+ * router advertised, reached over IPv6) and connect to the first address. */
+static void by_name(void) {
+    struct addrinfo hint = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_ADDRCONFIG}, *ai = 0;
+    char txt[64] = "no address";
+    int r = getaddrinfo("host.example", "80", &hint, &ai), s = -1;
+    if (r == 0 && ai->ai_family == AF_INET6)
+        inet_ntop(AF_INET6, &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr, txt, sizeof txt);
+    report(strcmp(txt, "2001:db8:1::2") == 0, "a name resolves over IPv6 to an IPv6 address", r ? gai_strerror(r) : txt);
+    if (r == 0) s = socket(ai->ai_family, ai->ai_socktype, 0);
+    report(s >= 0 && connect(s, ai->ai_addr, ai->ai_addrlen) == 0, "and the program connects to it", "connect");
+    if (s >= 0) close(s);
+    if (r == 0) freeaddrinfo(ai);
+}
+
 /* Addresses as sockets see them: scope ids, binding to one of several
  * addresses, where a connected socket sends from, and errors. */
 static void sockets(void) {
@@ -466,6 +482,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; whole && i < n; i++) whole = got[i] == "0123456789abcdef"[i % 16];
     report(whole, "TCP reply (3000 bytes, several segments) and close", "short or wrong");
     if (c >= 0) close(c);
+    by_name();
     sockets();
     printf("done %d\n", fails);
     return fails != 0;

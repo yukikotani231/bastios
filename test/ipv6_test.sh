@@ -29,7 +29,8 @@ ROUTER_LL = ipaddress.IPv6Address("fe80::2").packed
 ON_LINK = ipaddress.IPv6Address("2001:db8:1::2").packed
 OFF_LINK = ipaddress.IPv6Address("2001:db8:99::5").packed
 NARROW = ipaddress.IPv6Address("2001:db8:98::9").packed      # behind a link that takes 1280 bytes
-OURS = {ROUTER_LL, ON_LINK, OFF_LINK, NARROW}
+NAMES = ipaddress.IPv6Address("2001:db8:1::53").packed       # the name server the router advertises
+OURS = {ROUTER_LL, ON_LINK, OFF_LINK, NARROW, NAMES}
 GUEST_LL = ipaddress.IPv6Address("fe80::5054:ff:fe12:3456").packed
 GUEST_GL = ipaddress.IPv6Address("2001:db8:1::5054:ff:fe12:3456").packed
 ALL_NODES = ipaddress.IPv6Address("ff02::1").packed
@@ -113,6 +114,8 @@ class Wire:
         elif nh == 17 and dst in OURS:
             sport, dport = struct.unpack("!HH", p[:4])
             self.got.append(("udp", dst, f[0:6]))
+            if dport == 53 and dst == NAMES:
+                self.dns(src, sport, p[8:])
             if dport == 9:              # nobody there: port unreachable
                 self.send(ip6(58, dst, src, struct.pack("!BBHI", 1, 4, 0, 0) + f[14:14 + 1232], at=2))
             if dport == 7:
@@ -120,6 +123,15 @@ class Wire:
                 self.send(ip6(17, dst, src, u, at=6))
         elif nh == 6 and dst == ON_LINK:
             self.tcp_in(src, p)
+
+    def dns(self, src, sport, q):
+        """Every name has the address 2001:db8:1::2, and no IPv4 one."""
+        end = q.index(b"\0", 12) + 5
+        kind = struct.unpack("!H", q[end - 4:end - 2])[0]
+        a = struct.pack("!HHHIH", 0xC00C, 28, 1, 60, 16) + ON_LINK if kind == 28 else b""
+        r = q[:2] + struct.pack("!HHHHH", 0x8180, 1, 1 if a else 0, 0, 0) + q[12:end] + a
+        self.got.append(("dns", kind))
+        self.send(ip6(17, NAMES, src, struct.pack("!HHHH", 53, sport, 8 + len(r), 0) + r, at=6))
 
     def frag(self, src, dst, p):
         nh, _, off, ident = struct.unpack("!BBHI", p[:8])
@@ -147,7 +159,7 @@ class Wire:
         elif kind == 135 and hops == 255:   # neighbor solicitation
             target = p[8:24]
             self.got.append(("ns", target, f[0:6]))
-            if target in (ROUTER_LL, ON_LINK):
+            if target in (ROUTER_LL, ON_LINK, NAMES):
                 na = struct.pack("!BBHI", 136, 0, 0, 0x60000000) + target + bytes([2, 1]) + HOST_MAC
                 self.send(ip6(58, target, src, na, hops=255, at=2))
         elif kind == 136:
