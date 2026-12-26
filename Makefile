@@ -1017,8 +1017,20 @@ build/compat/node.img: test/compat/nodedisk.py test/compat/alpinedisk.py test/co
 # The Go toolchain of the official golang:alpine image (static programs), as a
 # root under /disk/g, for go.txt. Pinned by digest, its layers kept in
 # ALPINE_CACHE like the others'. x86-64 only.
-build/compat/go.img: test/compat/godisk.py test/compat/alpinedisk.py test/compat/mkdisk.py build/compat/alpine.img build/compat/gopls
-	test/compat/godisk.py $@ $(GO_IMAGE) build/compat/alpine/disk/busybox --cache $(ALPINE_CACHE) --gopls build/compat/gopls
+build/compat/go.img: test/compat/godisk.py test/compat/alpinedisk.py test/compat/mkdisk.py build/compat/alpine.img build/compat/gopls build/compat/ts/tailscaled test/compat/tailscale/tun.sh
+	test/compat/godisk.py $@ $(GO_IMAGE) build/compat/alpine/disk/busybox --cache $(ALPINE_CACHE) --gopls build/compat/gopls --tailscale build/compat/ts
+
+# Tailscale's daemon and command, and tsctl, a control server for a tailnet
+# of its own (test/compat/tailscale), as static programs built on the host
+# from the sources go.sum there pins, fetched through Go's module proxy (with
+# the Go toolchain go.mod asks for, if the host's is older). On the Go disk as
+# /disk/ts. x86-64 only.
+build/compat/ts/tailscaled: test/compat/tailscale/go.mod test/compat/tailscale/go.sum test/compat/tailscale/tsctl/main.go
+	mkdir -p $(@D)
+	cd test/compat/tailscale && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-trimpath \
+	  go build -ldflags='-s -w' -o $(CURDIR)/$(@D)/ tailscale.com/cmd/tailscale ./tsctl
+	cd test/compat/tailscale && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-trimpath \
+	  go build -ldflags='-s -w' -o $(CURDIR)/$@ tailscale.com/cmd/tailscaled
 
 # gopls, Go's language server, as a static program built on the host from the
 # pinned release (the module proxy checks every module against the checksum
