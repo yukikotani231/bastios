@@ -243,7 +243,16 @@ fn install_files(con: &mut Con, k: &mut Kernel)
   if NEXTRA > 0 && !make_dir(&mut k.fs, "install") {
     puts(&mut con, "cannot make /install\r\n");
   }
-  assert kok(k) && con_ok(con);             // a hint for the solver
+  install_init(&mut k, &mut con, etc);
+}
+
+/// The files built into the kernel, and the modes of /tmp and /dev/shm. With
+/// `etc` (/etc is on the disk) a file under it is written only if it is not
+/// there. A function apart from install_files so that its proof starts afresh.
+fn install_init(k: &mut Kernel, con: &mut Con, etc: bool)
+  requires kok(k) && con_ok(con)
+  ensures kok(k) && con_ok(con)
+{
   let mut i = 0;
   while i < NINIT
     invariant i <= NINIT && kok(k) && con_ok(con)
