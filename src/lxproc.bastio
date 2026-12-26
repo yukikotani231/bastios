@@ -1268,8 +1268,13 @@ fn path_meta(k: &mut Kernel, n: u64) -> Meta
   if dev >= DEV_PTS && dev < DEV_PTS + PTY_N && !pty_live(k, dev - DEV_PTS) {
     return none;                            // /dev/pts/N exists while pair N does
   }
+  if dev == DEV_TTY && xfer_is(k.fs.xfer, 0, n, "dev/tty") {
+    // Everyone's: what it opens is the caller's own terminal (tty_open).
+    let t = dev_meta(dev);
+    return Meta { ok: true, mode: 0x21B6, size: t.size, ino: t.ino, mtime: 0, own: TTY_GID * 0x100000000 };
+  }
   if dev != DEV_NONE {
-    return dev_meta(dev);
+    return dev_meta_k(k, dev);
   }
   let pf = proc_node(k, n);
   if pf != 0 && is_ns_file(pf) {
@@ -1420,7 +1425,7 @@ fn lx_fstat_to(k: &mut Kernel, pid: u64, fd: u64, out: u64, buf: u64) -> u64
     if d.x >= PROC_DEV {
       m = proc_file_meta(k, d.x);             // owned by the process it belongs to
     } else {
-      m = dev_meta(d.x);
+      m = dev_meta_k(k, d.x);
     }
   } else if d.kind == K_FILE {
     m = file_meta(&mut k.fs, vfs_row_file(k.fs, d.x));

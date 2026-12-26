@@ -686,6 +686,7 @@ fn unref_one(k: &mut Kernel, v: u64) -> u64
   let kind = of_get(k.ofd, h, 0);
   let x = of_get(k.ofd, h, 2);
   let w = of_get(k.ofd, h, 3);
+  let acc = of_get(k.ofd, h, OF_ACC);
   lock_drop(&mut k.locks, LK_DESC + h, LK_EOF, 2);   // its OFD locks and flocks
   of_set(&mut k.ofd, h, 0, OF_FREE);
   of_set(&mut k.ofd, h, 1, 0);
@@ -700,7 +701,7 @@ fn unref_one(k: &mut Kernel, v: u64) -> u64
     ll_closed(&mut k, x);                   // src/lxlandlock.bastio
   } else if kind == OF_SECCOMP && x < SC_N {
     sc_listener_closed(&mut k, x);          // src/lxseccomp.bastio
-  } else if kind == OF_DEV && x == DEV_FB {
+  } else if kind == OF_DEV && x == DEV_FB && acc & ACC_PATH == 0 {
     fb_closed(&mut k);                      // src/lxfb.bastio: the console is drawn again after the last one
   } else if kind == OF_BPF && x < DVP_N {
     bpf_release(&mut k, x, w);              // src/lxbpf.bastio
@@ -1018,7 +1019,9 @@ fn ofd_access(k: &mut Kernel, h: u64, flags: u64)
   if h >= OFD_N {
     return;
   }
-  if flags % 4 == 0 {
+  if flags & LO_PATH != 0 {
+    of_set(&mut k.ofd, h, OF_ACC, ACC_PATH | ACC_NOWRITE | ACC_NOREAD);
+  } else if flags % 4 == 0 {
     of_set(&mut k.ofd, h, OF_ACC, ACC_NOWRITE);
   } else if flags % 4 == 1 {
     of_set(&mut k.ofd, h, OF_ACC, ACC_NOREAD);
@@ -1030,6 +1033,15 @@ fn ofd_lacks(k: &Kernel, h: u64, bit: u64) -> bool
   requires kok(k)
 {
   return h < OFD_N && of_get(k.ofd, h, OF_ACC) & bit != 0;
+}
+
+/// Does process pid's descriptor fd name a device or /proc file whose open
+/// did not ask for the access `bit` (ACC_*)?
+fn fd_dev_lacks(k: &Kernel, pid: u64, fd: u64, bit: u64) -> bool
+  requires kok(k) && pid < NPROC
+{
+  let d = fd_look(k, pid, fd);
+  return d.kind == K_DEV && ofd_lacks(k, fd_ofd(k, pid, fd), bit);
 }
 
 /// The lowest closed descriptor of process pid at or above `from`, or LXNFD.
@@ -1524,15 +1536,26 @@ fn lx_open_tail(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64, fh: u64
   if dev != DEV_NONE && dev != DEV_DIR && !dv_open_ok(k, pid, dev, flags) {
     return EPERM;                           // the device filter of a cgroup (src/lxbpf.bastio)
   }
+  if dev != DEV_NONE && dev != DEV_DIR && flags & LO_PATH != 0 {
+    // O_PATH: a handle for the name, which nothing reads, writes or sets.
+    if (dev == DEV_RTC && !hw_present(k.hwc)) || (dev >= DEV_PTS && dev < DEV_PTS + PTY_N && !pty_live(k, dev - DEV_PTS)) {
+      return ENOENT;
+    }
+    return dev_install(&mut k, pid, dev, flags);
+  }
+  if dev == DEV_TTY && xfer_is(k.fs.xfer, 0, n, "dev/tty") {
+    return tty_open(&mut k, pid, flags);
+  }
   if dev == DEV_TTY {
-    if xfer_is(k.fs.xfer, 0, n, "dev/console") && !console_may(k.procs, pid, flags) {
+    if !console_may(k.procs, pid, flags) {
       return EACCES;                        // the console is root's (rw--w----), as stat says
     }
-    let ct = pty_ctty(k, pid);
-    if ct < PTY_N && xfer_is(k.fs.xfer, 0, n, "dev/tty") {
-      return pty_open_slave(&mut k, pid, ct, flags);   // the session's terminal is a pty
-    }
     return fd_install_console(&mut k, pid);
+  }
+  if dev != DEV_NONE && dev != DEV_DIR && dev != DEV_PTSDIR && !is_sd(dev) && !dev_may(k, pid, dev, flags) {
+    // A loop device, for one, reads and writes the file it is bound to,
+    // whoever that file belongs to: rw-rw---- for root and group disk.
+    return EACCES;
   }
   if dev == DEV_PTMX {
     return pty_open_master(&mut k, pid, flags);       // src/lxpty.bastio
@@ -1552,22 +1575,7 @@ fn lx_open_tail(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64, fh: u64
   if dev >= DEV_PTS && dev < DEV_PTS + PTY_N {
     return pty_open_slave(&mut k, pid, dev - DEV_PTS, flags);
   }
-  if (is_loop(dev) || dev == DEV_LOOPCTL) && flags & LO_PATH == 0 {
-    // A loop device reads and writes the file it is bound to, whoever
-    // that file belongs to: rw-rw---- for root and group disk, as on
-    // Linux (dev_meta).
-    let mut lwant = 0;
-    if flags % 4 != LO_WRONLY {
-      lwant = MAY_R;
-    }
-    if flags % 4 != 0 {
-      lwant = lwant + MAY_W;
-    }
-    if !may_meta(k.procs, pid, S_IFBLK, DISK_GID * 0x100000000, lwant) {
-      return EACCES;
-    }
-  }
-  if is_sd(dev) && flags & LO_PATH == 0 {
+  if is_sd(dev) {
     // The disk BastiOS left alone: read-only, for root and group disk
     // (src/lxsd.bastio).
     if sd_get(k.sdp, dev - DEV_SD, 1) == 0 {
@@ -1586,6 +1594,76 @@ fn lx_open_tail(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64, fh: u64
   return lx_open_node(&mut k, pid, n, flags, mode, fh);
 }
 
+
+/// Whether process pid may open device `dev` with these open flags: its
+/// mode, owner and group (dev_meta_k) allow what they ask.
+fn dev_may(k: &Kernel, pid: u64, dev: u64, flags: u64) -> bool
+  requires kok(k) && pid < NPROC
+{
+  let m = dev_meta_k(k, dev);
+  let mut want = 0;
+  if flags % 4 != LO_WRONLY {
+    want = MAY_R;
+  }
+  if flags % 4 != 0 {
+    want = want + MAY_W;
+  }
+  return may_meta_k(k, pid, m.mode, m.own, want);
+}
+
+/// dev_meta, with what a pseudo-terminal keeps of its own.
+fn dev_meta_k(k: &Kernel, d: u64) -> Meta
+  requires kok(k)
+{
+  if d >= DEV_PTM && d < DEV_PTS + PTY_N {
+    return pty_meta(k, d);                  // src/lxpty.bastio
+  }
+  return dev_meta(d);
+}
+
+/// open("/dev/tty"): the terminal of the caller's session. One without a
+/// pty gets the console, as the console has no session of its own yet, but
+/// only if it may open the console or has it open already: a user's program
+/// started over the network does not reach the person at the machine.
+fn tty_open(k: &mut Kernel, pid: u64, flags: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  let ct = pty_ctty(k, pid);
+  if ct < PTY_N {
+    return pty_open_slave(&mut k, pid, ct, flags);
+  }
+  let mut may = console_may(k.procs, pid, flags);
+  let mut fd = 0;
+  while !may && fd < LXNFD
+    invariant fd <= LXNFD && kok(k) && pid < NPROC
+  {
+    let d = fd_look(k, pid, fd);
+    may = d.kind == K_CONSOLE;
+    fd = fd + 1;
+  }
+  if !may {
+    return ENXIO;
+  }
+  return fd_install_console(&mut k, pid);
+}
+
+/// Puts a new description of device `dev`, with the access the open flags
+/// ask for, in a descriptor.
+fn dev_install(k: &mut Kernel, pid: u64, dev: u64, flags: u64) -> u64
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  let h = ofd_new(&mut k, OF_DEV, dev);
+  if h >= OFD_N {
+    return ENFILE;
+  }
+  if dev == DEV_PTSDIR {
+    dpath_keep(&mut k.dpath, &mut k.dpathx, h, k.mstr, lpath_len(k));   // the name it was opened by, for /proc/PID/fd
+  }
+  ofd_access(&mut k, h, flags);
+  return fd_install(&mut k, pid, h);
+}
 
 /// open(2) of character device `dev` with these flags: a descriptor, or
 /// an error.
@@ -1695,6 +1773,9 @@ fn lx_open_node(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64, fh: u64
     if nt == T_CHR {
       nd = rdev_dev(vfs_node_dev(&mut k.fs, fh));
     }
+    if nd == DEV_TTY && vfs_node_dev(&mut k.fs, fh) == 0x500 {
+      return tty_open(&mut k, pid, flags);          // 5:0, /dev/tty in a chroot
+    }
     if nd == DEV_TTY {
       return fd_install_console(&mut k, pid);
     }
@@ -1707,11 +1788,7 @@ fn lx_open_node(k: &mut Kernel, pid: u64, n: u64, flags: u64, mode: u64, fh: u64
     if !dv_open_ok(k, pid, nd, flags) {
       return EPERM;                         // the device filter of a cgroup (src/lxbpf.bastio)
     }
-    let hn = ofd_new(&mut k, OF_DEV, nd);
-    if hn >= OFD_N {
-      return ENFILE;
-    }
-    return fd_install(&mut k, pid, hn);
+    return lx_open_dev(&mut k, pid, nd, flags);
   }
   let dl = dir_look_with(&mut k, n, true, fh);
   let dir = dl.d;
@@ -1903,8 +1980,19 @@ fn lx_fcntl(k: &mut Kernel, pid: u64, fd: u64, cmd: u64, arg: u64) -> u64
     if sock {
       return LO_RDWR + of_get(k.ofd, h, 3) % 2 * LO_NONBLOCK;
     }
+    let mut dev_fl = LO_RDWR;               // a device: the access its open asked for
+    if (kind == OF_DEV || kind == OF_PTY) && h < OFD_N {
+      if ofd_lacks(k, h, ACC_PATH) {
+        return oflags_out(LO_PATH);
+      }
+      if ofd_lacks(k, h, ACC_NOWRITE) {
+        dev_fl = 0;
+      } else if ofd_lacks(k, h, ACC_NOREAD) {
+        dev_fl = LO_WRONLY;
+      }
+    }
     if !pipe {
-      return LO_RDWR;
+      return dev_fl;
     }
     let mut fl = 0;                         // O_RDONLY
     if kind == OF_PIPE_W {
@@ -1913,8 +2001,11 @@ fn lx_fcntl(k: &mut Kernel, pid: u64, fd: u64, cmd: u64, arg: u64) -> u64
     if kind == OF_PIPE_R && of_get(k.ofd, h, 3) / PIPE_BOTH % 2 == 1 {
       fl = LO_RDWR;
     }
-    if kind == OF_EVENT || kind == OF_TIMER || kind == OF_EPOLL || kind == OF_SIGFD || kind == OF_PTY {
+    if kind == OF_EVENT || kind == OF_TIMER || kind == OF_EPOLL || kind == OF_SIGFD {
       fl = LO_RDWR;
+    }
+    if kind == OF_PTY {
+      fl = dev_fl;
     }
     if kind == OF_PIDFD || kind == OF_INOTIFY || kind == OF_SECCOMP {
       fl = 0;                               // O_RDONLY

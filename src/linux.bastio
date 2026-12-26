@@ -1265,8 +1265,8 @@ fn lx_ioctl(k: &mut Kernel, pid: u64, fd: u64, req: u64, arg: u64) -> u64
   ensures kok(k)
 {
   let d = fd_look(k, pid, fd);
-  if d.kind == K_BAD {
-    return EBADF;
+  if d.kind == K_BAD || fd_dev_lacks(k, pid, fd, ACC_PATH) {
+    return EBADF;                           // (an O_PATH handle on a device takes no ioctl)
   }
   // On any descriptor, as on Linux: FIONBIO sets or clears O_NONBLOCK
   // (nginx and CPython use it rather than fcntl), FIOASYNC O_ASYNC, and
@@ -2311,6 +2311,9 @@ fn rw_early(k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64, c: u64) -> u64
   }
   if (n == LX_READ || n == LX_READV) && d.kind == K_DIR {
     return EISDIR;
+  }
+  if d.kind == K_DEV && fd_dev_lacks(k, pid, a, rw_bit(n != LX_READ && n != LX_READV)) {
+    return EBADF;                          // a device or /proc file not opened for this
   }
   if n == LX_READV || n == LX_WRITEV {
     let bad = iov_check(&mut k, pid, b, c);

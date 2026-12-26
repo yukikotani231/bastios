@@ -90,7 +90,10 @@ whoever its mode admits.
 | The system | `reboot`, `mount`, `umount2`, `sethostname`, `setdomainname`, `settimeofday`, `clock_settime`, `adjtimex` and `clock_adjtime` (when they change something) are root's; device nodes cannot be made at all. | `src/linux.bastio`, `src/lxmount.bastio`, `src/lxsys.bastio`, `src/lxevent.bastio` |
 | Shared file mappings | `mmap` refuses a writable `MAP_SHARED` mapping of a file opened without write permission, and `mprotect` refuses to make one writable later (`EACCES`). Only a file opened for writing is mapped through the page cache's own pages; from a read-only descriptor, a shared mapping is a copy, so even a mapping `mprotect` cannot see (past the `MAP_N` recorded per process) changes no one else's view of the file. The cost: such a mapping does not see later writes to the file. | `lx_mmap`, `src/linux.bastio`; `map_no_write`, `src/lxmem.bastio` |
 | Unix sockets | `bind` to a path makes a socket file there, with the checks for making any file (write and search permission on the directory) and the umask; `connect` needs write permission on that file, so its mode, owner and group say who may connect. `connect` finds the socket by the file itself, so a renamed socket file or another hard link to it still leads there. | `ux_mkfile`, `ux_may_connect`, `src/lxunix.bastio` |
-| Devices | `/dev/loop0`..`7` and `/dev/loop-control` are `rw-rw----` for root and group disk (6), and open checks it: a loop device reads and writes whatever file it is bound to. `/dev/console` is `rw--w----` for root, and open checks it. `/dev/null`, `zero`, `random`, `urandom` and `tty` are open to everyone; there are no raw disk or memory devices. | `lx_open`, `src/lxfd.bastio`; `dev_meta`, `src/lxdev.bastio` |
+| Descriptors | A descriptor gives the access its `open` asked for, for devices and `/proc` files as for files: writing one opened `O_RDONLY`, or reading one opened `O_WRONLY`, is `EBADF`. `O_PATH` gives none: no reading, writing or `ioctl`. | `ofd_access`, `src/lxfd.bastio`; `rw_early`, `src/linux.bastio` |
+| Devices | Each device has the owner, group and mode Linux gives it, and `open` checks them. `/dev/null`, `zero`, `full`, `random`, `urandom`, `tty` and `ptmx` are everyone's. The keyboard's and the mouse's events are for root and group input (23), `/dev/fb0` for group video (27), the sound card for group audio (18), the serial port for group dialout (20), the loop devices for group disk (6): a loop device reads and writes whatever file it is bound to. `/dev/rtc0` and `/dev/console` are root's. `/dev/tty` opens the console only for a process that may open it or has it open. There are no raw disk or memory devices. | `dev_may`, `tty_open`, `src/lxfd.bastio`; `dev_mode`, `src/lxdev.bastio` |
+| Terminals | `/dev/pts/N` belongs to the user who opened its master, `rw--w----` with group tty; `chown` and `chmod` change that, as an SSH server does for the user who logs in. Only a session leader without a terminal takes one (`TIOCSCTTY`), and only one no other session has; the foreground group is one of the session's (`TIOCSPGRP`), and the signals of `^C` and the like reach only that session. When the leader ends, the terminal is free. | `pty_take`, `pty_front`, `pty_signal`, `src/lxpty.bastio` |
+| Extended attributes | `user.` attributes need read permission on the file, `trusted.` ones are root's to see and set, `security.` ones the privileged's to set. | `xa_get`, `xa_set`, `src/lxxattr.bastio` |
 | Address space layout | Each `execve` draws 128 bits from the `/dev/urandom` generator. They become the 16 bytes `AT_RANDOM` points at (what libc takes its stack-protector canary and pointer guard from), and they move the layout, as Linux's `kernel.randomize_va_space` does. Level 1: the stack (up to 512 KiB down, in steps of 16 bytes), the top of the mmap area and the dynamic linker (up to 64 GiB down), and a position-independent program (up to 16 GiB up). Level 2, the default: the program break too (up to 32 MiB above the image). Level 0, or `personality(ADDR_NO_RANDOMIZE)` (kept across `execve`), turns it off. A fixed-address program (`ET_EXEC`) cannot move. | `layout_rnd`, `src/lxdev.bastio`; `load_image`, `src/proc.bastio`; `init_stack`, `src/elf.bastio` |
 | Other users' layout | `/proc/PID/maps`, `smaps`, `smaps_rollup`, `auxv`, `environ`, `fdinfo`, `mem` and `io` of a process open (`EACCES`) only for a process that may look into it. A descriptor opened before the process ran another program reads as empty afterwards, so it does not tell a set-user-ID program's layout. | `proc_secret`, `src/lxprocfs.bastio`; `lx_open_tail`, `src/lxfd.bastio` |
 | Ports | binding a UDP or TCP port below 1024 is root's (`EACCES`). | `may_bind`, `src/lxsock.bastio` |
@@ -100,8 +103,8 @@ The proofs state some of these as properties of the functions that decide
 them: `native_allowed` proves that a process that is not root gets no
 call past `SYS_KILL`, and `may_bind` that a port below 1024 is bound only
 by root. The rest are checked by tests, not proved: `test/compat/progs/t_cred.c`,
-`t_perm.c`, `t_sysv.c`, `t_isol.c`, `t_privesc.c`, `t_mntlock.c` and
-`t_nlpriv.c` drop to nobody and try each rule.
+`t_perm.c`, `t_sysv.c`, `t_isol.c`, `t_privesc.c`, `t_mntlock.c`,
+`t_nlpriv.c` and `t_devperm.c` drop to nobody and try each rule.
 
 ## Not done
 
@@ -117,8 +120,9 @@ Known gaps, most serious first.
    child keeps its ids). Native sockets are global indices with no owner,
    so root processes can reach one another's.
 3. Smaller ones: `/dev/tty` in a process with no pty for a terminal
-   opens the console, as the console has no session of its own yet (on
-   Linux it is `ENXIO` without a controlling terminal); names of unix
+   opens the console for root and for a process that has the console open,
+   as the console has no session of its own yet (on Linux it is `ENXIO`
+   without a controlling terminal); names of unix
    sockets in the abstract namespace (a leading 0 byte) have no
    permissions, as on Linux.
 4. Not implemented, so not a hole: `iopl` and `ioperm`, and `swapon` all fail (`ENOSYS` or missing); `syslog` answers but the kernel keeps no log. (`chroot` and

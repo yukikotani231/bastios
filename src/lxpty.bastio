@@ -235,6 +235,8 @@ fn pty_open_master(k: &mut Kernel, pid: u64, flags: u64) -> u64
   pt_set(&mut k.ptys, p, PT_W_LOCKED, 1);
   pt_set(&mut k.ptys, p, PT_W_ROWS, 24);
   pt_set(&mut k.ptys, p, PT_W_COLS, 80);
+  pt_set(&mut k.ptys, p, PT_W_OWN, fs_id(k.procs, pid, false) % 0x100000000 + TTY_GID * 0x100000000);
+  pt_set(&mut k.ptys, p, PT_W_MODE, 0x190);
   return pty_install(&mut k, pid, h, flags);
 }
 
@@ -262,6 +264,19 @@ fn pty_open_slave(k: &mut Kernel, pid: u64, p: u64, flags: u64) -> u64
   return pty_install(&mut k, pid, h, flags);
 }
 
+/// What stat says about pty device d: a slave is its owner's (PT_W_OWN,
+/// PT_W_MODE), a master everyone's, as /dev/ptmx.
+fn pty_meta(k: &Kernel, d: u64) -> Meta
+  requires kok(k)
+{
+  let mut m = Meta { ok: true, mode: 0x21B6, size: 0, ino: 200 + (d - smaller(d, DEV_PTM)) % 128, mtime: 0, own: 0 };
+  if d >= DEV_PTS && d < DEV_PTS + PTY_N {
+    m.mode = 0x2000 + pt_get(k.ptys, d - DEV_PTS, PT_W_MODE) % 4096;
+    m.own = pt_get(k.ptys, d - DEV_PTS, PT_W_OWN);
+  }
+  return m;
+}
+
 /// Puts new description h in a descriptor, with O_NONBLOCK and O_CLOEXEC
 /// as the open flags say.
 fn pty_install(k: &mut Kernel, pid: u64, h: u64, flags: u64) -> u64
@@ -269,6 +284,7 @@ fn pty_install(k: &mut Kernel, pid: u64, h: u64, flags: u64) -> u64
   ensures kok(k)
 {
   of_set(&mut k.ofd, h, 3, flags / LO_NONBLOCK % 2);
+  ofd_access(&mut k, h, flags);
   let fd = fd_install(&mut k, pid, h);
   if fd < LXNFD && flags / LO_CLOEXEC % 2 == 1 {
     fd_set_k(&mut k, pid, fd, FD_OFD + h + FD_CLOEXEC);
@@ -325,23 +341,118 @@ fn pty_hangup(k: &mut Kernel, p: u64)
   }
 }
 
-/// Signal s to every process in group g.
-fn pty_signal(k: &mut Kernel, g: u64, s: u64)
-  requires kok(k) && 1 <= s && s <= NSIG
+/// Signal s to every process in terminal p's foreground group. Only a
+/// process of the session the terminal controls gets it: a group id that is
+/// left over, or was taken by somebody else since, reaches nobody.
+fn pty_signal(k: &mut Kernel, p: u64, s: u64)
+  requires kok(k) && 1 <= s && s <= NSIG && p < PTY_N
   ensures kok(k)
 {
-  if g == 0 {
+  let g = pt_get(k.ptys, p, PT_W_FG);
+  let sid = pt_get(k.ptys, p, PT_W_SID);
+  if g == 0 || sid == 0 {
     return;
   }
   let mut q = 1;
   while q < NPROC
     invariant 1 <= q && q <= NPROC && kok(k)
   {
-    if is_linux(k.procs, q) && pgid_of(k.procs, q) == g {
+    if is_linux(k.procs, q) && pgid_of(k.procs, q) == g && sid_of(k.procs, q) == sid {
       post_sig(&mut k, q, s);
     }
     q = q + 1;
   }
+}
+
+/// Terminal p stops being its session's: the foreground group gets SIGHUP
+/// and SIGCONT, as on Linux when the session leader ends or gives it up.
+fn pty_release(k: &mut Kernel, p: u64)
+  requires kok(k) && p < PTY_N
+  ensures kok(k)
+{
+  pty_signal(&mut k, p, SIGHUP);
+  pty_signal(&mut k, p, SIGCONT);
+  pt_set(&mut k.ptys, p, PT_W_SID, 0);
+  pt_set(&mut k.ptys, p, PT_W_FG, 0);
+}
+
+/// Process pid ends. If it leads a session, the session's terminal is
+/// released: its number may come back as another process's.
+fn pty_leader_end(k: &mut Kernel, pid: u64)
+  requires kok(k) && pid < NPROC
+  ensures kok(k)
+{
+  if sid_of(k.procs, pid) != pid {
+    return;
+  }
+  let mut p = 0;
+  while p < PTY_N
+    invariant p <= PTY_N && kok(k) && pid < NPROC
+  {
+    if pt_get(k.ptys, p, PT_W_USED) == 1 && pt_get(k.ptys, p, PT_W_SID) == pid {
+      pty_release(&mut k, p);
+    }
+    p = p + 1;
+  }
+}
+
+/// TIOCSCTTY: terminal p, open as fd, becomes the controlling terminal of
+/// the caller's session, and the caller's group its foreground one. Only a
+/// session leader without a terminal may ask, for a terminal no session has
+/// (root may take one, with arg 1) and that it may read.
+fn pty_take(k: &mut Kernel, pid: u64, fd: u64, p: u64, arg: u64) -> u64
+  requires kok(k) && pid < NPROC && p < PTY_N
+  ensures kok(k)
+{
+  let sid = sid_of(k.procs, pid);
+  let held = pt_get(k.ptys, p, PT_W_SID);
+  let leads = sid == tgid(k.procs, pid);
+  if leads && held == sid {
+    return 0;                               // its own already
+  }
+  if !leads || pty_ctty(k, pid) != PTY_N {
+    return EPERM;
+  }
+  let adm = cap_has(k, pid, CAP_SYS_ADMIN);
+  if held != 0 && !(arg == 1 && adm) {
+    return EPERM;
+  }
+  if ofd_lacks(k, fd_ofd(k, pid, fd), ACC_NOREAD) && !adm {
+    return EPERM;
+  }
+  pt_set(&mut k.ptys, p, PT_W_SID, sid);
+  pt_set(&mut k.ptys, p, PT_W_FG, pgid_of(k.procs, pid));
+  return 0;
+}
+
+/// TIOCSPGRP: group g (a pid of the kernel's) of the caller's session goes
+/// to the front of terminal p, which must be that session's.
+fn pty_front(k: &mut Kernel, pid: u64, p: u64, g: u64) -> u64
+  requires kok(k) && pid < NPROC && p < PTY_N
+  ensures kok(k)
+{
+  let sid = sid_of(k.procs, pid);
+  if pt_get(k.ptys, p, PT_W_SID) != sid {
+    return ENOTTY;
+  }
+  let mut r = ESRCH;                        // no such group
+  let mut q = 1;
+  while q < NPROC
+    invariant 1 <= q && q <= NPROC && kok(k) && p < PTY_N
+  {
+    if state(k.procs, q) != FREE && pgid_of(k.procs, q) == g {
+      if sid_of(k.procs, q) == sid {
+        r = 0;
+      } else if r != 0 {
+        r = EPERM;                          // another session's
+      }
+    }
+    q = q + 1;
+  }
+  if r == 0 {
+    pt_set(&mut k.ptys, p, PT_W_FG, g);
+  }
+  return r;
 }
 
 /// The terminal whose session is process pid's, for open("/dev/tty"), or
@@ -488,7 +599,7 @@ fn pty_input(k: &mut Kernel, p: u64, ch: u64) -> bool
       out_raw(&mut k, p, 94);               // "^C"
       out_raw(&mut k, p, c + 64);
     }
-    pty_signal(&mut k, pt_get(k.ptys, p, PT_W_FG), s);
+    pty_signal(&mut k, p, s);
     return true;
   }
   let canon = lf & ICANON != 0;
@@ -745,7 +856,7 @@ fn pty_ioctl(k: &mut Kernel, pid: u64, fd: u64, d: u64, req: u64, arg: u64) -> u
     if rows != pt_get(k.ptys, p, PT_W_ROWS) || cols != pt_get(k.ptys, p, PT_W_COLS) {
       pt_set(&mut k.ptys, p, PT_W_ROWS, rows);
       pt_set(&mut k.ptys, p, PT_W_COLS, cols);
-      pty_signal(&mut k, pt_get(k.ptys, p, PT_W_FG), SIGWINCH);
+      pty_signal(&mut k, p, SIGWINCH);
     }
     return 0;
   }
@@ -766,14 +877,14 @@ fn pty_ioctl(k: &mut Kernel, pid: u64, fd: u64, d: u64, req: u64, arg: u64) -> u
     return 0;
   }
   if req == TIOCSCTTY {
-    // The caller's session takes the terminal; its group is in front.
-    pt_set(&mut k.ptys, p, PT_W_SID, sid_of(k.procs, pid));
-    pt_set(&mut k.ptys, p, PT_W_FG, pgid_of(k.procs, pid));
-    return 0;
+    return pty_take(&mut k, pid, fd, p, arg);
   }
   if req == TIOCNOTTY {
-    if pt_get(k.ptys, p, PT_W_SID) == sid_of(k.procs, pid) {
-      pt_set(&mut k.ptys, p, PT_W_SID, 0);
+    if pt_get(k.ptys, p, PT_W_SID) != sid_of(k.procs, pid) {
+      return ENOTTY;
+    }
+    if sid_of(k.procs, pid) == tgid(k.procs, pid) {
+      pty_release(&mut k, p);               // (another process of the session has none of its own to give up)
     }
     return 0;
   }
@@ -797,8 +908,10 @@ fn pty_ioctl(k: &mut Kernel, pid: u64, fd: u64, d: u64, req: u64, arg: u64) -> u
     if g == NO_RESULT {
       return EFAULT;
     }
-    pt_set(&mut k.ptys, p, PT_W_FG, pidarg_k(k, pid, g) % 0x100000000);
-    return 0;
+    if g >= 0x80000000 {
+      return EINVAL;
+    }
+    return pty_front(&mut k, pid, p, pidarg_k(k, pid, g) % 0x100000000);
   }
   if req == FIONREAD {
     let mut c = pty_ready(k.ptys, p);

@@ -426,12 +426,16 @@ fn set_owner(k: &mut Kernel, pid: u64, f: u64, mode: u64, own: u64, u: u64, g: u
       return EPERM;
     }
   }
+  if f > HFILES && f - HFILES <= PTY_N {
+    pt_set(&mut k.ptys, f - HFILES - 1, PT_W_OWN, nu + ng * 0x100000000);   // a terminal of /dev/pts
+    return 0;
+  }
   if f >= HFILES {
     if nu == 0 && ng == 0 {
       return 0;                             // root's already, and it keeps no other
     }
     if uid == 0 {
-      return 0;                             // root may chown any file; a device keeps no owner, so xterm's chown of its pty to group tty is accepted and not kept
+      return 0;                             // root may chown any file; a device keeps no owner, so the chown is accepted and not kept
     }
     return EPERM;
   }
@@ -484,6 +488,20 @@ fn fd_handle(k: &mut Kernel, pid: u64, fd: u64) -> u64
   }
   if d.kind == K_DIR && d.x >= DIR_VFS && d.x < DIR_PROC {
     return d.x - DIR_VFS;
+  }
+  if d.kind == K_DEV {
+    return dev_handle(d.x);
+  }
+  return HFILES;
+}
+
+/// The handle for changing the mode and owner of device d: HFILES + 1 + N
+/// for the terminal /dev/pts/N, HFILES for the ones that keep none.
+fn dev_handle(d: u64) -> u64
+  ensures result >= HFILES && result <= HFILES + PTY_N
+{
+  if d >= DEV_PTS && d < DEV_PTS + PTY_N {
+    return HFILES + 1 + d - DEV_PTS;
   }
   return HFILES;
 }
@@ -575,6 +593,10 @@ fn chown_handle(k: &mut Kernel, pid: u64, f: u64, u: u64, g: u64) -> u64
   let hg = id_in(k, pid, 1, g);
   if hu == UM_BAD || hg == UM_BAD {
     return EINVAL;                          // an id the namespace has no map for (src/lxuser.bastio)
+  }
+  if f > HFILES && f - HFILES <= PTY_N {
+    let po = pt_get(k.ptys, f - HFILES - 1, PT_W_OWN);
+    return set_owner(&mut k, pid, f, 0, po, hu, hg);
   }
   if f >= HFILES {
     return set_owner(&mut k, pid, HFILES, 0, 0, hu, hg);

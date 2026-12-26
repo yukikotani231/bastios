@@ -6,3 +6,7 @@ users:x:100:
 nobody:x:65534:
 nogroup:x:65534:
 tty:x:5:
+audio:x:18:
+dialout:x:20:
+input:x:23:
+video:x:27:

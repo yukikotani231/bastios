@@ -255,6 +255,9 @@ fn xa_set(k: &mut Kernel, pid: u64, h: u64, nm: &Bytes, nl: u64, va: u64, vl: u6
     return EPERM;
   }
   let t = m.mode % 65536 / 4096 * 4096;
+  if sp == 3 && uid != 0 && !ns_over(k, pid, CAP_SETFCAP, m.own) {
+    return EPERM;                         // security. attributes are for the privileged
+  }
   if sp == 1 && (t == T_LINK || t == T_FIFO || t == T_CHR || t == T_BLK || t == T_SOCK) {
     return EPERM;                         // user. attributes are for files and directories only
   }
@@ -316,11 +319,16 @@ fn xa_get(k: &mut Kernel, pid: u64, h: u64, nm: &Bytes, nl: u64, va: u64, size: 
   requires kok(k) && pid < NPROC && nl < XA_NAME && nl <= blen(nm)
   ensures kok(k)
 {
-  if xa_space(nm, nl) == 0 {
+  let sp = xa_space(nm, nl);
+  if sp == 0 {
     return EOPNOTSUPP_X;
   }
-  if h >= HFILES {
-    return ENODATA_X;
+  if h >= HFILES || (sp == 2 && fs_id(k.procs, pid, false) != 0) {
+    return ENODATA_X;                     // trusted. attributes are only root's to see
+  }
+  let m = vfs_meta(&mut k.fs, h);
+  if sp == 1 && !may_meta_k(k, pid, m.mode, m.own, MAY_R) {
+    return EACCES;                        // user. attributes are as private as the file's bytes
   }
   let e = xa_find(k, h, nm, nl);
   if e >= XA_N {
@@ -359,6 +367,7 @@ fn xa_list(k: &mut Kernel, pid: u64, h: u64, va: u64, size: u64) -> u64
   if h >= HFILES {
     return 0;
   }
+  let root = fs_id(k.procs, pid, false) == 0;
   let mut total = 0;
   let mut e = 0;
   while e < XA_N
@@ -366,7 +375,8 @@ fn xa_list(k: &mut Kernel, pid: u64, h: u64, va: u64, size: u64) -> u64
   {
     if get(k.sys, SYS_XA + 3 * e) == h + 1 {
       let nl = get(k.sys, SYS_XA + 3 * e + 1);
-      if nl < XA_NAME {
+      let hid = !root && nl >= 8 && xbg(k, e * XA_ROW) == 116 && xbg(k, e * XA_ROW + 7) == 46;   // trusted.
+      if nl < XA_NAME && !hid {
         if total + nl + 1 >= XFER {
           return E2BIG;                    // the names are more than one call moves
         }
@@ -411,7 +421,7 @@ fn xa_remove(k: &mut Kernel, pid: u64, h: u64, nm: &Bytes, nl: u64) -> u64
     return EPERM;
   }
   let m = vfs_meta(&mut k.fs, h);
-  if !owns(k.procs, pid, m.own) {
+  if !owns(k.procs, pid, m.own) || (sp == 3 && fs_id(k.procs, pid, false) != 0 && !ns_over(k, pid, CAP_SETFCAP, m.own)) {
     return EPERM;
   }
   let e = xa_find(k, h, nm, nl);

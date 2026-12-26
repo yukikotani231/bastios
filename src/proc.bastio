@@ -536,8 +536,10 @@ const S_IFBLK: u64 = 0x61B0;           // a block device, rw-rw----
 // Pseudo-terminals (src/lxpty.bastio): PTY_N pairs of PTY_W words, and two
 // rings of PTY_CAP bytes each.
 const PTY_N: u64 = 64;
-const PTY_W: u64 = 53;                 // 16 + TERMIOS_SIZE, then the window's size in pixels
-const PTY_LEN: u64 = 3392;             // PTY_N * PTY_W
+const PTY_W: u64 = 55;                 // 16 + TERMIOS_SIZE, then the window's size in pixels, the owner and the mode
+const PTY_LEN: u64 = 3520;             // PTY_N * PTY_W
+const PT_W_OWN: u64 = 53;              // the slave's owner, uid + 2^32 * gid: whoever opened the master, until chown
+const PT_W_MODE: u64 = 54;             // the slave's mode, rw--w---- until chmod
 const PTY_CAP: u64 = 4096;
 const PTYB_LEN: u64 = 524288;         // 2 * PTY_N * PTY_CAP
 const TCSETA: u64 = 0x5406;           // TCSETAW and TCSETAF follow
@@ -563,6 +565,11 @@ const GFX_LEN: u64 = 131712;            // GFX_HDR + GFX_SLOTS * GFX_SLOT: /dev/
 const DEV_PTM: u64 = 128;              // an OF_PTY master is DEV_PTM + N
 const DEV_PTS: u64 = 192;              // and its slave, /dev/pts/N, DEV_PTS + N
 const DISK_GID: u64 = 6;               // group disk (files/group): the loop devices'
+const TTY_GID: u64 = 5;                // group tty: the terminals'
+const AUDIO_GID: u64 = 18;             // group audio: the sound card's devices
+const DIALOUT_GID: u64 = 20;           // group dialout: the serial port
+const INPUT_GID: u64 = 23;             // group input: the keyboard's and the mouse's events
+const VIDEO_GID: u64 = 27;             // group video: the screen
 
 // File locks (src/lxlock.bastio): LK_N entries of LK_W words, then for
 // each process the record lock it waits for in F_SETLKW, LK_WW words.
@@ -700,6 +707,7 @@ const CAP_SYS_RESOURCE: u64 = 24;
 const CAP_SYS_NICE: u64 = 23;
 const CAP_IPC_LOCK: u64 = 14;
 const CAP_NET_BIND_SERVICE: u64 = 10;
+const CAP_SETFCAP: u64 = 31;
 const CAP_CHOWN: u64 = 0;
 const CAP_DAC_OVERRIDE: u64 = 1;
 const CAP_SYS_ADMIN: u64 = 21;
@@ -728,7 +736,7 @@ const OF_ACC: u64 = 8;                // the access an open did not ask for: ACC
 const ACC_NOWRITE: u64 = 1;
 const ACC_NOREAD: u64 = 2;
 const ACC_CLONE: u64 = 16;            // with ACC_PATH: a detached copy of a directory's mount, from open_tree(OPEN_TREE_CLONE) (src/lxmountapi.bastio)
-const ACC_PATH: u64 = 8;              // a directory opened O_PATH: a handle for the name only
+const ACC_PATH: u64 = 8;              // a directory or device opened O_PATH: a handle for the name only
 const ACC_GONE: u64 = 32;            // a private /proc file of a program that has ended (proc_files_end, src/lxprocfs.bastio)
 const ACC_PRIV: u64 = 64;            // a /proc/PID/uid_map or gid_map opened by a process that may write any map (src/lxuser.bastio)
 const ACC_MNT: u64 = 0x100000;       // times the statfs flags ST_RDONLY (1), ST_NOSUID (2), ST_NODEV (4) and ST_NOEXEC (8) of the mount a file or directory was opened through
@@ -2199,6 +2207,7 @@ fn terminate(k: &mut Kernel, mmu: &Mmu, who: u64, code0: u64)
   close_unshared(&mut k, pid);
   pr_exit(&mut k, pid);                    // children asking for a parent-death signal
   netns_exit(&mut k, pid);                 // its network namespace ends with its last process
+  pty_leader_end(&mut k, pid);             // the terminal of the session it led is free (src/lxpty.bastio)
   pset(&mut k.procs, pid, F_STATE, ZOMBIE);
   pset(&mut k.procs, pid, F_CODE, code);
   pidns_exit(&mut k, pid);                 // the init of a PID namespace takes the rest with it

@@ -229,6 +229,26 @@ t_devnode: the bound node stats as the device
 t_devnode: the node opens and writes like /dev/null
 t_devnode: the node stats as a character device
 t_devnode: unshare a mount namespace
+t_devperm: a sysctl opened for reading takes no write from nobody
+t_devperm: nor from root
+t_devperm: nor does /proc/self/mem
+t_devperm: a device gives the access its open asked for
+t_devperm: an O_PATH descriptor of a device cannot be read, written or set
+t_devperm: null, zero, full and random are everyone's
+t_devperm: the console, keyboard, screen, sound and clock are not
+t_devperm: a terminal belongs to whoever made it
+t_devperm: others do not open it
+t_devperm: nor change its mode or owner
+t_devperm: a mode that lets others write does not let them read
+t_devperm: root gives it to a user, as an SSH server does
+t_devperm: a user's terminal is the user's
+t_devperm: a terminal's foreground group is one of its session's
+t_devperm: so its ^C kills nobody else's process
+t_devperm: nobody takes a terminal from the session that has it
+t_devperm: the terminal is free once its session's leader ended
+t_devperm: a session without a terminal has no /dev/tty
+t_devperm: attributes are as private as their file, trusted ones root's
+t_devperm: and security ones are not for a file's owner to set
 t_dir: chdir
 t_dir: chdir ..
 t_dir: create file in directory
