@@ -3280,6 +3280,8 @@ server: server: sshd accepts a key login and runs a command
 server: server: sshd forwards a port, copies a file and gives a terminal
 server: server: memcached stores and returns a value
 server: server: nginx serves a page
+server: server: apache httpd serves pages, rewrites and checks a password
+server: server: apache httpd runs workers and stops gracefully
 db: db: unpack the root, make the device nodes
 db: db: bootstrap the system tables
 db: db: the server starts and answers a query
@@ -3288,3 +3290,10 @@ db: db: a join, a group by and an update
 db: db: a client over TCP on loopback
 db: db: several clients at once
 db: db: the data survives a restart
+db: db: mariadb stops
+db: db: postgres initialises a cluster
+db: db: postgres starts and answers a query
+db: db: postgres creates tables, joins and aggregates
+db: db: postgres is reached over TCP with a transaction rolled back
+db: db: several postgres clients at once
+db: db: postgres keeps its data across a restart and dumps it
