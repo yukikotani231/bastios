@@ -988,7 +988,7 @@ fn nl_routes(n: &mut Net, seq: u64, port: u64)
     i = i + 1;
   }
   let mut r = 0;
-  while r < RTN && r < n.rt_n
+  while r < RTN && r < n.tt.rows
     invariant r <= RTN && net_ok(n)
   {
     if rtw(n, r, RT_NS) == n.ns + 1 {

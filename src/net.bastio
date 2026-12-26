@@ -19,6 +19,7 @@ import "card.bastio";
 import "netconst.bastio";
 import "nicdrv.bastio";
 import "tcpbuf.bastio";
+import "tuntab.bastio";
 import "core/endian.bastio";
 import "core/csum.bastio";
 
@@ -217,29 +218,6 @@ const WGN_W: u64 = 12;                  // the WireGuard next session (src/wgpro
 const WGN_BASE: u64 = 11264;            //   from here (WGV_BASE + WGPN * WGV_W) in Net.wgp
 const WGPX_LEN: u64 = 12032;             // WGN_BASE + WGPN * WGN_W: the length of Net.wgp
 const WG_ALLOWED: u64 = 8;             //   allowed IPs a peer can hold
-const RTN: u64 = 512;                  // routes put in by hand, all namespaces together (src/routes.bastio)
-const RT_W: u64 = 7;                   // words per route:
-const RT_NS: u64 = 0;                  //   its namespace + 1 (0: free)
-const RT_DST: u64 = 1;                 //   the prefix's first address ...
-const RT_SPAN: u64 = 2;                //   ... and how many it covers
-const RT_IF: u64 = 3;                  //   the interface it leaves by
-const RT_GW: u64 = 4;                  //   the gateway there (0: on the link)
-const RT_PRIO: u64 = 5;                //   its metric
-const RT_PROTO: u64 = 6;               //   who put it in (RTPROT_*)
-const TUNS: u64 = 8;                   // TUN devices (src/tun.bastio)
-const TUN_W: u64 = 10;                 // words per device:
-const TU_IF: u64 = 0;                  //   its interface's slot + 1 (0: none)
-const TU_FDS: u64 = 1;                 //   1 while a description is attached to it
-const TU_MTU: u64 = 2;
-const TU_FLAGS: u64 = 3;               //   the flags TUNSETIFF gave
-const TU_HEAD: u64 = 4;                //   the oldest queued packet's slot
-const TU_COUNT: u64 = 5;               //   how many are queued
-const TU_GEN: u64 = 6;                 //   counts the packets queued: an edge-triggered epoll entry's edge
-const TU_PERSIST: u64 = 7;             //   1: it outlives its description (TUNSETPERSIST)
-const TU_VNET: u64 = 8;                //   the size of the header before each packet with IFF_VNET_HDR
-const TU_OWNER: u64 = 9;               //   the user who may attach to it, + 1 (TUNSETOWNER)
-const TUNQ: u64 = 128;                 // packets each can queue
-const TUN_SLOT: u64 = 1536;            // bytes for each
 const TUN_MTU_MIN: u64 = 68;           // the least IPv4 allows
 const TUN_MTU_MAX: u64 = 1500;
 const NATN: u64 = 256;                 // masqueraded flows (src/netns.bastio)
@@ -352,12 +330,7 @@ struct Net {
   nfb: Bytes,         // the text of its rules
   nfr: Bytes,         // the registers rules compute in
   ctw: Buf,           // tracked flows, CT_W words each
-  rts: Buf,           // routes put in by hand, RT_W words each (src/routes.bastio)
-  rt_n: u64,          // the rows from this one on are free
-  tun: Buf,           // TUN devices, TUN_W words each (src/tun.bastio)
-  tunl: Buf,          // the lengths of the packets queued on them
-  tcap: u64,          // how many devices tunq has room for (grows by tun_room)
-  tunq: Bytes,        // the packets, TUNQ slots of TUN_SLOT bytes each
+  tt: TunTab,         // routes put in by hand, and TUN devices with their queues (src/tuntab.bastio)
 }
 
 /// The packet filter's tables are all there (src/nft.bastio).
@@ -377,9 +350,7 @@ spec fn net_ok(n: &Net) -> bool {
   && len(n.ifs) == IFN * IF_W && len(n.nss) == NNET * NS_W && n.ns < NNET && len(n.lo_if) == LOQ
   && blen(n.nlq) == NLS * NLQ && len(n.nls) == NLS * NL_W
   && len(n.nat) == NATN * NAT_W && len(n.wgd) == IFN * WG_W && len(n.wgp) == WGPX_LEN
-  && nf_ok(n)
-  && len(n.rts) == RTN * RT_W && len(n.tun) == TUNS * TUN_W && len(n.tunl) == TUNS * TUNQ
-  && n.tcap <= TUNS && blen(n.tunq) == n.tcap * TUNQ * TUN_SLOT
+  && nf_ok(n) && tt_ok(n.tt)
 }
 
 
@@ -687,7 +658,7 @@ fn arp_send(n: &mut Net, op: u64, eth_dst: u64, tmac: u64, tip: u64) -> bool
 fn lo_full(n: &Net, ip: u64) -> bool
   requires net_ok(n)
 {
-  if n.tcap > 0 && !is_local(n, ip) {
+  if n.tt.cap > 0 && !is_local(n, ip) {
     let o = route_if(n, ip);
     if o < IFN && iw(n, o, IF_KIND) == IFK_TUN {
       return tun_full(n, o);          // the way there is the device's own queue
@@ -2383,7 +2354,7 @@ fn net_up(d: Card) -> Nic
     nlq: balloc(NLS * NLQ), nls: alloc(NLS * NL_W), nl_at: 0, nl_lim: 0, nl_msg: 0, nl_full: false,
     nat: alloc(NATN * NAT_W), nat_next: 0, wgd: alloc(IFN * WG_W), wgp: alloc(WGPX_LEN),
     nfw: alloc(NF_WORDS), nfb: balloc(NFS * NFSB), nfr: balloc(NF_REGS), ctw: alloc(NCT_WORDS),
-    rts: alloc(RTN * RT_W), rt_n: 0, tun: alloc(TUNS * TUN_W), tunl: alloc(TUNS * TUNQ), tcap: 0, tunq: balloc(0) };
+    tt: tt_new() };
   netns_init(&mut n);
   n.iid = v6_iid(card_mac(n.dev));
   // The address comes from DHCP, sought from now on.
@@ -2752,10 +2723,7 @@ fn net_dismantle(n: Net, m: &mut Mem) -> Card
   bfree(n.nfb);
   bfree(n.nfr);
   free(n.ctw);
-  free(n.rts);
-  free(n.tun);
-  free(n.tunl);
-  bfree(n.tunq);
+  tt_free(n.tt);
   free(n.v6);
   return n.dev;
 }

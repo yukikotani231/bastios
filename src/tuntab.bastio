@@ -1,0 +1,169 @@
+// The memory behind the routes put in by hand (src/routes.bastio) and the TUN
+// devices (src/tun.bastio): two tables of words and the devices' packet
+// queues.
+//
+// What holds of it, tt_ok, is opaque: the rest of the kernel sees one fact
+// about one value and passes it on. The network state is part of the kernel
+// state that every system call hands back whole, so each length written out
+// there makes each of those proofs longer. Only the functions of this file
+// look inside.
+
+const RTN: u64 = 512;                  // routes put in by hand, all namespaces together (src/routes.bastio)
+const RT_W: u64 = 7;                   // words per route:
+const RT_NS: u64 = 0;                  //   its namespace + 1 (0: free)
+const RT_DST: u64 = 1;                 //   the prefix's first address ...
+const RT_SPAN: u64 = 2;                //   ... and how many it covers
+const RT_IF: u64 = 3;                  //   the interface it leaves by
+const RT_GW: u64 = 4;                  //   the gateway there (0: on the link)
+const RT_PRIO: u64 = 5;                //   its metric
+const RT_PROTO: u64 = 6;               //   who put it in (RTPROT_*)
+const TUNS: u64 = 8;                   // TUN devices (src/tun.bastio)
+const TUN_W: u64 = 10;                 // words per device:
+const TU_IF: u64 = 0;                  //   its interface's slot + 1 (0: none)
+const TU_FDS: u64 = 1;                 //   1 while a description is attached to it
+const TU_MTU: u64 = 2;
+const TU_FLAGS: u64 = 3;               //   the flags TUNSETIFF gave
+const TU_HEAD: u64 = 4;                //   the oldest queued packet's slot
+const TU_COUNT: u64 = 5;               //   how many are queued
+const TU_GEN: u64 = 6;                 //   counts the packets queued: an edge-triggered epoll entry's edge
+const TU_PERSIST: u64 = 7;             //   1: it outlives its description (TUNSETPERSIST)
+const TU_VNET: u64 = 8;                //   the size of the header before each packet with IFF_VNET_HDR
+const TU_OWNER: u64 = 9;               //   the user who may attach to it, + 1 (TUNSETOWNER)
+const TUNQ: u64 = 128;                 // packets each can queue
+const TUN_SLOT: u64 = 1536;            // bytes for each
+
+struct TunTab {
+  rts: Buf,           // routes put in by hand, RT_W words each
+  rows: u64,          // the rows from this one on are free
+  dev: Buf,           // TUN devices, TUN_W words each
+  len: Buf,           // the lengths of the packets queued on them
+  cap: u64,           // how many devices q has room for (grows by tt_room)
+  q: Bytes,           // the packets, TUNQ slots of TUN_SLOT bytes for each device
+}
+
+opaque spec fn tt_ok(t: &TunTab) -> bool {
+  len(t.rts) == RTN * RT_W && len(t.dev) == TUNS * TUN_W && len(t.len) == TUNS * TUNQ
+  && t.cap <= TUNS && blen(t.q) == t.cap * TUNQ * TUN_SLOT
+}
+
+fn tt_new() -> TunTab
+  ensures tt_ok(result)
+{
+  return TunTab { rts: alloc(RTN * RT_W), rows: 0, dev: alloc(TUNS * TUN_W), len: alloc(TUNS * TUNQ), cap: 0, q: balloc(0) };
+}
+
+fn tt_free(t: TunTab) {
+  free(t.rts);
+  free(t.dev);
+  free(t.len);
+  bfree(t.q);
+}
+
+fn tt_route(t: &TunTab, r: u64, f: u64) -> u64
+  requires tt_ok(t) && r < RTN && f < RT_W
+{
+  return get(t.rts, r * RT_W + f);
+}
+
+fn tt_route_set(t: &mut TunTab, r: u64, f: u64, v: u64)
+  requires tt_ok(t) && r < RTN && f < RT_W
+  ensures tt_ok(t)
+{
+  t.rts = set(t.rts, r * RT_W + f, v);
+}
+
+/// The rows from n on are free.
+fn tt_rows_set(t: &mut TunTab, n: u64)
+  requires tt_ok(t)
+  ensures tt_ok(t)
+{
+  t.rows = n;
+}
+
+fn tt_dev(t: &TunTab, d: u64, f: u64) -> u64
+  requires tt_ok(t) && d < TUNS && f < TUN_W
+{
+  return get(t.dev, d * TUN_W + f);
+}
+
+fn tt_dev_set(t: &mut TunTab, d: u64, f: u64, v: u64)
+  requires tt_ok(t) && d < TUNS && f < TUN_W
+  ensures tt_ok(t) && t.cap == old(t.cap)
+{
+  t.dev = set(t.dev, d * TUN_W + f, v);
+}
+
+/// Grows the queues to hold those of devices 0..count, in doubling steps,
+/// what is queued kept. False, with t as it was, when memory runs out.
+fn tt_room(t: &mut TunTab, count: u64) -> bool
+  requires tt_ok(t) && count <= TUNS
+  ensures tt_ok(t) && (result ==> count <= t.cap)
+{
+  if count <= t.cap {
+    return true;
+  }
+  let mut c = 1;
+  while c < count
+    invariant c >= 1 && c <= TUNS && tt_ok(t)
+  {
+    c = c * 2;
+    if c > TUNS {
+      c = TUNS;
+    }
+  }
+  let mut q = try_balloc(c * TUNQ * TUN_SLOT);
+  if blen(q) != c * TUNQ * TUN_SLOT {
+    bfree(q);
+    return false;
+  }
+  bcopy(&mut q, 0, t.q, 0, t.cap * TUNQ * TUN_SLOT);
+  let was = t.q;
+  t.q = q;
+  t.cap = c;
+  bfree(was);
+  return true;
+}
+
+/// The length of the packet in slot s of device d.
+fn tt_len(t: &TunTab, d: u64, s: u64) -> u64
+  requires tt_ok(t) && d < TUNS && s < TUNQ
+{
+  return get(t.len, d * TUNQ + s);
+}
+
+fn tt_len_set(t: &mut TunTab, d: u64, s: u64, l: u64)
+  requires tt_ok(t) && d < TUNS && s < TUNQ
+  ensures tt_ok(t) && t.cap == old(t.cap)
+{
+  t.len = set(t.len, d * TUNQ + s, l);
+}
+
+/// Copies b[from..from + l] into slot s of device d, from its byte `at` on.
+fn tt_put(t: &mut TunTab, d: u64, s: u64, at: u64, b: &Bytes, from: u64, l: u64)
+  requires tt_ok(t) && d < t.cap && s < TUNQ && at + l <= TUN_SLOT && from + l <= blen(b)
+  ensures tt_ok(t) && t.cap == old(t.cap)
+{
+  bcopy(&mut t.q, (d * TUNQ + s) * TUN_SLOT + at, b, from, l);
+}
+
+/// Copies the first l bytes of slot s of device d to b[to..to + l].
+fn tt_take(t: &TunTab, d: u64, s: u64, b: &mut Bytes, to: u64, l: u64)
+  requires tt_ok(t) && d < t.cap && s < TUNQ && l <= TUN_SLOT && to + l <= blen(b)
+  ensures blen(b) == old(blen(b))
+{
+  bcopy(&mut b, to, t.q, (d * TUNQ + s) * TUN_SLOT, l);
+}
+
+/// Makes the IPv4 header (20 bytes) in slot s of device d that of a
+/// fragment: its length, its flags and offset, and the checksum again.
+fn tt_frag(t: &mut TunTab, d: u64, s: u64, total: u64, off: u64)
+  requires tt_ok(t) && d < t.cap && s < TUNQ && total <= 65535 && off <= 65535
+  ensures tt_ok(t) && t.cap == old(t.cap)
+{
+  let at = (d * TUNQ + s) * TUN_SLOT;
+  put16(&mut t.q, at + 2, total);
+  put16(&mut t.q, at + 6, off);
+  put16(&mut t.q, at + 10, 0);
+  let c = csum(t.q, at, 20);
+  put16(&mut t.q, at + 10, c);
+}
