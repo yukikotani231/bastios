@@ -15,6 +15,7 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- bwm: `/etc/bwm.autolock` (seconds) locks the screen after that long without a key or pointer event.
 - AVX. The kernel enables XSAVE (CR4.OSXSAVE, XCR0 = x87, SSE and AVX) where the processor has it and saves the upper halves of the YMM registers with each process, thread and signal frame (the frame grew from 952 to 1272 bytes, with the XSAVE area where Linux puts it). Programs built for AVX, such as MongoDB 8, no longer die with an invalid opcode. `noavx` on the kernel command line turns it off. AVX2 and AVX-512 programs still need the matching state components.
 - An edge-triggered epoll entry on a UDP, raw, netlink or connected unix socket is reported once per edge (something arrived, or for a unix socket the peer read, wrote or closed), not on every `epoll_wait` because the socket can be written to. Go's runtime watches every descriptor for both directions this way, so an idle Go program with such a socket (`tailscaled`) kept a processor busy (`test/compat/progs/t_etsock.c`).
 - bwm: four desktops. Ctrl-Alt-1 to 4 (or a click on the number in the task bar) show one, Ctrl-Alt-Shift-1 to 4 send the focused window to one.

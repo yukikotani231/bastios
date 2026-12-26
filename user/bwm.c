@@ -1051,6 +1051,18 @@ static void draw_switcher(void)
     }
 }
 
+/* Covers the screen: Alt-L, or no input for as long as /etc/bwm.autolock says. */
+static void lock_now(void)
+{
+    lock_on = 1;
+    lock_n = 0;
+    lock_bad = 0;
+    lock_open = !lock_needs_password();
+    memset(lock_buf, 0, sizeof lock_buf);
+    run_on = menu_open = cal_on = switch_on = 0;
+    touch_all();
+}
+
 /* Paints the rectangle of the screen that changed. */
 static void draw_scene(int x0, int y0, int x1, int y1)
 {
@@ -2571,6 +2583,7 @@ int main(int argc, char **argv)
 
     struct win *drag = NULL;
     int gx = 0, gy = 0, buttons = 0, running = 1;
+    long long last_input = now_ms();                          /* the last pointer or key event, for /etc/bwm.autolock */
     while (running) {
         struct pollfd p[4 + MAXCLI];
         int np = 0, imice = -1, ikeys = -1, ils = -1, icli[MAXCLI];
@@ -2621,6 +2634,8 @@ int main(int argc, char **argv)
                 scroll_due = now_ms() + SCROLL_MS;
             }
         }
+        if (p[0].revents || (imice >= 0 && p[imice].revents) || (ikeys >= 0 && p[ikeys].revents))
+            last_input = now_ms();                            /* the pointer or a key: the screen is in use */
         int ox = mx, oy = my;
         dx0 = W; dy0 = H; dx1 = 0; dy1 = 0;
         if (bar_again) {                                      /* a notice went or changed before the poll: the bar shows the new one */
@@ -2633,6 +2648,15 @@ int main(int argc, char **argv)
             long long now = now_ms();
             if (now >= notice_chk + 500) {
                 notice_chk = now;
+                FILE *af = lock_on ? NULL : fopen("/etc/bwm.autolock", "r");   /* the seconds without input after which the screen locks by itself */
+                if (af) {
+                    int secs = 0;
+                    if (fscanf(af, "%d", &secs) != 1)
+                        secs = 0;
+                    fclose(af);
+                    if (secs > 0 && now - last_input >= (long long)secs * 1000)
+                        lock_now();
+                }
                 if (!wall_fixed)
                     wall_watch();
                 FILE *nf = fopen(NOTICE_FILE, "r");
@@ -2740,13 +2764,7 @@ int main(int argc, char **argv)
                         }
                         touch_all();
                     } else if (code == 38 && down && k_alt) {      /* Alt-L: lock the screen */
-                        lock_on = 1;
-                        lock_n = 0;
-                        lock_bad = 0;
-                        lock_open = !lock_needs_password();
-                        memset(lock_buf, 0, sizeof lock_buf);
-                        run_on = menu_open = cal_on = switch_on = 0;
-                        touch_all();
+                        lock_now();
                     } else if (run_on && down) {                   /* the Run prompt takes the keys: Enter runs the line in a terminal window, Esc cancels */
                         char out[8];
                         int m = key_bytes(code, out);
