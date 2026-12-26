@@ -34,7 +34,7 @@ asked only for what the cache lacks, so a cache kept outside the build
 directory (ALPINE_CACHE in the Makefile) spares Docker Hub's rate limit
 on fresh checkouts; a 429 from it is waited out and retried.
 """
-import base64, zipfile, gzip, hashlib, http.client, io, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
+import base64, zipfile, gzip, hashlib, http.client, io, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The guest's processor (COMPAT_ARCH, as run.py's --arch): apk's name for it
@@ -64,11 +64,16 @@ def opened(req):
             print(f"alpinedisk: Docker Hub's rate limit; waiting {wait} s", file=sys.stderr)
             time.sleep(min(wait, 600))
 
+def asking(url, token, headers={}):
+    """A request that shows the token to the registry alone. The registry
+    sends blobs on to storage with signed addresses, and some storage refuses
+    (400) a signed address that comes with a token as well."""
+    req = urllib.request.Request(url, headers=headers)
+    req.add_unredirected_header("Authorization", "Bearer " + token)
+    return req
+
 def fetch(url, token, accept=None):
-    h = {"Authorization": "Bearer " + token}
-    if accept:
-        h["Accept"] = accept
-    with opened(urllib.request.Request(url, headers=h)) as r:
+    with opened(asking(url, token, {"Accept": accept} if accept else {})) as r:
         return r.read()
 
 def download(url, token, path, size, renew=None):
@@ -82,9 +87,8 @@ def download(url, token, path, size, renew=None):
         have = os.path.getsize(path)
         if have >= size:
             return
-        h = {"Authorization": "Bearer " + token, "Range": f"bytes={have}-"}
         try:
-            with opened(urllib.request.Request(url, headers=h)) as r, open(path, "ab") as f:
+            with opened(asking(url, token, {"Range": f"bytes={have}-"})) as r, open(path, "ab") as f:
                 if r.status != 206 and have:
                     f.truncate(0)
                 while True:
@@ -94,6 +98,11 @@ def download(url, token, path, size, renew=None):
                     f.write(chunk)
         except (OSError, http.client.HTTPException) as e:
             print(f"alpinedisk: {url}: {e}; trying again", file=sys.stderr)
+            if isinstance(e, urllib.error.HTTPError):
+                try:
+                    print(f"alpinedisk: {urllib.parse.urlsplit(e.url).netloc} says: {e.read(300)!r}", file=sys.stderr)
+                except (OSError, http.client.HTTPException):
+                    pass
             time.sleep(min(5 * (i + 1), 30))
             if renew:
                 try:
