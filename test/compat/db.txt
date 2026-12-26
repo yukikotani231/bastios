@@ -1,0 +1,45 @@
+# Databases on BastiOS, for the compatibility suite (test/compat): Ubuntu's
+# MariaDB, linked against glibc and entered with chroot. The disk (dbdisk.py)
+# holds the root as /disk/root.tar and a BusyBox as /disk/busybox. The format is
+# applets.txt's:
+#
+#   == NAME
+#   $ COMMAND        (one line, run by ash in /)
+#   expected output, line by line, compared exactly
+#
+# The cases run in order: the first unpacks the root.
+
+== db: unpack the root, make the device nodes
+$ mkdir -p /disk/s && cd /disk/s && bb tar -xf /disk/root.tar && for d in null:1:3 zero:1:5 urandom:1:9 random:1:8; do set -- $(echo $d | bb tr : ' '); bb mknod dev/$1 c $2 $3; done; bb chmod 666 dev/*; printf 'root:x:0:0::/:/bin/sh\nmysql:x:100:100::/var/lib/mysql:/bin/false\n' > etc/passwd; printf 'root:x:0:\nmysql:x:100:\n' > etc/group; bb mkdir -p proc; bb mount -t proc proc /disk/s/proc; cd /; bb chroot /disk/s /usr/sbin/mariadbd --version | bb grep -o 'Ver 10.11.[0-9]*'; echo status $?
+Ver 10.11.7
+status 0
+
+== db: bootstrap the system tables
+$ cd /disk/s/usr/share/mysql; (printf 'create database if not exists mysql;\nuse mysql;\n'; bb cat mysql_system_tables.sql mysql_system_tables_data.sql) > /disk/s/tmp/boot.sql; cd /; bb chroot /disk/s /usr/sbin/mariadbd --no-defaults --user=root --bootstrap --datadir=/var/lib/mysql --basedir=/usr --skip-name-resolve --default-storage-engine=aria --skip-innodb --log-warnings=0 < /disk/s/tmp/boot.sql 2>&1 | bb grep -c ERROR; bb test -f /disk/s/var/lib/mysql/mysql/global_priv.MAI && echo user table
+0
+user table
+
+== db: the server starts and answers a query
+$ bb mkdir -p /disk/s/run/mysqld; bb chroot /disk/s /usr/sbin/mariadbd --no-defaults --user=root --datadir=/var/lib/mysql --basedir=/usr --socket=/run/mysqld/s.sock --port=3306 --bind-address=127.0.0.1 --skip-name-resolve --default-storage-engine=aria --skip-innodb --log-warnings=0 > /disk/s/tmp/db.log 2>&1 & i=0; while [ ! -S /disk/s/run/mysqld/s.sock ] && [ $i -lt 100 ]; do bb sleep 0.2; i=$((i+1)); done; bb chroot /disk/s /usr/bin/mariadb --no-defaults -uroot -S /run/mysqld/s.sock -N -e 'select 6*7' | bb cat
+42
+
+== db: create a table, insert rows and aggregate
+$ M="bb chroot /disk/s /usr/bin/mariadb --no-defaults -uroot -S /run/mysqld/s.sock -N"; $M -e 'create database shop; use shop; create table t (id int primary key, name varchar(20), qty int) engine=aria; insert into t values (1,"apple",3),(2,"pear",5),(3,"fig",7); select count(*), sum(qty), max(name) from t' | bb cat
+3	15	pear
+
+== db: a join, a group by and an update
+$ M="bb chroot /disk/s /usr/bin/mariadb --no-defaults -uroot -S /run/mysqld/s.sock -N"; $M -e 'use shop; create table o (tid int, n int) engine=aria; insert into o values (1,2),(1,4),(3,1); update t set qty=qty+10 where id=3; select t.name, sum(o.n), t.qty from t join o on o.tid=t.id group by t.id order by t.id' | bb cat
+apple	6	3
+fig	1	17
+
+== db: a client over TCP on loopback
+$ bb chroot /disk/s /usr/bin/mariadb --no-defaults -uroot -h127.0.0.1 -P3306 --protocol=tcp -N -e 'select name from shop.t where id=2' | bb cat
+pear
+
+== db: several clients at once
+$ M="bb chroot /disk/s /usr/bin/mariadb --no-defaults -uroot -S /run/mysqld/s.sock -N"; W=; for i in 1 2 3 4; do $M -e "insert into shop.t values (10$i,'c$i',$i)" & W="$W $!"; done; for p in $W; do wait $p; done; $M -e 'select count(*), sum(qty) from shop.t where id>100' | bb cat
+4	10
+
+== db: the data survives a restart
+$ M="bb chroot /disk/s /usr/bin/mariadb --no-defaults -uroot -S /run/mysqld/s.sock -N"; P=$(bb pidof mariadbd); kill $P; i=0; while [ -S /disk/s/run/mysqld/s.sock ] && [ $i -lt 100 ]; do bb sleep 0.2; i=$((i+1)); done; bb chroot /disk/s /usr/sbin/mariadbd --no-defaults --user=root --datadir=/var/lib/mysql --basedir=/usr --socket=/run/mysqld/s.sock --skip-networking --skip-name-resolve --default-storage-engine=aria --skip-innodb --log-warnings=0 > /disk/s/tmp/db2.log 2>&1 & i=0; while [ ! -S /disk/s/run/mysqld/s.sock ] && [ $i -lt 100 ]; do bb sleep 0.2; i=$((i+1)); done; $M -e 'select count(*), sum(qty) from shop.t' | bb cat
+7	35
