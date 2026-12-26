@@ -86,15 +86,19 @@ const V6N: u64 = 64;                  // IPv6 peers (src/net6.bastio)
 const V6W: u64 = 4;                   // words per peer: address (2), MAC, in use
 const V6_BASE: u64 = 0xF0000000;      // 240.0.0.0: the first peer's token
 const V6_SELF: u64 = 0xF0000040;      // V6_BASE + V6N (keep in step): in a socket's name, our own IPv6 address
-const LOQ: u64 = 64;                  // frames the loopback queue holds at most ...
+const LOQ: u64 = 512;                 // frames the loopback queue holds at most ...
 const LO_BYTES: u64 = 98304;         // ... in this many bytes (a ring: a frame is as long as it is)
-// The frame buffers (pkt, out, and the loopback queue's slots) are far larger
-// than a card's frames (FRAME_MAX): a segment between two addresses of this
-// machine never meets a wire, so it can be as long as the buffer. Anything
-// that leaves by a card, a virtual interface or the held-frame queue stays
-// within FRAME_MAX (send_via, ip_in).
+// The frame buffers (pkt and out) are far larger than a card's frames
+// (FRAME_MAX): a segment between two addresses of this machine never meets a
+// wire. One that would not fit in a card's frame goes round the loopback queue
+// by reference: only its headers are queued, with the connection whose send
+// ring holds the data (lo_tx), and tcp_in takes the data from there
+// (lo_take). So it can be longer than the buffers, up to FLEN_MAX in all.
+// Anything that leaves by a card, a virtual interface or the held-frame queue
+// stays within FRAME_MAX (send_via, ip_in).
 const NET_BUF: u64 = 15000;
-const LO_HEAD: u64 = 94;              // 14 + 20 + 60: the Ethernet, IP and longest TCP header, which net_poll copies of a long segment
+const FLEN_MAX: u64 = 61600;
+const LO_DL: u64 = 1048576;           // a word of lo_tx is LO_DL * (the connection + 1) + the data's length
 const LO_NET: u64 = 127;              // 127.0.0.0/8: this machine
 const LO_IP: u64 = 0x7F000001;        // 127.0.0.1
 const EPH_LO: u64 = 49152;            // ephemeral ports: 49152 .. 65535
@@ -251,7 +255,7 @@ const NAT_NONE: u64 = 18446744073709551615;
 // The TCP table's size (src/tcp.bastio has the rest).
 const TCBS: u64 = 1024;               // connections (listeners and TIME_WAIT hold some)
 const TCB0: u64 = 64;                 // connections the table starts with (it doubles to TCBS)
-const TCB_W: u64 = 35;                // words per connection (TCP_RING, the size of
+const TCB_W: u64 = 36;                // words per connection (TCP_RING, the size of
                                       // its buffers, is in src/tcpbuf.bastio)
 
 struct Net {
@@ -312,7 +316,8 @@ struct Net {
   lo_head: u64,       // the oldest one's slot,
   lo_n: u64,          // and how many are queued
   lo_in: bool,        // the frame in pkt came round that queue: TCP sums are skipped, as on Linux's lo
-  lo_split: bool,     // pkt holds only the first LO_HEAD bytes of that frame; the rest is still in lo, where lo_src says the frame starts
+  lo_tx: Buf,         // for each frame there, 0, or where the data that is not in it is (LO_DL)
+  lo_split: bool,     // pkt holds only the headers of that frame; the data is in the send ring of connection lo_src
   lo_src: u64,
   seen_rx: u64,       // rx and the tick count when sock_wake last looked
   seen_tick: u64,
@@ -367,7 +372,7 @@ spec fn net_ok(n: &Net) -> bool {
   && n.dhcp_xid <= IP_MAX && n.dhcp_offer <= IP_MAX && n.dhcp_server <= IP_MAX && n.dns <= IP_MAX
   && len(n.socks) == SOCKS * SOCK_FIELDS && n.ucap <= SOCKS && blen(n.dq) == n.ucap * RXQ * UDP_MAX && len(n.dm) == n.ucap * RXQ * SLOT_W && blen(n.cork) == n.ucap * UDP_MAX
   && len(n.tcbs) <= TCBS * TCB_W && rings_ok(n.rb)
-  && blen(n.lo) == LO_BYTES && len(n.lo_len) == LOQ && len(n.lo_at) == LOQ && n.lo_tail < LO_BYTES && n.lo_used <= LO_BYTES && n.lo_head < LOQ && n.lo_n <= LOQ
+  && blen(n.lo) == LO_BYTES && len(n.lo_len) == LOQ && len(n.lo_at) == LOQ && len(n.lo_tx) == LOQ && n.lo_tail < LO_BYTES && n.lo_used <= LO_BYTES && n.lo_head < LOQ && n.lo_n <= LOQ
   && len(n.v6) == V6N * V6W && n.rtr_mac < MAC_LIMIT
   && len(n.ifs) == IFN * IF_W && len(n.nss) == NNET * NS_W && n.ns < NNET && len(n.lo_if) == LOQ
   && blen(n.nlq) == NLS * NLQ && len(n.nls) == NLS * NL_W
@@ -700,14 +705,24 @@ fn lo_send(n: &mut Net, flen: u64) -> bool
   return q_send(&mut n, ns_lo(n), flen);
 }
 
-/// Where q_put would put a frame of flen bytes in lo, or NO_SOCK if the
-/// queue has no room for it.
-fn lo_room(n: &Net, flen: u64) -> u64
+/// Queues the outgoing frame for net_poll to take in as if it had arrived
+/// on interface `to` (loopback, or a virtual one: src/netns.bastio). A
+/// full queue drops it, as a busy card would; TCP sends it again.
+fn q_send(n: &mut Net, to: u64, flen: u64) -> bool
   requires net_ok(n) && flen <= NET_BUF
-  ensures result == NO_SOCK || result + flen <= LO_BYTES
+  ensures net_ok(n)
+{
+  return q_put(&mut n, to, flen, 0);
+}
+
+/// q_send, with the word for lo_tx: other than 0 when the outgoing frame is
+/// the headers alone.
+fn q_put(n: &mut Net, to: u64, flen: u64, tx: u64) -> bool
+  requires net_ok(n) && flen <= NET_BUF
+  ensures net_ok(n)
 {
   if n.lo_n >= LOQ {
-    return NO_SOCK;
+    return false;
   }
   // A frame does not wrap round the end of the ring: it starts over at 0
   // and the bytes left at the end count as used.
@@ -718,49 +733,14 @@ fn lo_room(n: &Net, flen: u64) -> u64
     at = 0;
   }
   if n.lo_used + pad + flen > LO_BYTES {
-    return NO_SOCK;
-  }
-  return at;
-}
-
-/// Queues the outgoing frame for net_poll to take in as if it had arrived
-/// on interface `to` (loopback, or a virtual one: src/netns.bastio). A
-/// full queue drops it, as a busy card would; TCP sends it again.
-fn q_send(n: &mut Net, to: u64, flen: u64) -> bool
-  requires net_ok(n) && flen <= NET_BUF
-  ensures net_ok(n)
-{
-  return q_put(&mut n, to, flen, flen, NO_SOCK);
-}
-
-/// q_send for a frame whose bytes from `hlen` on a caller has put in lo
-/// already, at `pre` (what lo_room said): only the first hlen bytes of the
-/// outgoing frame are copied. With hlen == flen nothing is in lo yet, and
-/// `pre` is ignored.
-fn q_put(n: &mut Net, to: u64, flen: u64, hlen: u64, pre: u64) -> bool
-  requires net_ok(n) && flen <= NET_BUF && hlen <= flen
-  ensures net_ok(n)
-{
-  if n.lo_n >= LOQ {
-    return false;
-  }
-  let mut at = (n.lo_tail + n.lo_used) % LO_BYTES;
-  let mut pad = 0;
-  if at + flen > LO_BYTES {
-    pad = LO_BYTES - at;
-    at = 0;
-  }
-  if n.lo_used + pad + flen > LO_BYTES {
-    return false;
-  }
-  if hlen < flen && at != pre {
     return false;
   }
   let slot = (n.lo_head + n.lo_n) % LOQ;
-  bcopy(&mut n.lo, at, n.out, 0, hlen);
+  bcopy(&mut n.lo, at, n.out, 0, flen);
   n.lo_used = n.lo_used + pad + flen;
   n.lo_at = set(n.lo_at, slot, at);
   n.lo_len = set(n.lo_len, slot, flen);
+  n.lo_tx = set(n.lo_tx, slot, tx);
   n.lo_if = set(n.lo_if, slot, to);
   n.lo_n = n.lo_n + 1;
   if n.tx < 18446744073709551615 {
@@ -957,7 +937,7 @@ fn arp_in(n: &mut Net, flen: u64)
 
 /// Fills in an IPv4 header (no options) at 14 and its checksum.
 fn ip_header(n: &mut Net, total: u64, proto: u64, dst: u64)
-  requires net_ok(n) && 20 <= total && total <= NET_BUF - 14 && proto <= 255 && dst <= IP_MAX
+  requires net_ok(n) && 20 <= total && total <= FLEN_MAX - 14 && proto <= 255 && dst <= IP_MAX
   ensures net_ok(n)
 {
   bset(&mut n.out, 14, 0x45);         // version 4, 5 words of header
@@ -1114,7 +1094,7 @@ fn udp_in(n: &mut Net, total: u64)
 }
 
 fn ip_in(n: &mut Net, frame_len: u64)
-  requires net_ok(n) && frame_len <= NET_BUF
+  requires net_ok(n) && frame_len <= FLEN_MAX && (n.lo_split || frame_len <= NET_BUF)
   ensures net_ok(n)
 {
   let mut flen = frame_len;
@@ -1131,7 +1111,7 @@ fn ip_in(n: &mut Net, frame_len: u64)
     // the packet is closed up over them, so that everything below sees the
     // plain header.
     let tot = be16(n.pkt, 16);
-    if n.lo_split || tot < ihl || 14 + tot > flen {
+    if n.lo_split || tot < ihl || 14 + tot > flen || flen > NET_BUF {
       return;
     }
     let cut = ihl - 20;
@@ -1169,7 +1149,7 @@ fn ip_in(n: &mut Net, frame_len: u64)
   if flen > FRAME_MAX && !(mine && n.lo_in && cast[u64](bget(n.pkt, 23)) == IP_TCP) {
     return;
   }
-  if !nf_hook(&mut n, NF_PRE, 0, flen, n.in_if, NO_IF) {
+  if !nf_hook(&mut n, NF_PRE, 0, smaller(flen, NET_BUF), n.in_if, NO_IF) {
     return;
   }
   // A namespace that forwards passes on what comes in on a virtual
@@ -1192,14 +1172,14 @@ fn ip_in(n: &mut Net, frame_len: u64)
   }
   let total = be16(n.pkt, 16);
   // The header's length must fit in what arrived, and in what we can send.
-  if total < 28 || 14 + total > flen || 14 + total > NET_BUF {
+  if total < 28 || 14 + total > flen {
     return;
   }
   let proto = cast[u64](bget(n.pkt, 23));
   if 14 + total > FRAME_MAX && proto != IP_TCP {
     return;
   }
-  if !nf_hook(&mut n, NF_IN, 0, flen, n.in_if, NO_IF) {
+  if !nf_hook(&mut n, NF_IN, 0, smaller(flen, NET_BUF), n.in_if, NO_IF) {
     return;
   }
   // IPsec (src/xfrm.bastio): what came in plain must not be what an in
@@ -2286,25 +2266,13 @@ fn net_poll(n: &mut Net)
     if n.lo_n > 0 {
       n.lo_n = n.lo_n - 1;
     }
-    // A segment longer than a card's frame (TCP to ourselves) is not copied
-    // into pkt: only its headers are, and tcp_in reads its data from lo. Its
-    // bytes stay in the ring's count until ip_in is done, so that a frame
-    // that ip_in sends in answer is not put over them.
-    let split = flen > FRAME_MAX;
-    let mut keep = false;
-    let mut ktail = 0;
-    let mut kfreed = 0;
     let mut fits = false;
     if flen <= NET_BUF && at <= LO_BYTES && at + flen <= LO_BYTES {
       fits = true;
       // Its bytes, and any padding before it, are free again.
       let tail = (at + flen) % LO_BYTES;
       let freed = (tail + LO_BYTES - n.lo_tail) % LO_BYTES;
-      if split && ns < NNET {
-        keep = true;
-        ktail = tail;
-        kfreed = freed;
-      } else if n.lo_n == 0 || freed > n.lo_used {
+      if n.lo_n == 0 || freed > n.lo_used {
         n.lo_used = 0;
         n.lo_tail = 0;
       } else {
@@ -2316,12 +2284,14 @@ fn net_poll(n: &mut Net)
       n.lo_tail = 0;
     }
     if fits && ns < NNET {
-      if split {
-        bcopy(&mut n.pkt, 0, n.lo, at, LO_HEAD);
+      // Of a segment sent by reference the queue holds the headers.
+      let tx = get(n.lo_tx, slot);
+      let mut whole = flen;
+      bcopy(&mut n.pkt, 0, n.lo, at, flen);
+      if tx >= LO_DL && flen <= FRAME_MAX && flen + tx % LO_DL <= FLEN_MAX {
+        whole = flen + tx % LO_DL;
         n.lo_split = true;
-        n.lo_src = at;
-      } else {
-        bcopy(&mut n.pkt, 0, n.lo, at, flen);
+        n.lo_src = tx / LO_DL - 1;
       }
       if n.rx < 18446744073709551615 {
         n.rx = n.rx + 1;
@@ -2329,18 +2299,9 @@ fn net_poll(n: &mut Net)
       n.ns = ns;
       n.in_if = to;
       n.lo_in = true;
-      ip_in(&mut n, flen);
+      ip_in(&mut n, whole);
       n.lo_in = false;
       n.lo_split = false;
-    }
-    if keep {
-      if n.lo_n == 0 || kfreed > n.lo_used {
-        n.lo_used = 0;
-        n.lo_tail = 0;
-      } else {
-        n.lo_used = n.lo_used - kfreed;
-        n.lo_tail = ktail;
-      }
     }
     q = q - 1;
   }
@@ -2416,7 +2377,7 @@ fn net_up(d: Card) -> Nic
     ping_state: PING_IDLE, ping_pid: 0, ping_ip: 0, ping_hop: 0, ping_until: 0, seq: 0, rx: 0, tx: 0,
     socks: alloc(SOCKS * SOCK_FIELDS), ucap: 0, dq: balloc(0), dm: alloc(0), cork: balloc(0), eph: 0,
     tcbs: alloc(TCB0 * TCB_W), rb: rings_new(), iss: 0, sec: 0,
-    lo: balloc(LO_BYTES), lo_len: alloc(LOQ), lo_at: alloc(LOQ), lo_tail: 0, lo_used: 0, lo_head: 0, lo_n: 0, lo_in: false, lo_split: false, lo_src: 0, seen_rx: 0, seen_tick: 0, irq_on: false,
+    lo: balloc(LO_BYTES), lo_len: alloc(LOQ), lo_at: alloc(LOQ), lo_tail: 0, lo_used: 0, lo_head: 0, lo_n: 0, lo_in: false, lo_tx: alloc(LOQ), lo_split: false, lo_src: 0, seen_rx: 0, seen_tick: 0, irq_on: false,
     v6: alloc(V6N * V6W), v6_next: 0, iid: 0, pfx: 0, rtr_mac: 0, rtr_lo: 0, dns6_hi: 0, dns6_lo: 0, rs_n: 0, rs_until: 0,
     ns: 0, ifs: alloc(IFN * IF_W), nss: alloc(NNET * NS_W), ns_seq: 0, lo_if: alloc(LOQ), in_if: IF_ETH,
     nlq: balloc(NLS * NLQ), nls: alloc(NLS * NL_W), nl_at: 0, nl_lim: 0, nl_msg: 0, nl_full: false,
@@ -2778,6 +2739,7 @@ fn net_dismantle(n: Net, m: &mut Mem) -> Card
   bfree(n.lo);
   free(n.lo_len);
   free(n.lo_at);
+  free(n.lo_tx);
   free(n.ifs);
   free(n.nss);
   free(n.lo_if);
