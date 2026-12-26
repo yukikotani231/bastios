@@ -15,6 +15,7 @@ The version is the one the kernel prints at boot (`BastiOS X.Y` in
 What will be 0.3.0. It needs bastiolang 0.2.0.
 
 ### Added
+- bwm: Ctrl-Alt-Page Up and Page Down step between desktops, and the window menu has To next desktop.
 - bwm: a Net box in the task bar is green while an interface other than lo has an IPv4 address.
 - bwm: `/etc/bwm.autolock` (seconds) locks the screen after that long without a key or pointer event.
 - bwm: Power off... in the launcher menu, Ctrl-Alt-End and Alt-F4 on an empty desktop open a dialog to restart or power off the machine from the desktop.

@@ -2727,7 +2727,7 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             time.sleep(1.0)
             monitor("mouse_button 2", "mouse_button 0")
             time.sleep(0.7)
-            monitor("mouse_move 0 -122")                                                # the Minimize entry
+            monitor("mouse_move 0 -146")                                                # the Minimize entry
             time.sleep(0.3)
             monitor("mouse_button 1", "mouse_button 0")
             time.sleep(1.2)
@@ -2736,11 +2736,11 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             hidden = hidpx != winpx
             print(("ok  " if hidden else "FAIL"), f"({name}) a right click on a task bar button opens the window menu, and Minimize hides the window")
             fails += not hidden
-            monitor("mouse_move 0 122")
+            monitor("mouse_move 0 146")
             time.sleep(1.0)
             monitor("mouse_button 2", "mouse_button 0")
             time.sleep(0.7)
-            monitor("mouse_move 0 -122")                                                # the Show entry
+            monitor("mouse_move 0 -146")                                                # the Show entry
             time.sleep(0.3)
             monitor("mouse_button 1", "mouse_button 0")
             time.sleep(1.2)
@@ -2755,7 +2755,7 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             time.sleep(0.3)
             monitor("mouse_button 2", "mouse_button 0")
             time.sleep(0.7)
-            monitor("mouse_move 0 130")                                                 # Close
+            monitor("mouse_move 0 154")                                                 # Close
             time.sleep(0.3)
             monitor("mouse_button 1", "mouse_button 0")
             time.sleep(1.5)
@@ -2809,6 +2809,29 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
             backpx = tuple(px[mid:mid + 3])
             good = emptypx != winpx and backpx == winpx
             print(("ok  " if good else "FAIL"), f"({name}) Ctrl-Alt-2 shows another desktop and Ctrl-Alt-1 brings the windows back ({winpx}, {emptypx}, {backpx})")
+            fails += not good
+            # Ctrl-Alt-Page Up goes to the previous desktop and Page Down back; the window menu's To next desktop sends the window on.
+            monitor("sendkey ctrl-alt-pgup")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            prevpx = tuple(px[mid:mid + 3])
+            monitor("sendkey ctrl-alt-pgdn")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            nextpx = tuple(px[mid:mid + 3])
+            good = prevpx != winpx and nextpx == winpx
+            print(("ok  " if good else "FAIL"), f"({name}) Ctrl-Alt-Page Up and Page Down step between desktops ({prevpx}, {nextpx})")
+            fails += not good
+            monitor("sendkey alt-f3", *["sendkey down"] * 5, "sendkey ret")                 # To next desktop: the sixth entry
+            time.sleep(1.0)
+            w, h, px = screendump()
+            movedpx = tuple(px[mid:mid + 3])
+            monitor("sendkey ctrl-alt-3")
+            time.sleep(1.0)
+            w, h, px = screendump()
+            on3 = tuple(px[mid:mid + 3])
+            good = movedpx != winpx and on3 == winpx
+            print(("ok  " if good else "FAIL"), f"({name}) To next desktop in the window menu sends the window to the next desktop ({movedpx}, {on3})")
             fails += not good
             # Ctrl-Alt-End opens the power dialog; Escape closes it again.
             monitor("sendkey ctrl-alt-end")

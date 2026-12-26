@@ -715,9 +715,9 @@ static void draw_menu(void)
 }
 
 /* The window menu: a right click on a title bar offers Maximize or Restore, Minimize, the two halves of the screen, and Close. */
-enum { WM_MAX, WM_MIN, WM_LEFT, WM_RIGHT, WM_TOP, WM_CLOSE };
+enum { WM_MAX, WM_MIN, WM_LEFT, WM_RIGHT, WM_TOP, WM_DESK, WM_CLOSE };
 static int wm_n, wm_x0, wm_y0, wm_sel, wm_mx, wm_my;
-static unsigned char wm_act[6];
+static unsigned char wm_act[7];
 
 static const char *wm_label(int act, const struct win *w)
 {
@@ -727,6 +727,7 @@ static const char *wm_label(int act, const struct win *w)
     case WM_LEFT: return "Snap left";
     case WM_RIGHT: return "Snap right";
     case WM_TOP: return w->ontop ? "Not on top" : "Keep on top";
+    case WM_DESK: return "To next desktop";
     default: return "Close";
     }
 }
@@ -742,6 +743,7 @@ static void wm_show(struct win *w, int x, int y)
         wm_act[wm_n++] = WM_RIGHT;
     }
     wm_act[wm_n++] = WM_TOP;
+    wm_act[wm_n++] = WM_DESK;
     wm_act[wm_n++] = WM_CLOSE;
     wm_win = w;
     wm_x0 = x + MENU_ITEM_W > (int)W ? (int)W - MENU_ITEM_W : x;
@@ -2014,6 +2016,9 @@ static void wm_do(int it)
         w->ontop = !w->ontop;
         raise_win(w);
         break;
+    case WM_DESK:
+        ws_send(w, (w->ws + 1) % WS_N);
+        break;
     default:
         close_win(w);
         break;
@@ -3019,6 +3024,8 @@ int main(int argc, char **argv)
                         pwr_on = 1;
                         run_on = menu_open = cal_on = switch_on = 0;
                         touch_all();
+                    } else if (down && k_alt && k_ctrl && !k_shift && (code == 104 || code == 109)) {   /* Ctrl-Alt-Page Up and Down: the previous or next desktop */
+                        ws_switch((cur_ws + (code == 109 ? 1 : WS_N - 1)) % WS_N);
                     } else if (down && k_alt && k_ctrl && code >= 2 && code < 2 + WS_N) {
                         if (k_shift) {                             /* Ctrl-Alt-Shift-1 to 4: send the focused window to that desktop */
                             struct win *t = focus();
