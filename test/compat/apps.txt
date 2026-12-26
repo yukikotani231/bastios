@@ -130,7 +130,7 @@ hello from the host
 ip: can't find device 'ca_v0'
 
 == netns: routes beside the default one, the longest prefix first
-$ B=/disk/busybox; export B; $B unshare -n sh -c '$B ip link add ra0 type veth; $B ip link set veth0 name ra1; $B ip addr add 10.0.7.1/24 dev ra0; $B ip link set ra1 up; $B ip link set ra0 up; $B ip route add 10.9.0.0/16 via 10.0.7.2; $B ip route add 10.9.3.0/24 dev ra0; $B ip route add 10.9.0.0/16 via 10.0.7.3; $B ip route replace 10.9.0.0/16 via 10.0.7.3; $B ip route del 10.9.3.0/24; $B ip route show dev ra0 | $B grep ^10.9; $B ip route get 10.9.1.1 | $B head -1 | $B cut -c1-40; $B ip route del 10.9.0.0/16; $B ip route del 10.9.0.0/16; $B ip link del ra0; $B ip route | $B grep -c ^10.9' 2>&1
+$ B=/disk/busybox; export B; $B unshare -n sh -c '$B ip link add ra0 type veth; $B ip link set veth0 name ra1; $B ip addr add 10.0.7.1/24 dev ra0; $B ip link set ra1 up; $B ip link set ra0 up; $B ip route add 10.9.0.0/16 via 10.0.7.2; $B ip route add 10.9.3.0/24 dev ra0; $B ip route add 10.9.0.0/16 via 10.0.7.3; $B ip route replace 10.9.0.0/16 via 10.0.7.3; $B ip route del 10.9.3.0/24; $B ip route show dev ra0 | $B grep ^10.9; $B ip route get 10.9.1.1 | $B head -n 1 | $B cut -c1-40; $B ip route del 10.9.0.0/16; $B ip route del 10.9.0.0/16; $B ip link del ra0; $B ip route | $B grep -c ^10.9' 2>&1
 ip: RTNETLINK answers: File exists
 10.9.0.0/16 via 10.0.7.3 dev ra0 
 10.9.1.1 via 10.0.7.3 dev ra0  src 10.0.
