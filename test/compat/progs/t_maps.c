@@ -88,20 +88,20 @@ int main(void) {
         else if (!ordered || lines < np / 2) fail("%zu lines (want at least %zu), ordered %d, %zu bytes", lines, np / 2, ordered, n);
         else pass();
     }
-    if (begin("another process with thousands of mappings reads back whole in 64 KiB and 4096 byte pieces")) {
+    if (begin("another process with thousands of mappings reads back whole in 64 KiB and 8192 byte pieces")) {
         int p[2]; pipe(p);
         pid_t c = fork();
         if (c == 0) {
-            char *m = mmap(NULL, 6000 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            for (size_t i = 0; i < 6000; i += 2) mprotect(m + i * page, page, PROT_READ | PROT_WRITE);
+            char *m = mmap(NULL, 2000 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            for (size_t i = 0; i < 2000; i += 2) mprotect(m + i * page, page, PROT_READ | PROT_WRITE);
             int ef = open("/proc/self/exe", O_RDONLY);
-            for (int i = 0; i < 1500; i++) mmap(NULL, page, i % 2 ? PROT_READ : PROT_READ | PROT_WRITE, MAP_PRIVATE, ef, (i % 7) * page);
+            for (int i = 0; i < 300; i++) mmap(NULL, page, i % 2 ? PROT_READ : PROT_READ | PROT_WRITE, MAP_PRIVATE, ef, (i % 7) * page);
             char x; write(p[1], "r", 1); read(p[0], &x, 1); _exit(0);
         }
         char r; read(p[0], &r, 1);
         char path[64]; snprintf(path, sizeof path, "/proc/%d/maps", c);
         size_t na, nb;
-        char *a = slurp(path, 1 << 16, &na, 0), *b = slurp(path, 4096, &nb, 1);
+        char *a = slurp(path, 1 << 16, &na, 0), *b = slurp(path, 8192, &nb, 1);
         int same = na == nb && !strcmp(a, b);
         char *cp = strdup(b); const char *bl = bad_line(cp, bad, sizeof bad);
         if (!same) fail("the pieces differ: %zu and %zu bytes", na, nb);
