@@ -248,6 +248,22 @@ instructions on both. Where BastiOS is behind:
   directory block it added; it now adds up to 64 blocks with one write, a
   flush and one sector write that names them. TCG, one processor: `git`
   0.58 s to 0.51 s, `untar` 0.37 s to 0.30 s.
+- What was left of `untar` under KVM was waiting for reads. A read went to
+  the end of the disk's one queue, behind every write and flush of the batch
+  before it, and the file being read was fetched only once the reader had
+  run out of it, 33 blocks as two commands. Reads now have a queue of their
+  own that goes first, and a file read in a row is fetched ahead: 85 read
+  commands instead of 144, while the writes go on.
+- `apk` unpacks each file under a temporary name and renames them all at the
+  end. A rename committed the batch first if any name had been freed since
+  the last commit, the renames before it included, so that a power cut could
+  not leave two files under one name. Renames to names of their own now share
+  a commit. A removal still orders whatever is made or renamed after it, a
+  rename over a file still comes after everything before it, and taking a
+  name a rename gave up commits first. And `git`, which makes a directory for
+  each object, had a commit for each, because the slot of a removed link was
+  still noted as following another directory. Installing `git` and running it
+  makes 51 commits instead of 266, and 86 flushes instead of 327.
 
 ### Over a network card
 

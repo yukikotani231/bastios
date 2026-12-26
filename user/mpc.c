@@ -5,6 +5,7 @@
  *   mpc check DIR           check DIR and exit
  *   mpc grow DIR [N]        check DIR/g0.., then add numbered files up to N
  *   mpc sync DIR [N]        N steps, each making something durable (below)
+ *   mpc names DIR [N] [SEED] N random changes that take names again (below)
  *   mpc sum DIR             the size and a hash of every file in it
  *
  * Worker k owns a set of files and directories, each with an identity
@@ -710,6 +711,110 @@ static int syncs(const char *dir, int steps)
     return bad;
 }
 
+/* For test/crashsim.py --workload names: files come and go, are linked, and
+ * are renamed to free names and over each other, among few names in three
+ * directories, one of which is emptied, removed and made again. Nothing says
+ * when it is durable. Every file is its number, over and over. At the end
+ * each "mpc: bind NAME ID" is a name that file ID had at some point: after a
+ * power cut NAME may hold only one of those files (or an empty one, or be
+ * free), never what another name's file wrote. */
+#define NDIR 3
+#define NNAME 6
+#define NTOT (NDIR * NNAME)
+#define MAXBIND 20000
+
+static struct { short name; int id; } binds[MAXBIND];
+static int nbinds;
+
+static const char *nth(int s)
+{
+    static char p[4][160];
+    static int turn;
+    char *b = p[turn++ % 4];
+    int n = s % NNAME;
+    snprintf(b, 160, "%sn%d%s", (const char *[]){ "", "a/", "b/" }[s / NNAME], n,
+             n == NNAME - 1 ? "_with_a_name_so_long_that_it_takes_two_entries_of_the_directory_on_the_disk" : "");
+    return b;
+}
+
+static void bind_name(int s, int id)
+{
+    if (nbinds < MAXBIND) {
+        binds[nbinds].name = s;
+        binds[nbinds++].id = id;
+    }
+}
+
+static int names(const char *dir, int steps, unsigned seed)
+{
+    static char body[12000];
+    int cur[NTOT], next = 1;
+    if (chdir(dir) && (mkdir(dir, 0755) || chdir(dir)))
+        return 2;
+    mkdir("a", 0755);
+    mkdir("b", 0755);
+    for (int s = 0; s < NTOT; s++)
+        cur[s] = 0;
+    srand(seed);
+    for (int n = 0; n < steps && !bad; n++) {
+        int s = rand() % NTOT, t = rand() % NTOT, op = rand() % 20;
+        if (op < 8 && cur[s] == 0) {
+            int len = rand() % 4 ? 8 * (1 + rand() % 60) : 8 * (1 + rand() % 1400);
+            int fd = open(nth(s), O_WRONLY | O_CREAT | O_EXCL, 0644);
+            for (int i = 0; i < len; i += 8)
+                sprintf(body + i, "%07d ", next);
+            if (fd < 0 || write(fd, body, len) != len)
+                problem("create", nth(s));
+            if (op == 0)
+                fsync(fd);
+            close(fd);
+            cur[s] = next++;
+            bind_name(s, cur[s]);
+        } else if (op < 8) {
+            if (unlink(nth(s)) == 0)        /* (refused for some long names with links) */
+                cur[s] = 0;
+        } else if (op < 16) {
+            if (cur[s] == 0 || cur[s] == cur[t])
+                continue;
+            if (rename(nth(s), nth(t)))
+                continue;                   /* (likewise) */
+            cur[t] = cur[s];
+            cur[s] = 0;
+            bind_name(t, cur[t]);
+        } else if (op < 18) {
+            if (cur[s] == 0 || cur[t] != 0 || link(nth(s), nth(t)))
+                continue;
+            cur[t] = cur[s];
+            bind_name(t, cur[t]);
+        } else if (op == 18 && rand() % 4 == 0) {
+            int left = 0;
+            for (int i = 2 * NNAME; i < NTOT; i++) {
+                if (cur[i] && unlink(nth(i)) == 0)
+                    cur[i] = 0;
+                left += cur[i] != 0;
+            }
+            if (left == 0 && (rmdir("b") || mkdir("b", 0755)))
+                problem("rmdir or mkdir", "b");
+        } else if (op == 19 && rand() % 6 == 0) {
+            sync();
+        }
+    }
+    for (int s = 0; s < NTOT; s++) {
+        int fd = open(nth(s), O_RDONLY), id = 0;
+        if (fd >= 0 && (read(fd, body, 8) != 8 || (id = atoi(body)) != cur[s]))
+            problem("wrong file", nth(s));
+        if ((fd >= 0) != (cur[s] != 0))
+            problem("missing or still there", nth(s));
+        if (fd >= 0)
+            close(fd);
+    }
+    sync();
+    for (int i = 0; i < nbinds; i++)
+        printf("mpc: bind %s %d\n", nth(binds[i].name), binds[i].id);
+    printf("mpc: names %s\n", bad ? "failed" : "done");
+    return bad;
+}
+
 static void sum(const char *dir, const char *rel)
 {
     DIR *h = opendir(dir);
@@ -744,7 +849,7 @@ static void sum(const char *dir, const char *rel)
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        printf("usage: mpc run|check|grow|big|sync|sum DIR [N]\n");
+        printf("usage: mpc run|check|grow|big|sync|names|sum DIR [N]\n");
         return 2;
     }
     if (!strcmp(argv[1], "big"))
@@ -760,6 +865,8 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "sync"))
         return syncs(argv[2], argc > 3 ? atoi(argv[3]) : 24);
+    if (!strcmp(argv[1], "names"))
+        return names(argv[2], argc > 3 ? atoi(argv[3]) : 600, argc > 4 ? atoi(argv[4]) : 1);
     if (strcmp(argv[1], "run"))
         return 2;
     top = argv[2];

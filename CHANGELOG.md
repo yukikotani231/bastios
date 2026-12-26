@@ -259,6 +259,10 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 - `mount -t ext4 IMAGE DIR` (also `ext2` and `ext3` images without a journal to replay) reads an ext4 image, a file anywhere (on the disk too) or a loop device, into a read-only mount on an empty in-memory directory (`src/ext4.bastio`, `docs/design/ext4-readonly.md`). Files, directories, symbolic links, hard links, device nodes, pipes, modes, owners and times are shown; extents and classic block maps are read; holes stay holes. It is a snapshot held in memory: at most 32768 nodes, paths up to 255 bytes and files up to 1 GiB (the mount fails with `ENOSPC`, `ENAMETOOLONG` or `EFBIG` otherwise), and an image with a journal to replay, inline data or encryption is refused with `EINVAL`. `test/ext4img.py` makes images with `mke2fs -d` and `user/mext4.c` checks them in `make test`.
 
 
+### Changed
+- Reads from the disk go ahead of queued writes and flushes, and a file read in a row is fetched ahead of the reader (32 blocks, in one command).
+- Renaming or making a file commits the batch before it only when it takes a name a rename gave up since the last commit, or something was removed since then, not after any rename. So after a power cut some of the renames of the last 100 ms may be there and others not, in any combination, as files made then always could; a rename over a file comes after everything before it. `apk` renames each file it unpacks, and committed once for each.
+
 ### Fixed
 - `accept` returns connections in the order they were made, as on Linux. It took the lowest free slot of the kernel's table, so after other connections had come and gone a later one could be handed out first.
 - `rename` over a file on the disk no longer has a moment at which a power cut leaves the name to neither file: programs that write a new version, `fsync` it and rename it over the old one find one or the other whole. The old file used to be removed first. `test/crashsim.py --workload sync` checks this, and that whatever `fsync`, `fdatasync` or `sync` promised is there after any later cut.

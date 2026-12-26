@@ -34,6 +34,9 @@ then must be on the disk whole: a new file, a file replaced by writing
 another, fsync, rename and an fsync of the directory (before that fsync the
 old one or the new one), a log's records, and a file made under one name,
 linked to another and the first removed.
+With --workload names, `mpc names` takes a few names again and again, by
+creating, linking, renaming and removing; whatever a cut leaves, a name may
+hold only a file that had that name at some point.
 
 Images with no BSTDISK magic are not errors: the cut came before the
 format finished, and the next mount formats the disk again.
@@ -98,7 +101,7 @@ def mpc_disk(path):
                    check=True)
 
 
-def record(kernel, runs, dirname, timeout, workload="crashme", secs=6, hog=False):
+def record(kernel, runs, dirname, timeout, workload="crashme", secs=6, hog=False, seed=1):
     """Runs crashme RUNS times on a blank disk (or, for mpc, SECS seconds of
     its workers on a disk holding it); returns (base, log path)."""
     disk = os.path.join(dirname, "rec.img")
@@ -139,6 +142,11 @@ def record(kernel, runs, dirname, timeout, workload="crashme", secs=6, hog=False
             marks.append((count, what.decode(), int(step)))
             mark = at + 8
             g.send("")
+    elif workload == "names":
+        if ok:
+            mark = g.send(f"/disk/mpc names /disk/pc {secs * 100} {seed}")
+            ok = g.until(b"mpc: names ", start=mark) and b"mpc: names done" in g.out[mark:]
+            marks = [(0, *l.split()[2:4]) for l in g.out[mark:].decode(errors="replace").split("\n") if l.startswith("mpc: bind ")]
     elif workload == "mpc":
         if ok:
             mark = g.send(("MPC_HOG=1 " if hog else "") + "/disk/mpc run /disk/pc 4")
@@ -438,6 +446,20 @@ def sync_check(img, promised):
     return None
 
 
+def names_check(img, marks):
+    """A name of `mpc names` that holds a file which never had it, or None.
+    MARKS: (_, name, id) for every name each file had."""
+    had = {}
+    for _, name, ident in marks:
+        had.setdefault("pc/" + name, set()).add(b"%07d " % int(ident))
+    for name, data in files(img).items():
+        if not name.startswith("pc/") or name.endswith("/") or not data:
+            continue
+        if data[:8] not in had.get(name, ()) or data != (data[:8] * (len(data) // 8 + 1))[:len(data)]:
+            return f"{name} ({data[:8]!r})"
+    return None
+
+
 def check_range(args):
     """fsck on every cut state of epochs [lo, hi). Returns (states, the
     failures as (epoch, kind, writes, errors), the boot candidates)."""
@@ -466,6 +488,8 @@ def check_range(args):
                     if not errors:
                         if workload == "sync":
                             bad = sync_check(img, [m for m in marks if m[0] <= k])
+                        elif workload == "names":
+                            bad = names_check(img, marks)
                         else:
                             bad = mpc_check(img) if workload == "mpc" else crashme_check(img)
                         errors = [f"{workload} would find {bad} wrong"] if bad else []
@@ -500,7 +524,7 @@ def boot_check(kernel, path, timeout, workload="crashme"):
     g = Guest(kernel, ["-drive", f"file={path},format=raw,if=none,id=vd", "-device", "virtio-blk-pci,drive=vd"], timeout)
     ok = g.until(b"bastios> ")
     line = "(no prompt)"
-    if ok and workload == "sync":
+    if ok and workload in ("sync", "names"):
         # The kernel sees the files that files() reads out of the image.
         mark = g.send("ash")
         ok = g.until(b"\n# ", start=mark)
@@ -543,19 +567,19 @@ def main():
     ap.add_argument("--every", type=int, default=1, help="cut only every EVERY-th epoch (make test: a quick pass)")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
     ap.add_argument("--timeout", type=int, default=300)
-    ap.add_argument("--workload", default="crashme", choices=["crashme", "mpc", "sync"],
-                    help="mpc: concurrent workers (user/mpc.c) instead of crashme; sync: what fsync and sync promised is there")
+    ap.add_argument("--workload", default="crashme", choices=["crashme", "mpc", "sync", "names"],
+                    help="mpc: concurrent workers (user/mpc.c) instead of crashme; sync: what fsync and sync promised is there; names: no name holds another's file")
     ap.add_argument("--hog", action="store_true", help="mpc: one more process fills the disk and frees it again")
-    ap.add_argument("--secs", type=int, default=6, help="how long mpc runs while recorded; sync: its steps")
+    ap.add_argument("--secs", type=int, default=6, help="how long mpc runs while recorded; sync: its steps; names: hundreds of changes")
     a = ap.parse_args()
     rng = random.Random(a.seed)
     fails = 0
     with tempfile.TemporaryDirectory() as tmp:
         t0 = time.time()
-        base, log, marks = record(a.kernel, a.runs, tmp, a.timeout, a.workload, a.secs, a.hog)
+        base, log, marks = record(a.kernel, a.runs, tmp, a.timeout, a.workload, a.secs, a.hog, a.seed)
         epochs, marks = parse(log, marks)
         writes = sum(len(e) for e in epochs)
-        print(f"crashsim: recorded {a.runs if a.workload == 'crashme' else str(a.secs) + ' s of mpc'} {'crashme run(s)' if a.workload == 'crashme' else ''}: {writes} writes in {len(epochs)} flush epochs "
+        print(f"crashsim: recorded {a.runs if a.workload == 'crashme' else 'mpc ' + a.workload if a.workload != 'mpc' else str(a.secs) + ' s of mpc'} {'crashme run(s)' if a.workload == 'crashme' else ''}: {writes} writes in {len(epochs)} flush epochs "
               f"(largest {max(len(e) for e in epochs)} writes), {time.time() - t0:.0f} s")
         t0 = time.time()
         step = max(1, (len(epochs) + 4 * a.jobs - 1) // (4 * a.jobs))
