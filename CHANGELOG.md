@@ -269,6 +269,7 @@ What will be 0.3.0. It needs bastiolang 0.2.0.
 
 
 ### Fixed
+- `poll`, `select` and `epoll_wait` return at once for a datagram the caller had just sent to a socket of its own. The frame was taken in as the call went to sleep, and nothing woke it before its timeout.
 - `bind` binds to the address it is given. The stack told sockets apart by port alone, so a server on 127.0.0.1 or `::1` could be reached at the machine's other addresses too, and two sockets could not have one port on two addresses.
 - A connected UDP socket takes datagrams from its peer only, and hears that nobody listens there (`ECONNREFUSED`) over IPv6 as well.
 - An IPv4 packet from 240.0.0.0/8 could pass for one from an IPv6 host: the stack writes IPv6 addresses as addresses in that range. Such packets are dropped, and programs cannot name those addresses.

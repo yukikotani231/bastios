@@ -116,7 +116,14 @@ fn wait_asleep(k: &mut Kernel, pid: u64, n: u64, dl: u64) -> u64
 {
   let r = wait_until(&mut k, pid, n, dl);
   if r == SWITCH && n != LX_PAUSE {         // pause waits only for a signal
+    // What nic_listen takes in (a datagram this process sent to itself, say)
+    // may be what the call waits for, and nothing else would wake it: then it
+    // tries again.
+    let rx = nic_rx(k.nic);
     nic_listen(&mut k.nic);
+    if nic_rx(k.nic) != rx {
+      pset(&mut k.procs, pid, F_STATE, READY);
+    }
   }
   return r;
 }

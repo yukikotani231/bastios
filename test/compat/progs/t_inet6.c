@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <time.h>
 
 static struct sockaddr_in6 a6(const char *a, int port) {
     struct sockaddr_in6 s = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
@@ -165,5 +166,23 @@ int main(void) {
            ai->ai_family != ai->ai_next->ai_family);
     if (ai) freeaddrinfo(ai);
     EXPECT("/proc/net/if_inet6 lists ::1", has("/proc/net/if_inet6", "00000000000000000000000000000001 01 80 10 80       lo\n"));
+    /* One that a process sends to itself is there for its next poll, which
+     * used to sleep out its whole timeout. */
+    v6 = a6("::1", 0);
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    ok = bind(s, (void *)&v6, sizeof v6) == 0;
+    v6 = a6("::1", port_of(s));
+    struct pollfd self = {s, POLLIN, 0};
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < 4; i++) {
+        c = socket(AF_INET6, SOCK_DGRAM, 0);
+        ok = ok && sendto(c, "x", 1, 0, (void *)&v6, sizeof v6) == 1 && poll(&self, 1, 2000) == 1 && recv(s, b, sizeof b, 0) == 1;
+        close(c);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    EXPECT("poll wakes at once for a datagram the process sent to itself", ok && t1.tv_sec - t0.tv_sec < 2);
+    close(s);
+
     return done();
 }

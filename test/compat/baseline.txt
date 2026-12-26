@@ -782,6 +782,7 @@ t_inet6: an AF_INET socket refuses an IPv6 address
 t_inet6: getaddrinfo takes ::1
 t_inet6: a passive lookup gives an address of each family
 t_inet6: /proc/net/if_inet6 lists ::1
+t_inet6: poll wakes at once for a datagram the process sent to itself
 t_inotify: /proc/sys/fs/inotify/max_queued_events
 t_inotify: /proc/sys/fs/inotify/max_user_instances
 t_inotify: /proc/sys/fs/inotify/max_user_watches
