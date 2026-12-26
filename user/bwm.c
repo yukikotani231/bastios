@@ -7,7 +7,7 @@
  * and what is typed goes to the focused window. Ctrl-T
  * (or the Term button of the task bar at the bottom, which also has a button for each window) starts a terminal (bterm), Alt-Tab brings up the window at the bottom (with Shift, it sends the top one to the bottom) and Ctrl-Q
  * ends bwm (the console comes back when /dev/fb0 closes). The Menu button at the
- * right end of the task bar opens a launcher: Terminal, Files, System, Hello window, Quit bwm.
+ * right end of the task bar opens a launcher: Terminal, Files, System, Power off..., Quit bwm.
  *
  * Programs open windows over a UNIX socket (user/bwmproto.h): bwm keeps
  * each window's pixels, takes rectangles to draw, and sends back keys and
@@ -31,6 +31,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -631,7 +632,7 @@ static void menu_show(int x, int y)
 }
 
 /* Builds the menu: Terminal, Files and System, then a line "Label=command" of /etc/bwm.menu
- * for each program to start in a terminal window, then Hello window and Quit bwm. */
+ * for each program to start in a terminal window, then Power off... and Quit bwm. */
 static void menu_load(void)
 {
     const char *fixed[] = { "Terminal", "Files", "System" };
@@ -654,7 +655,7 @@ static void menu_load(void)
     }
     if (f)
         fclose(f);
-    snprintf(menu_label[menu_n++], sizeof menu_label[0], "Hello window");
+    snprintf(menu_label[menu_n++], sizeof menu_label[0], "Power off...");
     snprintf(menu_label[menu_n++], sizeof menu_label[0], "Quit bwm");
 }
 
@@ -751,7 +752,7 @@ static struct win *bar_window(int x)
     return NULL;
 }
 
-/* Desktop icons: one for each launcher entry but Hello window and Quit bwm, in a column at the left. */
+/* Desktop icons: one for each launcher entry but Power off... and Quit bwm, in a column at the left. */
 #define ICON_X 12
 #define ICON_Y0 12
 #define ICON_W 72
@@ -1031,6 +1032,56 @@ static void draw_lock(void)
         text(scene, x0 + (bw - 14 * CELL_W) / 2, y0 + 84, "Wrong password", rgb(240, 90, 90));
 }
 
+/* The power dialog (the launcher's Power off..., Ctrl-Alt-End, or Alt-F4 on an empty desktop): Restart (R), Power off (P) or Cancel (Esc), or a click on one. */
+static int pwr_on;
+#define PWR_BW 408
+#define PWR_BH 96
+static void pwr_btn(int i, int *bx0, int *bx1)
+{
+    static const int off[3] = { 16, 136, 272 }, wid[3] = { 112, 128, 120 };
+    *bx0 = ((int)W - PWR_BW) / 2 + off[i];
+    *bx1 = *bx0 + wid[i];
+}
+static int pwr_at(int x, int y)
+{
+    int y0 = ((int)H - PWR_BH) / 2 + 50;
+    if (y < y0 || y >= y0 + 28)
+        return -1;
+    for (int i = 0; i < 3; i++) {
+        int a, b;
+        pwr_btn(i, &a, &b);
+        if (x >= a && x < b)
+            return i;
+    }
+    return -1;
+}
+static void draw_power(void)
+{
+    if (!pwr_on)
+        return;
+    int x0 = ((int)W - PWR_BW) / 2, y0 = ((int)H - PWR_BH) / 2;
+    fill(scene, x0 - 1, y0 - 1, x0 + PWR_BW + 1, y0 + PWR_BH + 1, rgb(200, 200, 210));
+    fill(scene, x0, y0, x0 + PWR_BW, y0 + PWR_BH, rgb(30, 34, 52));
+    text(scene, x0 + (PWR_BW - 20 * CELL_W) / 2, y0 + 14, "Power off or restart", rgb(255, 255, 255));
+    static const char *lab[3] = { "Restart (R)", "Power off (P)", "Cancel (Esc)" };
+    static const uint32_t col[3] = { 0x00B0701E, 0x00B03030, 0x00464660 };
+    for (int i = 0; i < 3; i++) {
+        int a, b;
+        pwr_btn(i, &a, &b);
+        fill(scene, a, y0 + 50, b, y0 + 78, col[i]);
+        text(scene, a + 8, y0 + 58, lab[i], rgb(255, 255, 255));
+    }
+}
+/* Writes the disk caches out and stops the machine, or restarts it. */
+static void power_do(int restart)
+{
+    puts(restart ? "bwm: restarting" : "bwm: powering off");
+    fflush(stdout);
+    sync();
+    reboot(restart ? RB_AUTOBOOT : RB_POWER_OFF);
+    pwr_on = 0;
+}
+
 /* The window list shown while Alt-Tab is held: the top window (the one the
  * switch chose) is lit, the others follow in stacking order. */
 static int switch_on;                    /* Alt-Tab is being held: the window list is shown */
@@ -1059,7 +1110,7 @@ static void lock_now(void)
     lock_bad = 0;
     lock_open = !lock_needs_password();
     memset(lock_buf, 0, sizeof lock_buf);
-    run_on = menu_open = cal_on = switch_on = 0;
+    run_on = menu_open = cal_on = switch_on = pwr_on = 0;
     touch_all();
 }
 
@@ -1090,6 +1141,7 @@ static void draw_scene(int x0, int y0, int x1, int y1)
     draw_wmenu();
     draw_calendar();
     draw_switcher();
+    draw_power();
     draw_lock();
 }
 
@@ -2047,7 +2099,7 @@ static int launch_entry(int it)
     else if (it >= 3 && it < menu_n - 2)
         launch_command(menu_cmd[it - 3]);
     else if (it == menu_n - 2)
-        launch_program("bhello", "bhello");
+        pwr_on = 1;
     else if (it == menu_n - 1)
         return 1;
     return 0;
@@ -2918,6 +2970,16 @@ int main(int argc, char **argv)
                         menu_show((int)W - 4 - MENU_ITEM_W, (int)H - BAR_H - menu_n * MENU_ITEM_H);
                         menu_sel = 0;
                         touch_all();
+                    } else if (pwr_on && down) {                    /* the power dialog takes the keys */
+                        if (code == 19 || code == 25)
+                            power_do(code == 19);
+                        else if (code == 1)
+                            pwr_on = 0;
+                        touch_all();
+                    } else if (down && k_alt && k_ctrl && code == 107) {   /* Ctrl-Alt-End: the power dialog (the kernel takes Ctrl-Alt-Delete for itself) */
+                        pwr_on = 1;
+                        run_on = menu_open = cal_on = switch_on = 0;
+                        touch_all();
                     } else if (down && k_alt && k_ctrl && code >= 2 && code < 2 + WS_N) {
                         if (k_shift) {                             /* Ctrl-Alt-Shift-1 to 4: send the focused window to that desktop */
                             struct win *t = focus();
@@ -3027,8 +3089,13 @@ int main(int argc, char **argv)
                         screenshot();
                     } else if (code == 62 && down && k_alt) {      /* Alt-F4: close the focused window */
                         struct win *t = focus();
-                        if (t)
+                        if (t) {
                             close_win(t);
+                        } else {                                   /* Alt-F4 on an empty desktop: the power dialog */
+                            pwr_on = 1;
+                            run_on = menu_open = cal_on = switch_on = 0;
+                            touch_all();
+                        }
                     } else if (code == 57 && down && k_alt) {      /* Alt-Space: off, romaji to hiragana, romaji to katakana; with Shift, kanji conversion */
                         if (ime_pn && top) {
                             if (ime_commit(top))
@@ -3108,6 +3175,17 @@ int main(int argc, char **argv)
                     m[0] = (unsigned char)((m[0] & ~3) | 1);   /* it goes on as a left press, with the corner as its edges */
                 int down = m[0] & 1;
                 if (lock_on) {                           /* locked: the pointer moves and does nothing */
+                    buttons = m[0];
+                    continue;
+                }
+                if (pwr_on) {                            /* the power dialog: a click on a button, anywhere else cancels */
+                    if (down && !(buttons & 1)) {
+                        int b = pwr_at(mx, my);
+                        if (b == 0 || b == 1)
+                            power_do(b == 0);
+                        pwr_on = 0;
+                        touch_all();
+                    }
                     buttons = m[0];
                     continue;
                 }
