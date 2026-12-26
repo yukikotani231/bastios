@@ -1125,6 +1125,15 @@ fn lx_write_call(con: &mut Con, k: &mut Kernel, pid: u64, n: u64, a: u64, b: u64
   } else {
     w = do_writev(&mut con, &mut k, pid, a, b, c);
   }
+  return write_end(&mut k, pid, n, a, w);
+}
+
+/// What the result w of a write means for the caller, call n on descriptor
+/// a. A function apart from lx_write_call so that its proof starts afresh.
+fn write_end(k: &mut Kernel, pid: u64, n: u64, a: u64, w: u64) -> u64
+  requires kok(k) && 1 <= pid && pid < NPROC
+  ensures kok(k)
+{
   if (w == EAGAIN || w == SK_WAIT) && pipe_nonblock(k, pid, a) {
     ret(&mut k.procs, pid, EAGAIN);        // a full nonblocking pipe or connection: say so
     return KEEP;

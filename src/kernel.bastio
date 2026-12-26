@@ -239,10 +239,6 @@ fn install_files(con: &mut Con, k: &mut Kernel)
   mem_sysfs(&mut k);                        // memoryN and block_size_bytes (src/lxprocfs.bastio)
   cpu_sysfs(&mut k);                        // cpuN/topology (src/lxprocfs.bastio)
   sd_sysfs(&mut k);                         // /sys/block/sda and /sys/dev/block (src/lxsd.bastio)
-  // The installer image's own files (initextra.bastio) live in /install.
-  if NEXTRA > 0 && !make_dir(&mut k.fs, "install") {
-    puts(&mut con, "cannot make /install\r\n");
-  }
   install_init(&mut k, &mut con, etc);
 }
 
@@ -253,6 +249,10 @@ fn install_init(k: &mut Kernel, con: &mut Con, etc: bool)
   requires kok(k) && con_ok(con)
   ensures kok(k) && con_ok(con)
 {
+  // The installer image's own files (initextra.bastio) live in /install.
+  if NEXTRA > 0 && !make_dir(&mut k.fs, "install") {
+    puts(&mut con, "cannot make /install\r\n");
+  }
   let mut i = 0;
   while i < NINIT
     invariant i <= NINIT && kok(k) && con_ok(con)
