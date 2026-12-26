@@ -114,6 +114,9 @@ fn route_if(n: &Net, ip: u64) -> u64
   requires net_ok(n)
   ensures result == NO_IF || result < IFN
 {
+  if is_v6tok(ip) {
+    return route_if6(n, ip);
+  }
   let r = route_sel(n, ip);
   if r < RTN {
     let o = rtw(n, r, RT_IF);
@@ -339,10 +342,12 @@ fn if_drop(n: &mut Net, i: u64)
   wg_clear(&mut n, i);
   tun_gone(&mut n, i);
   rt_flush_if(&mut n, i);
+  v6_flush_if(&mut n, i);
   iset(&mut n, i, IF_KIND, IFK_FREE);
   iset(&mut n, i, IF_FLAGS, 0);
   if k == IFK_VETH && 2 <= p && p < IFN && iw(n, p, IF_KIND) == IFK_VETH {
     rt_flush_if(&mut n, p);
+    v6_flush_if(&mut n, p);
     iset(&mut n, p, IF_KIND, IFK_FREE);
     iset(&mut n, p, IF_FLAGS, 0);
   }
@@ -410,6 +415,7 @@ fn ns_end(n: &mut Net, s: u64)
     invariant k <= SOCKS && net_ok(n)
   {
     if sk_get(n, k, S_NS) == s {
+      sk_unpeer(&mut n, k);
       sk_set(&mut n, k, S_OPEN, 0);
     }
     k = k + 1;

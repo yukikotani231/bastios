@@ -335,12 +335,12 @@ fn snm_first(n: &Net, r: u64) -> bool
   if a6_if(n, r) != IF_ETH {
     return false;
   }
-  let g = tok_half(n, aw(n, r, A_TOK), 1) % TWO24;
+  let g = tok_half(n, a6w(n, r, A_TOK), 1) % TWO24;
   let mut k = 0;
   while k < r
     invariant k <= r && r < A6N
   {
-    if a6_if(n, k) == IF_ETH && tok_half(n, aw(n, k, A_TOK), 1) % TWO24 == g {
+    if a6_if(n, k) == IF_ETH && tok_half(n, a6w(n, k, A_TOK), 1) % TWO24 == g {
       return false;
     }
     k = k + 1;
@@ -363,7 +363,7 @@ fn mld_send(n: &mut Net)
     if k < 60 && snm_first(n, r) {
       put32(&mut n.w6, o, 0x04000000);   // CHANGE_TO_EXCLUDE_MODE, from no source: every one is wanted
       put64(&mut n.w6, o + 4, MC_HI);
-      put64(&mut n.w6, o + 12, SNM_LO + tok_half(n, aw(n, r, A_TOK), 1) % TWO24);
+      put64(&mut n.w6, o + 12, SNM_LO + tok_half(n, a6w(n, r, A_TOK), 1) % TWO24);
       o = o + 20;
       k = k + 1;
     }
@@ -395,12 +395,12 @@ fn a6_probe(n: &mut Net, r: u64)
     return;
   }
   let at = ticks_on(n.now, ND_WAIT);
-  aset(&mut n, r, A_DAD, at);
+  a6set(&mut n, r, A_DAD, at);
   n.mld_n = 2;                        // once now, and once more in case it was lost
   n.mld_at = at;
   v6_wake(&mut n, at);
   mld_send(&mut n);
-  let tok = aw(n, r, A_TOK);
+  let tok = a6w(n, r, A_TOK);
   let hi = tok_half(n, tok, 0);
   let lo = tok_half(n, tok, 1);
   ns_send(&mut n, hi, lo, 0, true);
@@ -635,7 +635,7 @@ fn v6_group(n: &Net, hi: u64, lo: u64) -> bool
   while r < A6N && r < n.a6_n
     invariant r <= A6N
   {
-    if a6_if(n, r) == IF_ETH && tok_half(n, aw(n, r, A_TOK), 1) % TWO24 == lo % TWO24 {
+    if a6_if(n, r) == IF_ETH && tok_half(n, a6w(n, r, A_TOK), 1) % TWO24 == lo % TWO24 {
       return true;
     }
     r = r + 1;
@@ -851,7 +851,7 @@ fn nd_in(n: &mut Net, plen: u64, shi: u64, slo: u64, smac: u64)
   if v < V6N {
     own = a6_find(n, IF_ETH, vw(n, v, V_TOK));
   }
-  if own < A6N && aw(n, own, A_FLAGS) / A6_DUP % 2 == 1 {
+  if own < A6N && a6w(n, own, A_FLAGS) / A6_DUP % 2 == 1 {
     return;                           // not ours after all
   }
   if kind == ICMP6_NS {
@@ -859,7 +859,7 @@ fn nd_in(n: &mut Net, plen: u64, shi: u64, slo: u64, smac: u64)
       return;
     }
     if shi == 0 && slo == 0 {
-      if aw(n, own, A_DAD) != 0 {
+      if a6w(n, own, A_DAD) != 0 {
         a6_dup(&mut n, own);          // both of us are just taking it: neither may
       } else {
         // Duplicate address detection by another node (RFC 4861 7.2.4): say
@@ -876,7 +876,7 @@ fn nd_in(n: &mut Net, plen: u64, shi: u64, slo: u64, smac: u64)
   }
   // A neighbour advertisement.
   if own < A6N {
-    if aw(n, own, A_DAD) != 0 {
+    if a6w(n, own, A_DAD) != 0 {
       a6_dup(&mut n, own);
     }
     return;
@@ -886,18 +886,18 @@ fn nd_in(n: &mut Net, plen: u64, shi: u64, slo: u64, smac: u64)
   }
   let flags = cast[u64](bget(n.pkt, 58));
   let mac = nd_mac(n, 78, plen, 2, smac);
-  let old = vw(n, v, V_MAC);
-  if old != 0 && old != mac && flags / 32 % 2 == 0 {
+  let had = vw(n, v, V_MAC);
+  if had != 0 && had != mac && flags / 32 % 2 == 0 {
     return;                           // another node answers, and does not claim to know better
   }
-  if old == 0 && vw(n, v, V_ASKN) == 0 {
+  if had == 0 && vw(n, v, V_ASKN) == 0 {
     return;
   }
   vset(&mut n, v, V_MAC, mac);
   if flags / 64 % 2 == 1 {
     vset(&mut n, v, V_CONF, n.now);   // the answer to our question: it can hear us
     vset(&mut n, v, V_ASKN, 0);
-  } else if old != mac {
+  } else if had != mac {
     vset(&mut n, v, V_CONF, 0);
     vset(&mut n, v, V_ASKN, 0);
   }
@@ -932,8 +932,8 @@ fn a6_dup(n: &mut Net, r: u64)
   requires net_ok(n) && r < A6N
   ensures net_ok(n)
 {
-  aset(&mut n, r, A_DAD, 0);
-  aset(&mut n, r, A_FLAGS, aw(n, r, A_FLAGS) / 2 * 2 + A6_DUP);
+  a6set(&mut n, r, A_DAD, 0);
+  a6set(&mut n, r, A_FLAGS, a6w(n, r, A_FLAGS) / 2 * 2 + A6_DUP);
   rt_event_x(&mut n, IF_ETH, RTNLGRP_IPV6_IFADDR_BIT, RTM_NEWADDR, 4, r, 0, 0);
 }
 
@@ -1143,17 +1143,17 @@ fn ra_prefix(n: &mut Net, o: u64)
     }
     return;
   }
-  if aw(n, r, A_FLAGS) / A6_AUTO % 2 == 0 {
+  if a6w(n, r, A_FLAGS) / A6_AUTO % 2 == 0 {
     return;                           // put in by hand: not the routers' to change
   }
-  aset(&mut n, r, A_PREF, fresh);
-  let was = aw(n, r, A_VALID);
+  a6set(&mut n, r, A_PREF, fresh);
+  let was = a6w(n, r, A_VALID);
   let two = ticks_on(n.now, TWO_HOURS);
   if until > two || until > was {
-    aset(&mut n, r, A_VALID, until);
+    a6set(&mut n, r, A_VALID, until);
     v6_wake(&mut n, until);
   } else if was > two {
-    aset(&mut n, r, A_VALID, two);
+    a6set(&mut n, r, A_VALID, two);
     v6_wake(&mut n, two);
   }
 }
@@ -1200,17 +1200,17 @@ fn v6_tick(n: &mut Net, now: u64)
   while r < A6N && r < n.a6_n
     invariant r <= A6N && net_ok(n)
   {
-    if aw(n, r, A_IF) != 0 {
-      let dad = aw(n, r, A_DAD);
+    if a6w(n, r, A_IF) != 0 {
+      let dad = a6w(n, r, A_DAD);
       if dad != 0 && now >= dad {
-        aset(&mut n, r, A_DAD, 0);    // nobody spoke up: it is ours
+        a6set(&mut n, r, A_DAD, 0);    // nobody spoke up: it is ours
       } else if dad != 0 {
         v6_wake(&mut n, dad);
       }
-      if now >= aw(n, r, A_VALID) {
+      if now >= a6w(n, r, A_VALID) {
         a6_del(&mut n, r);
       } else {
-        v6_wake(&mut n, aw(n, r, A_VALID));
+        v6_wake(&mut n, a6w(n, r, A_VALID));
       }
     }
     r = r + 1;
@@ -1620,12 +1620,12 @@ fn nic_a6_row(c: &Nic, ns: u64, r: u64, f: u64) -> u64
       if i >= IFN || iw(n, i, IF_NS) != ns {
         return 0;
       }
-      let tok = aw(n, r, A_TOK);
+      let tok = a6w(n, r, A_TOK);
       if f == 0 {
         return if_index(n, i);
       }
       if f == 1 {
-        return aw(n, r, A_PLEN) % 256;
+        return a6w(n, r, A_PLEN) % 256;
       }
       if f == 2 {
         if v6_ll(tok_half(n, tok, 0)) {
@@ -1653,15 +1653,15 @@ fn a6_ifa_flags(n: &Net, r: u64) -> u64
   ensures result <= 255
 {
   let mut f = 0;
-  if aw(n, r, A_FLAGS) / A6_DUP % 2 == 1 {
+  if a6w(n, r, A_FLAGS) / A6_DUP % 2 == 1 {
     f = 0x08 + 0x40;                  // DADFAILED, TENTATIVE
-  } else if aw(n, r, A_DAD) != 0 {
+  } else if a6w(n, r, A_DAD) != 0 {
     f = 0x04;                         // OPTIMISTIC
   }
-  if n.now >= aw(n, r, A_PREF) {
+  if n.now >= a6w(n, r, A_PREF) {
     f = f + 0x20;                     // DEPRECATED
   }
-  if aw(n, r, A_VALID) == FOREVER_TICKS {
+  if a6w(n, r, A_VALID) == FOREVER_TICKS {
     f = f + 0x80;                     // PERMANENT
   }
   return f;

@@ -57,13 +57,19 @@ const IFA_ADDRESS: u64 = 1;
 const IFA_LOCAL: u64 = 2;
 const IFA_LABEL: u64 = 3;
 const IFA_BROADCAST: u64 = 4;
+const IFA_CACHEINFO: u64 = 6;
 const IFA_FLAGS: u64 = 8;
+const IFA_F_NOPREFIXROUTE: u64 = 0x200;
 const RTA_PRIORITY: u64 = 6;
 const RTA_DST: u64 = 1;
 const RTA_OIF: u64 = 4;
 const RTA_GATEWAY: u64 = 5;
 const RTA_PREFSRC: u64 = 7;
+const RTA_MULTIPATH: u64 = 9;
+const RTA_CACHEINFO: u64 = 12;
 const RTA_TABLE: u64 = 15;
+const RTA_PREF: u64 = 20;
+const RTA_EXPIRES: u64 = 23;
 const ARPHRD_ETHER: u64 = 1;
 const ARPHRD_LOOPBACK: u64 = 772;
 const IFF_LOWER_UP: u64 = 0x10000;
@@ -76,20 +82,6 @@ const QDISC_NOQUEUE: u64 = 0x65756575716F6E;   // "noqueue": a virtual link's
 const QDISC_FIFO0: u64 = 0x61665F6F66696670;   // "pfifo_fast": the card's
 const QDISC_FIFO1: u64 = 0x7473;
 // Errors, as netlink sends them: positive here, negated in the message.
-const NE_PERM: u64 = 1;
-const NE_SRCH: u64 = 3;
-const NE_EXIST: u64 = 17;
-const NE_NODEV: u64 = 19;
-const NE_INVAL: u64 = 22;
-const NE_NOSPC: u64 = 28;
-const NE_OPNOTSUPP: u64 = 95;
-const NE_NETUNREACH: u64 = 101;
-const NE_NETDOWN: u64 = 100;
-const NE_NOENT: u64 = 2;
-const NE_IO: u64 = 5;
-const NE_NOMEM: u64 = 12;
-const NE_BUSY: u64 = 16;
-const NE_BADFD: u64 = 77;
 const KIND_TUN: u64 = 0x6E7574;          // "tun"
 const RTM_GETRULE: u64 = 34;
 // The namespace a request moves a link to, when it names none.
@@ -679,12 +671,11 @@ fn rt_event(n: &mut Net, i: u64, bit: u64, kind: u64)
 /// rt_event for the card's own addresses and routes, which the poll below
 /// finds changed: `sel` 1 is the IPv4 default route through a (the gateway),
 /// 2 the connected route of address a with mask span b, 3 the IPv4 address a
-/// with span b, 4 the IPv6 address a:iid/64 with scope b, 5 the IPv6 route
-/// a::/b through gateway c (0: on the link), 6 row a of the routes put in by
-/// hand (src/routes.bastio). Other sel: kind picks link or
-/// address of interface i.
+/// with span b, 4 row a of our IPv6 addresses, 5 row a of the IPv6 routes
+/// (src/v6tab.bastio), 6 row a of the routes put in by hand
+/// (src/routes.bastio). Other sel: kind picks link or address of interface i.
 fn rt_event_x(n: &mut Net, i: u64, bit: u64, kind: u64, sel: u64, a: u64, b: u64, c: u64)
-  requires net_ok(n) && i < IFN && bit > 0 && (sel != 2 || (b > 0 && b <= 4294967296)) && (sel != 3 || (a <= 4294967295 && b > 0 && b <= 4294967296)) && (sel != 5 || b <= 128) && (sel != 6 || a < RTN)
+  requires net_ok(n) && i < IFN && bit > 0 && (sel != 2 || (b > 0 && b <= 4294967296)) && (sel != 3 || (a <= 4294967295 && b > 0 && b <= 4294967296)) && (sel != 4 || a < A6N) && (sel != 5 || a < R6N) && (sel != 6 || a < RTN)
   ensures net_ok(n)
 {
   let ns = iw(n, i, IF_NS);
@@ -716,9 +707,9 @@ fn rt_event_x(n: &mut Net, i: u64, bit: u64, kind: u64, sel: u64, a: u64, b: u64
         n.ip = ip;
         n.span = span;
       } else if sel == 4 {
-        nl_addr6_one(&mut n, IF_ETH, kind, a, n.iid, 64, b, 0, 0, 0);
+        nl_addr6_row(&mut n, kind, a, 0, 0, 0);
       } else if sel == 5 {
-        nl_route6(&mut n, kind, a, b, c, 0, 0);
+        nl_route6_row(&mut n, kind, a, 0, 0, 0);
       } else if sel == 6 {
         nl_route_row(&mut n, kind, a, 0, 0, 0);
       } else if kind == RTM_NEWLINK || kind == RTM_DELLINK {
@@ -738,92 +729,229 @@ fn rt_event_x(n: &mut Net, i: u64, bit: u64, kind: u64, sel: u64, a: u64, b: u64
   }
 }
 
-/// RTM_NEWADDR for one IPv6 address hi:lo/plen of interface i.
-fn nl_addr6_one(n: &mut Net, i: u64, kind: u64, hi: u64, lo: u64, plen: u64, scope: u64, flags: u64, seq: u64, port: u64)
+/// How many seconds from now tick `at` is, as Linux writes a lifetime: all
+/// ones for never.
+fn secs_to(now: u64, at: u64) -> u64
+  ensures result <= 4294967295
+{
+  if at == FOREVER_TICKS {
+    return 4294967295;
+  }
+  if at <= now {
+    return 0;
+  }
+  let s = (at - now) / 100;
+  if s > 4294967294 {
+    return 4294967294;
+  }
+  return s;
+}
+
+/// RTM_NEWADDR (or `kind`) for IPv6 address hi:lo/plen of interface i, with
+/// its IFA_F_* flags and how many seconds it is preferred and valid for.
+fn nl_addr6(n: &mut Net, i: u64, kind: u64, hi: u64, lo: u64, plen: u64, scope: u64, ifaf: u64, pref: u64, valid: u64, flags: u64, seq: u64, port: u64)
   requires net_ok(n) && i < IFN
   ensures net_ok(n)
 {
   nl_begin(&mut n, kind, flags, seq, port);
   nl_b(&mut n, 10);                   // ifaddrmsg: AF_INET6
   nl_b(&mut n, plen);
-  nl_b(&mut n, 0x80);                 // IFA_F_PERMANENT
+  nl_b(&mut n, ifaf);
   nl_b(&mut n, scope);
   nl_32(&mut n, if_index(n, i));
   nla_in6(&mut n, IFA_ADDRESS, hi, lo);
-  nla_put32(&mut n, IFA_FLAGS, 0x80);
+  nla_head(&mut n, IFA_CACHEINFO, 16);
+  nl_32(&mut n, pref);
+  nl_32(&mut n, valid);
+  nl_32(&mut n, 0);                   // made and changed: not kept
+  nl_32(&mut n, 0);
+  nla_put32(&mut n, IFA_FLAGS, ifaf);
   nl_end(&mut n);
 }
 
-/// The IPv6 addresses of the card and of lo in namespace 0: ::1 once lo is
-/// up, the card's link-local address and, once a router has advertised a
-/// prefix, its global one.
+/// nl_addr6 for row r of our addresses.
+fn nl_addr6_row(n: &mut Net, kind: u64, r: u64, flags: u64, seq: u64, port: u64)
+  requires net_ok(n) && r < A6N
+  ensures net_ok(n)
+{
+  let i = a6_if(n, r);
+  if i >= IFN {
+    return;
+  }
+  let tok = a6w(n, r, A_TOK);
+  let hi = tok_half(n, tok, 0);
+  let lo = tok_half(n, tok, 1);
+  let mut scope = 0;                  // RT_SCOPE_UNIVERSE
+  if v6_ll(hi) {
+    scope = 253;                      // RT_SCOPE_LINK
+  }
+  let pref = secs_to(n.now, a6w(n, r, A_PREF));
+  let valid = secs_to(n.now, a6w(n, r, A_VALID));
+  nl_addr6(&mut n, i, kind, hi, lo, a6w(n, r, A_PLEN), scope, a6_ifa_flags(n, r), pref, valid, flags, seq, port);
+}
+
+/// The IPv6 addresses of namespace n.ns: ::1 if its lo is up, then the
+/// others.
 fn nl_addrs6(n: &mut Net, seq: u64, port: u64)
   requires net_ok(n)
   ensures net_ok(n)
 {
-  if n.ns != 0 {
-    return;
+  let l = ns_lo(n);
+  if l < IFN && if_up(n, l) {
+    nl_addr6(&mut n, l, RTM_NEWADDR, 0, 1, 128, 254, 0x80, 4294967295, 4294967295, NLM_F_MULTI, seq, port);
   }
-  if if_up(n, 0) && iw(n, 0, IF_KIND) == IFK_LO {
-    nl_addr6_one(&mut n, 0, RTM_NEWADDR, 0, 1, 128, 254, NLM_F_MULTI, seq, port);
-  }
-  if card_live(n.dev) {
-    if n.pfx != 0 {
-      nl_addr6_one(&mut n, IF_ETH, RTM_NEWADDR, n.pfx, n.iid, 64, 0, NLM_F_MULTI, seq, port);
+  let mut r = 0;
+  while r < A6N && r < n.a6_n
+    invariant r <= A6N && net_ok(n)
+  {
+    let i = a6_if(n, r);
+    if i < IFN && iw(n, i, IF_NS) == n.ns {
+      nl_addr6_row(&mut n, RTM_NEWADDR, r, NLM_F_MULTI, seq, port);
     }
-    nl_addr6_one(&mut n, IF_ETH, RTM_NEWADDR, 0xFE80000000000000, n.iid, 64, 253, NLM_F_MULTI, seq, port);
+    r = r + 1;
   }
 }
 
-/// RTM_NEWROUTE for the IPv6 route hi::/plen out of the card, through gw
-/// (gwlo, in fe80::/64) unless gwlo is 0.
-fn nl_route6(n: &mut Net, kind: u64, hi: u64, plen: u64, gwlo: u64, seq: u64, port: u64)
-  requires net_ok(n) && plen <= 128
+/// RTM_NEWROUTE (or `kind`) for row r of the IPv6 routes.
+fn nl_route6_row(n: &mut Net, kind: u64, r: u64, flags: u64, seq: u64, port: u64)
+  requires net_ok(n) && r < R6N
   ensures net_ok(n)
 {
-  nl_begin(&mut n, kind, NLM_F_MULTI, seq, port);
+  let i = r6w(n, r, R_IF);
+  if i >= IFN {
+    return;
+  }
+  let plen = r6w(n, r, R_PLEN);
+  let gw = r6w(n, r, R_GW);
+  nl_begin(&mut n, kind, flags, seq, port);
   nl_b(&mut n, 10);                   // rtmsg: AF_INET6
   nl_b(&mut n, plen);
   nl_b(&mut n, 0);
   nl_b(&mut n, 0);
   nl_b(&mut n, 254);                  // RT_TABLE_MAIN
-  if gwlo == 0 {
-    nl_b(&mut n, 2);                  // RTPROT_KERNEL
-    nl_b(&mut n, 0);                  // RT_SCOPE_UNIVERSE
-  } else {
-    nl_b(&mut n, 9);                  // RTPROT_RA
-    nl_b(&mut n, 0);
-  }
+  nl_b(&mut n, r6w(n, r, R_PROTO));
+  nl_b(&mut n, 0);                    // RT_SCOPE_UNIVERSE
   nl_b(&mut n, 1);                    // RTN_UNICAST
   nl_32(&mut n, 0);
   nla_put32(&mut n, RTA_TABLE, 254);
   if plen > 0 {
-    nla_in6(&mut n, RTA_DST, hi, 0);
+    nla_in6(&mut n, RTA_DST, r6w(n, r, R_HI), r6w(n, r, R_LO));
   }
-  if gwlo != 0 {
-    nla_in6(&mut n, RTA_GATEWAY, 0xFE80000000000000, gwlo);
+  if gw != 0 {
+    nla_in6(&mut n, RTA_GATEWAY, tok_half(n, gw, 0), tok_half(n, gw, 1));
   }
-  nla_put32(&mut n, RTA_OIF, if_index(n, IF_ETH));
-  nla_put32(&mut n, RTA_PRIORITY, 1024);
+  nla_put32(&mut n, RTA_OIF, if_index(n, i));
+  nla_put32(&mut n, RTA_PRIORITY, r6w(n, r, R_PRIO));
+  let until = r6w(n, r, R_UNTIL);
+  nla_head(&mut n, RTA_CACHEINFO, 32);
+  nl_32(&mut n, 0);
+  nl_32(&mut n, 0);
+  if until == FOREVER_TICKS || until <= n.now {
+    nl_32(&mut n, 0);
+  } else {
+    nl_32(&mut n, (until - n.now) % 2147483648);   // when it goes, in hundredths of a second
+  }
+  let mut k = 0;
+  while k < 5
+    invariant k <= 5 && net_ok(n)
+  {
+    nl_32(&mut n, 0);
+    k = k + 1;
+  }
+  let mut pref = 0;                   // RFC 4191: 0 medium, 1 high, 3 low
+  if r6w(n, r, R_PREF) == 0 {
+    pref = 1;
+  } else if r6w(n, r, R_PREF) == 2 {
+    pref = 3;
+  }
+  nla_put8(&mut n, RTA_PREF, pref);
   nl_end(&mut n);
 }
 
-/// The IPv6 routes of namespace 0: the default one through the router that
-/// advertised itself, then the link-local prefix and the advertised one.
+/// The IPv6 routes of namespace n.ns.
 fn nl_routes6(n: &mut Net, seq: u64, port: u64)
   requires net_ok(n)
   ensures net_ok(n)
 {
-  if n.ns != 0 || !card_live(n.dev) {
-    return;
+  let mut r = 0;
+  while r < R6N && r < n.r6_n
+    invariant r <= R6N && net_ok(n)
+  {
+    if r6w(n, r, R_NS) == n.ns % NNET + 1 {
+      nl_route6_row(&mut n, RTM_NEWROUTE, r, NLM_F_MULTI, seq, port);
+    }
+    r = r + 1;
   }
-  if n.rtr_mac != 0 && n.rtr_lo != 0 {
-    nl_route6(&mut n, RTM_NEWROUTE, 0, 0, n.rtr_lo, seq, port);
+}
+
+/// RTM_GETROUTE of one IPv6 destination: the way there as one RTM_NEWROUTE,
+/// or an errno.
+fn rt_getroute6(n: &mut Net, b: &Bytes, at: u64, end: u64, seq: u64, port: u64) -> u64
+  requires net_ok(n) && at + 28 <= end && end <= blen(b)
+  ensures net_ok(n)
+{
+  let d = nla_find(b, at + 28, end, RTA_DST);
+  if nla_len(b, d) != 16 {
+    return NE_INVAL;
   }
-  if n.pfx != 0 {
-    nl_route6(&mut n, RTM_NEWROUTE, n.pfx, 64, 0, seq, port);
+  let hi = be64(b, d);
+  let lo = be64(b, d + 8);
+  let mut zone = 0;
+  if v6_ll(hi) || v6_mc(hi) {
+    let x = nla_u32(b, at + 28, end, RTA_OIF, 0);
+    let mut i = NO_IF;
+    if x == 0 {
+      i = if_default(n, n.ns);
+    } else {
+      i = if_of_index(n, n.ns, x);
+    }
+    if i >= IFN {
+      return NE_NETUNREACH;
+    }
+    zone = i + 1;
   }
-  nl_route6(&mut n, RTM_NEWROUTE, 0xFE80000000000000, 64, 0, seq, port);
+  let tok = v6_token(&mut n, hi, lo, zone);
+  if tok == NO_SOCK {
+    return NE_NOMEM;
+  }
+  let mine = v6_own(n, n.ns, tok);
+  let w = way6(n, tok);
+  let mut o = w.ifc;
+  let mut table = 254;
+  if mine {
+    o = ns_lo(n);
+    table = 255;                      // RT_TABLE_LOCAL
+  }
+  if o >= IFN {
+    return NE_NETUNREACH;
+  }
+  let src = src6(n, tok);
+  nl_begin(&mut n, RTM_NEWROUTE, 0, seq, port);
+  nl_b(&mut n, 10);
+  nl_b(&mut n, 128);
+  nl_b(&mut n, 0);
+  nl_b(&mut n, 0);
+  nl_b(&mut n, table);
+  nl_b(&mut n, 2);                    // RTPROT_KERNEL
+  nl_b(&mut n, 0);
+  if mine {
+    nl_b(&mut n, 2);                  // RTN_LOCAL
+  } else {
+    nl_b(&mut n, 1);                  // RTN_UNICAST
+  }
+  nl_32(&mut n, 0x200);               // RTM_F_CLONED
+  nla_put32(&mut n, RTA_TABLE, table);
+  nla_in6(&mut n, RTA_DST, hi, lo);
+  if !mine && w.hop != tok {
+    nla_in6(&mut n, RTA_GATEWAY, tok_half(n, w.hop, 0), tok_half(n, w.hop, 1));
+  }
+  nla_put32(&mut n, RTA_OIF, if_index(n, o));
+  if src != 0 {
+    nla_in6(&mut n, RTA_PREFSRC, tok_half(n, src, 0), tok_half(n, src, 1));
+  }
+  nla_put32(&mut n, RTA_PRIORITY, 0);
+  nl_end(&mut n);
+  return 0;
 }
 
 /// RTM_NEWROUTE: to dst/len through gw (0: on the link) out of interface
@@ -908,6 +1036,9 @@ fn rt_getroute(n: &mut Net, b: &Bytes, at: u64, end: u64, seq: u64, port: u64) -
   requires net_ok(n) && at + 28 <= end && end <= blen(b)
   ensures net_ok(n)
 {
+  if rd8(b, at + 16) == 10 {
+    return rt_getroute6(&mut n, b, at, end, seq, port);
+  }
   let d = nla_find(b, at + 28, end, RTA_DST);
   if nla_len(b, d) != 4 {
     return NE_INVAL;
@@ -1001,10 +1132,10 @@ fn nl_routes(n: &mut Net, seq: u64, port: u64)
 // ---------------------------------------------------------------- the card's changes
 
 /// Tells the netlink listeners what changed in the card's IPv4 address,
-/// netmask, gateway, IPv6 prefix and router since the last call: a DHCP lease
-/// (or the fall back to the static address), a lease lost, a router
-/// advertisement. The old address and routes are withdrawn (RTM_DELADDR,
-/// RTM_DELROUTE) before the new ones are announced.
+/// netmask and gateway since the last call: a DHCP lease (or the fall back to
+/// the static address), a lease lost. The old address and routes are
+/// withdrawn (RTM_DELADDR, RTM_DELROUTE) before the new ones are announced.
+/// The IPv6 ones are told of as they change (src/v6tab.bastio).
 fn rt_poll(n: &mut Net)
   requires net_ok(n)
   ensures net_ok(n)
@@ -1032,36 +1163,6 @@ fn rt_poll(n: &mut Net)
       if gw != 0 {
         rt_event_x(&mut n, IF_ETH, RTNLGRP_IPV4_ROUTE_BIT, RTM_NEWROUTE, 1, gw, 0, 0);
       }
-    }
-  }
-  if !card_live(n.dev) {
-    return;
-  }
-  let pfx = n.pfx;
-  if pfx != n.ev_pfx {
-    let opfx = n.ev_pfx;
-    if opfx != 0 {
-      rt_event_x(&mut n, IF_ETH, RTNLGRP_IPV6_ROUTE_BIT, RTM_DELROUTE, 5, opfx, 64, 0);
-      rt_event_x(&mut n, IF_ETH, RTNLGRP_IPV6_IFADDR_BIT, RTM_DELADDR, 4, opfx, 0, 0);
-    }
-    n.ev_pfx = pfx;
-    if pfx != 0 {
-      rt_event_x(&mut n, IF_ETH, RTNLGRP_IPV6_IFADDR_BIT, RTM_NEWADDR, 4, pfx, 0, 0);
-      rt_event_x(&mut n, IF_ETH, RTNLGRP_IPV6_ROUTE_BIT, RTM_NEWROUTE, 5, pfx, 64, 0);
-    }
-  }
-  let mut rtr = 0;
-  if n.rtr_mac != 0 && n.rtr_lo != 0 {
-    rtr = n.rtr_lo;
-  }
-  if rtr != n.ev_rtr {
-    let ortr = n.ev_rtr;
-    if ortr != 0 {
-      rt_event_x(&mut n, IF_ETH, RTNLGRP_IPV6_ROUTE_BIT, RTM_DELROUTE, 5, 0, 0, ortr);
-    }
-    n.ev_rtr = rtr;
-    if rtr != 0 {
-      rt_event_x(&mut n, IF_ETH, RTNLGRP_IPV6_ROUTE_BIT, RTM_NEWROUTE, 5, 0, 0, rtr);
     }
   }
 }
@@ -1123,6 +1224,27 @@ fn auto_name(n: &Net, ns: u64, kind: u64, klen: u64, half: u64) -> u64
   return 0;
 }
 
+/// Turns interface i on or off. Off, its routes go, and its IPv6 addresses
+/// with them; on, it gets its link-local address back.
+fn if_turn(n: &mut Net, i: u64, up: bool)
+  requires net_ok(n) && i < IFN
+  ensures net_ok(n)
+{
+  let was = if_up(n, i);
+  if up {
+    iset(&mut n, i, IF_FLAGS, IFF_UP);
+    if !was {
+      v6_if_up(&mut n, i);
+    }
+    return;
+  }
+  iset(&mut n, i, IF_FLAGS, 0);
+  rt_flush_if(&mut n, i);
+  if was {
+    v6_flush_if(&mut n, i);
+  }
+}
+
 /// RTM_NEWLINK and RTM_SETLINK (the message at b[at..end]): makes a veth
 /// pair or a bridge, or changes an interface. Returns 0 or an errno.
 /// tgt: the namespace IFLA_NET_NS_PID or _FD names, NS_UNSAID, or NNET if
@@ -1173,11 +1295,7 @@ fn rt_newlink(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64, tgt: u64, ptgt
   }
   // Up or down: ifi_change says which flags ifi_flags sets.
   if rd32(b, at + 28) % 2 == 1 {
-    let up = rd32(b, at + 24) % 2;
-    iset(&mut n, i, IF_FLAGS, up);
-    if up == 0 {
-      rt_flush_if(&mut n, i);
-    }
+    if_turn(&mut n, i, rd32(b, at + 24) % 2 == 1);
   }
   let mtu = nla_u32(b, attrs, end, IFLA_MTU, 0);
   if mtu != 0 && iw(n, i, IF_KIND) == IFK_TUN {
@@ -1330,6 +1448,7 @@ fn rt_move(n: &mut Net, i: u64, tgt: u64) -> u64
     return NE_EXIST;
   }
   rt_flush_if(&mut n, i);
+  v6_flush_if(&mut n, i);
   iset(&mut n, i, IF_NS, tgt);
   if k == IFK_WG {
     wg_rebind(&mut n, i);
@@ -1379,7 +1498,8 @@ fn rt_dellink(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64) -> u64
   return 0;
 }
 
-/// RTM_NEWADDR and RTM_DELADDR: one IPv4 address per interface. Putting in
+/// RTM_NEWADDR and RTM_DELADDR: one IPv4 address per interface (and any
+/// number of IPv6 ones, rt_addr6). Putting in
 /// the one that is there is an error unless flags has NLM_F_REPLACE.
 fn rt_addr(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64, del: bool, flags: u64) -> u64
   requires net_ok(n) && at + 24 <= end && end <= blen(b)
@@ -1388,11 +1508,14 @@ fn rt_addr(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64, del: bool, flags:
   let fam = rd8(b, at + 16);
   let plen = rd8(b, at + 17);
   let i = if_of_index(n, ns, rd32(b, at + 20));
-  if fam != 2 {
+  if fam != 2 && fam != 10 {
     return NE_OPNOTSUPP;
   }
   if i >= IFN {
     return NE_NODEV;
+  }
+  if fam == 10 {
+    return rt_addr6(&mut n, b, at, end, i, del, flags);
   }
   let mut a = nla_find(b, at + 24, end, IFA_LOCAL);
   if nla_len(b, a) < 4 {
@@ -1436,6 +1559,203 @@ fn rt_addr(n: &mut Net, b: &Bytes, at: u64, end: u64, ns: u64, del: bool, flags:
   return 0;
 }
 
+/// When a lifetime of s seconds from now ends (all ones: never).
+fn life_end(now: u64, s: u64) -> u64 {
+  if s >= 4294967295 {
+    return FOREVER_TICKS;
+  }
+  return ticks_on(now, s * 100);
+}
+
+/// rt_addr for an IPv6 address: an interface can have many.
+fn rt_addr6(n: &mut Net, b: &Bytes, at: u64, end: u64, i: u64, del: bool, flags: u64) -> u64
+  requires net_ok(n) && at + 24 <= end && end <= blen(b) && i < IFN
+  ensures net_ok(n)
+{
+  let plen = rd8(b, at + 17);
+  let mut a = nla_find(b, at + 24, end, IFA_LOCAL);
+  if nla_len(b, a) < 16 {
+    a = nla_find(b, at + 24, end, IFA_ADDRESS);
+  }
+  if nla_len(b, a) < 16 || plen > 128 {
+    return NE_INVAL;
+  }
+  let hi = be64(b, a);
+  let lo = be64(b, a + 8);
+  if hi == 0 && lo == 1 {
+    if iw(n, i, IF_KIND) == IFK_LO && !del {
+      return NE_EXIST;                // ::1/128 comes with lo
+    }
+    return NE_ADDRNOTAVAIL;
+  }
+  if v6_mc(hi) || (hi == 0 && lo / 4294967296 <= 65535) {
+    return NE_ADDRNOTAVAIL;           // ::, or an IPv4 address written as an IPv6 one
+  }
+  let tok = v6_token(&mut n, hi, lo, v6_zone(hi, i));
+  if tok == NO_SOCK {
+    return NE_NOMEM;
+  }
+  let r = a6_find(n, i, tok);
+  if del {
+    if r >= A6N || a6w(n, r, A_PLEN) != plen {
+      return NE_ADDRNOTAVAIL;
+    }
+    a6_del(&mut n, r);
+    return 0;
+  }
+  let mut pref = 4294967295;
+  let mut valid = 4294967295;
+  let ca = nla_find(b, at + 24, end, IFA_CACHEINFO);
+  if nla_len(b, ca) >= 16 {
+    pref = rd32(b, ca);
+    valid = rd32(b, ca + 4);
+    if valid == 0 || pref > valid {
+      return NE_INVAL;
+    }
+  }
+  let until = life_end(n.now, valid);
+  let fresh = life_end(n.now, pref);
+  if r < A6N {
+    if flags / NLM_F_REPLACE % 2 == 0 || a6w(n, r, A_PLEN) != plen {
+      return NE_EXIST;
+    }
+    a6set(&mut n, r, A_VALID, until);
+    a6set(&mut n, r, A_PREF, fresh);
+    v6_wake(&mut n, until);
+    rt_event_x(&mut n, i, RTNLGRP_IPV6_IFADDR_BIT, RTM_NEWADDR, 4, r, 0, 0);
+    return 0;
+  }
+  let mut f = 0;
+  if nla_u32(b, at + 24, end, IFA_FLAGS, 0) / IFA_F_NOPREFIXROUTE % 2 == 1 {
+    f = A6_NOPFX;
+  }
+  return a6_add(&mut n, i, hi, lo, plen, f, until, fresh);
+}
+
+/// The route of namespace n.ns to exactly hi:lo/plen with metric prio (0:
+/// any), out of interface o (NO_IF: any) and through gateway gw (0: any); or
+/// R6N.
+fn r6_match(n: &Net, hi: u64, lo: u64, plen: u64, prio: u64, o: u64, gw: u64) -> u64
+  requires net_ok(n)
+  ensures result <= R6N
+{
+  let mut r = 0;
+  while r < R6N && r < n.r6_n
+    invariant r <= R6N
+  {
+    if r6w(n, r, R_NS) == n.ns % NNET + 1 && r6w(n, r, R_HI) == hi && r6w(n, r, R_LO) == lo && r6w(n, r, R_PLEN) == plen
+      && (prio == 0 || r6w(n, r, R_PRIO) == prio) && (o == NO_IF || r6w(n, r, R_IF) == o) && (gw == 0 || r6w(n, r, R_GW) == gw) {
+      return r;
+    }
+    r = r + 1;
+  }
+  return R6N;
+}
+
+/// rt_route for IPv6: a unicast route of the main table, through a gateway,
+/// an interface or both.
+fn rt_route6(n: &mut Net, b: &Bytes, at: u64, end: u64, del: bool, flags: u64) -> u64
+  requires net_ok(n) && at + 28 <= end && end <= blen(b)
+  ensures net_ok(n)
+{
+  let attrs = at + 28;
+  let plen = rd8(b, at + 17);
+  let table = nla_u32(b, attrs, end, RTA_TABLE, rd8(b, at + 20));
+  let kind = rd8(b, at + 23);
+  if plen > 128 || rd8(b, at + 18) != 0 {
+    return NE_INVAL;
+  }
+  if table != 254 && table != 0 {
+    if del {
+      return NE_SRCH;
+    }
+    return NE_OPNOTSUPP;
+  }
+  if (kind != 1 && !(del && kind == 0)) || nla_find(b, attrs, end, RTA_MULTIPATH) != 0 {
+    return NE_OPNOTSUPP;
+  }
+  let mut hi = 0;
+  let mut lo = 0;
+  let da = nla_find(b, attrs, end, RTA_DST);
+  if nla_len(b, da) >= 16 {
+    hi = pfx_hi(be64(b, da), plen);
+    lo = pfx_lo(be64(b, da + 8), plen);
+  } else if plen != 0 {
+    return NE_INVAL;
+  }
+  let mut prio = nla_u32(b, attrs, end, RTA_PRIORITY, 0);
+  let x = nla_u32(b, attrs, end, RTA_OIF, 0);
+  let mut o = NO_IF;
+  if x != 0 {
+    o = if_of_index(n, n.ns, x);
+    if o >= IFN {
+      return NE_NODEV;
+    }
+  }
+  let mut gw = 0;
+  let ga = nla_find(b, attrs, end, RTA_GATEWAY);
+  if nla_len(b, ga) >= 16 {
+    let ghi = be64(b, ga);
+    let glo = be64(b, ga + 8);
+    if ghi != 0 || glo != 0 {
+      if v6_mc(ghi) || (v6_ll(ghi) && o >= IFN && !del) {
+        return NE_INVAL;
+      }
+      let mut zone = 0;
+      if o < IFN {
+        zone = v6_zone(ghi, o);
+      }
+      gw = v6_token(&mut n, ghi, glo, zone);
+      if gw == NO_SOCK {
+        return NE_NOMEM;
+      }
+    }
+  }
+  if del {
+    let r = r6_match(n, hi, lo, plen, prio, o, gw);
+    if r >= R6N {
+      return NE_SRCH;
+    }
+    r6_del(&mut n, r);
+    return 0;
+  }
+  if gw != 0 {
+    // The gateway must be on a link of ours, the named one if one is.
+    if v6_own(n, n.ns, gw) {
+      return NE_INVAL;
+    }
+    let w = way6(n, gw);
+    if w.ifc >= IFN || w.hop != gw || (o < IFN && o != w.ifc) {
+      return 113;                     // EHOSTUNREACH
+    }
+    o = w.ifc;
+  }
+  if o >= IFN {
+    return NE_NODEV;
+  }
+  if !if_up(n, o) {
+    return NE_NETDOWN;
+  }
+  if prio == 0 {
+    prio = R6_PRIO_RA;
+  }
+  let have = r6_match(n, hi, lo, plen, prio, NO_IF, 0);
+  if have < R6N {
+    if flags / 0x200 % 2 == 1 {
+      return NE_EXIST;                // NLM_F_EXCL
+    }
+    if flags / NLM_F_REPLACE % 2 == 1 {
+      r6_del(&mut n, have);
+    }
+  }
+  let mut until = FOREVER_TICKS;
+  let ex = nla_u32(b, attrs, end, RTA_EXPIRES, 0);
+  if ex != 0 {
+    until = life_end(n.now, ex);
+  }
+  return r6_add(&mut n, o, hi, lo, plen, gw, prio, rd8(b, at + 21), until);
+}
+
 /// RTM_NEWROUTE and RTM_DELROUTE. A default route through a gateway is the
 /// namespace's (not namespace 0's, which DHCP gives); any other goes to the
 /// table of src/routes.bastio.
@@ -1443,6 +1763,9 @@ fn rt_route(n: &mut Net, b: &Bytes, at: u64, end: u64, del: bool, flags: u64) ->
   requires net_ok(n) && at + 28 <= end && end <= blen(b)
   ensures net_ok(n)
 {
+  if rd8(b, at + 16) == 10 {
+    return rt_route6(&mut n, b, at, end, del, flags);
+  }
   if rd8(b, at + 16) != 2 {
     return NE_OPNOTSUPP;
   }
@@ -2240,12 +2563,7 @@ fn nic_if_set_up(c: &mut Nic, i: u64, up: bool)
     Nic::None => { c = Nic::None; },
     Nic::Up(mut n) => {
       if 2 <= i && i < IFN && iw(n, i, IF_KIND) != IFK_FREE {
-        if up {
-          iset(&mut n, i, IF_FLAGS, IFF_UP);
-        } else {
-          iset(&mut n, i, IF_FLAGS, 0);
-          rt_flush_if(&mut n, i);
-        }
+        if_turn(&mut n, i, up);
       }
       c = Nic::Up(n);
     },

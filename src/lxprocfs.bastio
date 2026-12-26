@@ -2491,6 +2491,116 @@ fn put_ip_hex(o: &mut Bytes, at: u64, ip: u64) -> u64
   return put_hx(&mut o, at, sw, 8);
 }
 
+/// Address ip as /proc/net/tcp6 writes one: four 32-bit words in this
+/// machine's byte order. A token is the IPv6 address it stands for, 0 is ::,
+/// any other an IPv4 address as ::ffff:a.b.c.d.
+fn put_ip6_hex(k: &Kernel, o: &mut Bytes, at: u64, ip: u64) -> u64
+  requires kok(k) && blen(o) == PROC_OUT && at <= PROC_OUT
+  ensures blen(o) == PROC_OUT && result <= PROC_OUT
+{
+  if is_v6tok(ip) {
+    let hi = nic_v6_addr(k.nic, ip, 0);
+    let lo = nic_v6_addr(k.nic, ip, 1);
+    let a = put_ip_hex(&mut o, at, hi / 4294967296);
+    let b = put_ip_hex(&mut o, a, hi % 4294967296);
+    let c = put_ip_hex(&mut o, b, lo / 4294967296);
+    return put_ip_hex(&mut o, c, lo % 4294967296);
+  }
+  let a = put_hx16(&mut o, at, 0);
+  if ip == 0 {
+    return put_hx16(&mut o, a, 0);
+  }
+  let b = put_ip_hex(&mut o, a, 65535);
+  return put_ip_hex(&mut o, b, ip);
+}
+
+/// address:port in a line of /proc/net/tcp or udp (v6: of tcp6 or udp6).
+fn put_sock_addr(k: &Kernel, o: &mut Bytes, at: u64, ip: u64, port: u64, v6: bool) -> u64
+  requires kok(k) && blen(o) == PROC_OUT && at <= PROC_OUT
+  ensures blen(o) == PROC_OUT && result <= PROC_OUT
+{
+  let mut a = at;
+  if v6 {
+    a = put_ip6_hex(k, &mut o, a, ip);
+  } else {
+    a = put_ip_hex(&mut o, a, ip);
+  }
+  a = put_c(&mut o, a, 58);
+  a = put_hx(&mut o, a, port, 4);
+  return put_c(&mut o, a, 32);
+}
+
+/// Is a socket of family fam (FAM_*) with these addresses listed among the
+/// IPv6 ones?
+fn row_is_v6(fam: u64, lip: u64, rip: u64) -> bool {
+  return fam != FAM_V4 || is_v6tok(lip) || is_v6tok(rip);
+}
+
+/// The lines of /proc/net/udp (v6: of udp6) after its header, from o[at]:
+/// one for each UDP socket of namespace ns. The owner and inode are not kept.
+fn udp_lines(k: &Kernel, o: &mut Bytes, at: u64, ns: u64, v6: bool) -> u64
+  requires kok(k) && blen(o) == PROC_OUT && at <= PROC_OUT
+  ensures blen(o) == PROC_OUT && result <= PROC_OUT
+{
+  let mut a = at;
+  let mut t = 0;
+  let mut row = 0;
+  while t < SOCKS && a + 240 < PROC_OUT
+    invariant t <= SOCKS && row <= t && a <= PROC_OUT && blen(o) == PROC_OUT
+  {
+    let lip = sock_row(k.nic, t, ns, 3);
+    let rip = sock_row(k.nic, t, ns, 4);
+    if sock_row(k.nic, t, ns, 0) == 1 && row_is_v6(sock_row(k.nic, t, ns, 6), lip, rip) == v6 {
+      a = put_s(&mut o, a, "  ");
+      a = put_n(&mut o, a, row);
+      a = put_s(&mut o, a, ": ");
+      a = put_sock_addr(k, &mut o, a, lip, sock_row(k.nic, t, ns, 1), v6);
+      a = put_sock_addr(k, &mut o, a, rip, sock_row(k.nic, t, ns, 5), v6);
+      if rip != 0 {
+        a = put_s(&mut o, a, "01 00000000:");
+      } else {
+        a = put_s(&mut o, a, "07 00000000:");
+      }
+      a = put_hx(&mut o, a, sock_row(k.nic, t, ns, 2), 8);
+      a = put_s(&mut o, a, " 00:00000000 00000000     0        0 0 2 0000000000000000 0\n");
+      row = row + 1;
+    }
+    t = t + 1;
+  }
+  return a;
+}
+
+/// The lines of /proc/net/tcp (v6: of tcp6) after its header, from o[at]:
+/// one for each connection of namespace ns. The queues, timers, owner and
+/// inode are not kept per connection.
+fn tcp_lines(k: &Kernel, o: &mut Bytes, at: u64, ns: u64, v6: bool) -> u64
+  requires kok(k) && blen(o) == PROC_OUT && at <= PROC_OUT
+  ensures blen(o) == PROC_OUT && result <= PROC_OUT
+{
+  let mut a = at;
+  let mut t = 0;
+  let mut row = 0;
+  while t < TCBS && a + 240 < PROC_OUT
+    invariant t <= TCBS && row <= t && a <= PROC_OUT && blen(o) == PROC_OUT
+  {
+    let st = tcp_row(k.nic, t, ns, 0);
+    let lip = tcp_row(k.nic, t, ns, 4);
+    let rip = tcp_row(k.nic, t, ns, 2);
+    if st != 0 && row_is_v6(tcp_row(k.nic, t, ns, 5), lip, rip) == v6 {
+      a = put_s(&mut o, a, "  ");
+      a = put_n(&mut o, a, row);
+      a = put_s(&mut o, a, ": ");
+      a = put_sock_addr(k, &mut o, a, lip, tcp_row(k.nic, t, ns, 1), v6);
+      a = put_sock_addr(k, &mut o, a, rip, tcp_row(k.nic, t, ns, 3), v6);
+      a = put_hx(&mut o, a, st, 2);
+      a = put_s(&mut o, a, " 00000000:00000000 00:00000000 00000000     0        0 0 1 0000000000000000 100 0 0 10 0\n");
+      row = row + 1;
+    }
+    t = t + 1;
+  }
+  return a;
+}
+
 /// Interface slot i's name at o[at..]. Returns the new end.
 fn put_ifname(k: &Kernel, o: &mut Bytes, at: u64, i: u64) -> u64
   requires kok(k) && blen(o) == PROC_OUT && at <= PROC_OUT && i < IFN
@@ -3260,47 +3370,77 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
       return a;
     }
     if what == SY_NETIF6 {
-      // The IPv6 addresses (src/net6.bastio): ::1 on lo, and on the card
-      // its global address once a router advertised a prefix, and its
-      // link-local one. Only the first network namespace has them.
+      // The IPv6 addresses of the reader's network namespace (src/v6tab.bastio):
+      // ::1 on lo, then the others.
       let ns = net_ns(k, pid);
       let mut a = 0;
-      if ns == 0 {
+      let lo = nic_if_by_name(k.nic, ns, NAME_LO, 0);
+      if lo < IFN && nic_if_flags(k.nic, lo) % 2 == 1 {
         a = put_s(&mut o, a, "00000000000000000000000000000001 01 80 10 80       lo\n");
-        if nic_v6_state(k.nic, 3) == 1 {
-          let pfx = nic_v6_state(k.nic, 0);
-          let iid = nic_v6_state(k.nic, 1);
-          if pfx != 0 {
-            a = put_hx16(&mut o, a, pfx);
-            a = put_hx16(&mut o, a, iid);
-            a = put_s(&mut o, a, " 02 40 00 80     eth0\n");
-          }
-          a = put_s(&mut o, a, "fe80000000000000");
-          a = put_hx16(&mut o, a, iid);
-          a = put_s(&mut o, a, " 02 40 20 80     eth0\n");
+      }
+      let mut r = 0;
+      while r < A6N && a + 160 < PROC_OUT
+        invariant r <= A6N && a <= PROC_OUT && blen(o) == PROC_OUT && kok(k)
+      {
+        let idx = nic_a6_row(k.nic, ns, r, 0);
+        let sl = nic_a6_row(k.nic, ns, r, 6);
+        if idx != 0 && sl < IFN {
+          a = put_hx16(&mut o, a, nic_a6_row(k.nic, ns, r, 4));
+          a = put_hx16(&mut o, a, nic_a6_row(k.nic, ns, r, 5));
+          a = put_c(&mut o, a, 32);
+          a = put_hx(&mut o, a, idx % 256, 2);
+          a = put_c(&mut o, a, 32);
+          a = put_hx(&mut o, a, nic_a6_row(k.nic, ns, r, 1), 2);
+          a = put_c(&mut o, a, 32);
+          a = put_hx(&mut o, a, nic_a6_row(k.nic, ns, r, 2), 2);
+          a = put_c(&mut o, a, 32);
+          a = put_hx(&mut o, a, nic_a6_row(k.nic, ns, r, 3), 2);
+          a = put_s(&mut o, a, "     ");
+          a = put_ifname(k, &mut o, a, sl);
+          a = put_c(&mut o, a, 10);
         }
+        r = r + 1;
       }
       return a;
     }
     if what == SY_NETV6RT {
-      // The IPv6 routes: lo, the card's prefixes and the default router.
+      // The IPv6 routes of the reader's network namespace, and ::1's.
       let ns = net_ns(k, pid);
       let mut a = 0;
-      if ns == 0 {
-        if nic_v6_state(k.nic, 3) == 1 {
-          let pfx = nic_v6_state(k.nic, 0);
-          let rtr = nic_v6_state(k.nic, 2);
-          if pfx != 0 {
-            a = put_hx16(&mut o, a, pfx);
-            a = put_s(&mut o, a, "0000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001     eth0\n");
+      let mut r = 0;
+      while r < R6N && a + 320 < PROC_OUT
+        invariant r <= R6N && a <= PROC_OUT && blen(o) == PROC_OUT && kok(k)
+      {
+        let sl = nic_r6_row(k.nic, ns, r, 7);
+        if nic_r6_row(k.nic, ns, r, 0) != 0 && sl < IFN {
+          let ghi = nic_r6_row(k.nic, ns, r, 4);
+          let glo = nic_r6_row(k.nic, ns, r, 5);
+          a = put_hx16(&mut o, a, nic_r6_row(k.nic, ns, r, 1));
+          a = put_hx16(&mut o, a, nic_r6_row(k.nic, ns, r, 2));
+          a = put_c(&mut o, a, 32);
+          a = put_hx(&mut o, a, nic_r6_row(k.nic, ns, r, 3), 2);
+          a = put_s(&mut o, a, " 00000000000000000000000000000000 00 ");
+          a = put_hx16(&mut o, a, ghi);
+          a = put_hx16(&mut o, a, glo);
+          a = put_c(&mut o, a, 32);
+          a = put_hx(&mut o, a, nic_r6_row(k.nic, ns, r, 6), 8);
+          a = put_s(&mut o, a, " 00000001 00000000 ");
+          let mut rtf = 1;                    // RTF_UP, RTF_GATEWAY, RTF_ADDRCONF
+          if ghi != 0 || glo != 0 {
+            rtf = 3;
           }
-          a = put_s(&mut o, a, "fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001     eth0\n");
-          if rtr != 0 {
-            a = put_s(&mut o, a, "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe80000000000000");
-            a = put_hx16(&mut o, a, rtr);
-            a = put_s(&mut o, a, " 00000400 00000001 00000000 00000003     eth0\n");
+          if nic_r6_row(k.nic, ns, r, 8) == 1 {
+            rtf = rtf + 0x40000;
           }
+          a = put_hx(&mut o, a, rtf, 8);
+          a = put_s(&mut o, a, "     ");
+          a = put_ifname(k, &mut o, a, sl);
+          a = put_c(&mut o, a, 10);
         }
+        r = r + 1;
+      }
+      let lo = nic_if_by_name(k.nic, ns, NAME_LO, 0);
+      if lo < IFN && nic_if_flags(k.nic, lo) % 2 == 1 && a + 320 < PROC_OUT {
         a = put_s(&mut o, a, "00000000000000000000000000000001 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000001 00000000 80200001       lo\n");
       }
       return a;
@@ -3418,35 +3558,15 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
       return a;
     }
     if what == SY_NETUDP6 {
-      // IPv6 datagram sockets run over the IPv4 stack, so /proc/net/udp
-      // lists them; this table has only its header.
-      return put_s(&mut o, 0, "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
+      // The AF_INET6 sockets, as udp_lines writes them.
+      let ns = net_ns(k, pid);
+      let a = put_s(&mut o, 0, "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
+      return udp_lines(k, &mut o, a, ns, true);
     }
     if what == SY_NETUDP {
-      // One line per UDP socket of the reader's network namespace: the
-      // local port and the datagrams waiting. Sockets are not connected
-      // in this table, so the remote address reads 0, and the owner and
-      // inode are not kept.
       let ns = net_ns(k, pid);
-      let mut a = put_s(&mut o, 0, "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
-      let mut t = 0;
-      let mut row = 0;
-      while t < SOCKS && a + 160 < PROC_OUT
-        invariant t <= SOCKS && row <= t && a <= PROC_OUT && blen(o) == PROC_OUT && kok(k)
-      {
-        if sock_row(k.nic, t, ns, 0) == 1 {
-          a = put_s(&mut o, a, "  ");
-          a = put_n(&mut o, a, row);
-          a = put_s(&mut o, a, ": 00000000:");
-          a = put_hx(&mut o, a, sock_row(k.nic, t, ns, 1), 4);
-          a = put_s(&mut o, a, " 00000000:0000 07 00000000:");
-          a = put_hx(&mut o, a, sock_row(k.nic, t, ns, 2), 8);
-          a = put_s(&mut o, a, " 00:00000000 00000000     0        0 0 2 0000000000000000 0\n");
-          row = row + 1;
-        }
-        t = t + 1;
-      }
-      return a;
+      let a = put_s(&mut o, 0, "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
+      return udp_lines(k, &mut o, a, ns, false);
     }
     if what >= SY_FI && what < SY_FI + NPROC * LXNFD {
       return fdinfo_out(&mut k, (what - SY_FI) / LXNFD, (what - SY_FI) % LXNFD, &mut o);
@@ -3760,40 +3880,15 @@ fn proc_text(k: &mut Kernel, pid: u64, f: u64, o: &mut Bytes) -> u64
     return 0;                               // no loadable modules
   }
   if what == PF_NETTCP6 && p == 0 {
-    // IPv6 sockets run over the IPv4 stack (src/net6.bastio), so they are
-    // listed in /proc/net/tcp; this table only has its header.
-    return put_s(&mut o, 0, "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+    // The connections of AF_INET6 sockets, and those between IPv6 addresses.
+    let ns = net_ns(k, pid);
+    let a = put_s(&mut o, 0, "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+    return tcp_lines(k, &mut o, a, ns, true);
   }
   if what == PF_NETTCP && p == 0 {
-    // One line per connection of the reader's network namespace; the
-    // queues, timers, owner and inode are not kept per connection.
     let ns = net_ns(k, pid);
-    let mut a = put_s(&mut o, 0, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
-    let mut t = 0;
-    let mut row = 0;
-    while t < TCBS && a + 160 < PROC_OUT
-      invariant t <= TCBS && row <= t && a <= PROC_OUT && blen(o) == PROC_OUT && kok(k)
-    {
-      let st = tcp_row(k.nic, t, ns, 0);
-      if st != 0 {
-        a = put_s(&mut o, a, "  ");
-        a = put_n(&mut o, a, row);
-        a = put_s(&mut o, a, ": ");
-        a = put_ip_hex(&mut o, a, tcp_row(k.nic, t, ns, 4));
-        a = put_c(&mut o, a, 58);
-        a = put_hx(&mut o, a, tcp_row(k.nic, t, ns, 1), 4);
-        a = put_c(&mut o, a, 32);
-        a = put_ip_hex(&mut o, a, tcp_row(k.nic, t, ns, 2));
-        a = put_c(&mut o, a, 58);
-        a = put_hx(&mut o, a, tcp_row(k.nic, t, ns, 3), 4);
-        a = put_c(&mut o, a, 32);
-        a = put_hx(&mut o, a, st, 2);
-        a = put_s(&mut o, a, " 00000000:00000000 00:00000000 00000000     0        0 0 1 0000000000000000 100 0 0 10 0\n");
-        row = row + 1;
-      }
-      t = t + 1;
-    }
-    return a;
+    let a = put_s(&mut o, 0, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+    return tcp_lines(k, &mut o, a, ns, false);
   }
   if what == PF_NETDEV && p == 0 {
     // One line per interface of the reader's network namespace. Only the

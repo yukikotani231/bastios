@@ -431,7 +431,7 @@ fn v6_label(hi: u64) -> u64 {
 
 // ---------------------------------------------------------------- our addresses
 
-fn aw(n: &Net, r: u64, f: u64) -> u64
+fn a6w(n: &Net, r: u64, f: u64) -> u64
   requires net_ok(n) && r < A6N && f < A6W
 {
   if r * A6W + f < len(n.a6) {
@@ -440,7 +440,7 @@ fn aw(n: &Net, r: u64, f: u64) -> u64
   return 0;
 }
 
-fn aset(n: &mut Net, r: u64, f: u64, v: u64)
+fn a6set(n: &mut Net, r: u64, f: u64, v: u64)
   requires net_ok(n) && r < A6N && f < A6W
   ensures net_ok(n)
 {
@@ -454,7 +454,7 @@ fn a6_if(n: &Net, r: u64) -> u64
   requires net_ok(n) && r < A6N
   ensures result == NO_IF || result < IFN
 {
-  let i = aw(n, r, A_IF);
+  let i = a6w(n, r, A_IF);
   if i == 0 || i > IFN {
     return NO_IF;
   }
@@ -467,7 +467,7 @@ fn a6_live(n: &Net, r: u64, ns: u64) -> bool
   requires net_ok(n) && r < A6N
 {
   let i = a6_if(n, r);
-  return i < IFN && iw(n, i, IF_NS) == ns && if_up(n, i) && aw(n, r, A_FLAGS) / A6_DUP % 2 == 0;
+  return i < IFN && iw(n, i, IF_NS) == ns && if_up(n, i) && a6w(n, r, A_FLAGS) / A6_DUP % 2 == 0;
 }
 
 /// Is token tok one of namespace ns's own addresses? (::1 always is.)
@@ -485,7 +485,7 @@ fn v6_own(n: &Net, ns: u64, tok: u64) -> bool
   while r < A6N && r < n.a6_n
     invariant r <= A6N
   {
-    if aw(n, r, A_TOK) == tok && a6_live(n, r, ns) {
+    if a6w(n, r, A_TOK) == tok && a6_live(n, r, ns) {
       return true;
     }
     r = r + 1;
@@ -502,7 +502,7 @@ fn a6_find(n: &Net, i: u64, tok: u64) -> u64
   while r < A6N && r < n.a6_n
     invariant r <= A6N
   {
-    if a6_if(n, r) == i && i < IFN && aw(n, r, A_TOK) == tok {
+    if a6_if(n, r) == i && i < IFN && a6w(n, r, A_TOK) == tok {
       return r;
     }
     r = r + 1;
@@ -510,8 +510,10 @@ fn a6_find(n: &Net, i: u64, tok: u64) -> u64
   return A6N;
 }
 
-/// A free row of n.a6, which grows for it; A6N if there is none.
-fn a6_free(n: &mut Net) -> u64
+/// A free row of n.a6 for an address in namespace ns, growing the table for
+/// it; A6N if there is none. The last eighth is namespace 0's: what a program
+/// may do in namespaces of its own must not keep the machine's addresses out.
+fn a6_free(n: &mut Net, ns: u64) -> u64
   requires net_ok(n)
   ensures net_ok(n) && result <= A6N
 {
@@ -520,7 +522,7 @@ fn a6_free(n: &mut Net) -> u64
   while r < A6N && r < cap
     invariant r <= A6N && net_ok(n)
   {
-    if aw(n, r, A_IF) == 0 {
+    if a6w(n, r, A_IF) == 0 && (ns == 0 || r < A6N - A6N / 8) {
       if n.a6_n <= r {
         n.a6_n = r + 1;
       }
@@ -528,7 +530,7 @@ fn a6_free(n: &mut Net) -> u64
     }
     r = r + 1;
   }
-  if cap >= A6N {
+  if cap >= A6N || (ns != 0 && cap >= A6N - A6N / 8) {
     return A6N;
   }
   let mut want = cap * 2;
@@ -564,17 +566,17 @@ fn a6_add(n: &mut Net, i: u64, hi: u64, lo: u64, plen: u64, flags: u64, valid: u
   if a6_find(n, i, tok) < A6N {
     return NE_EXIST;
   }
-  let r = a6_free(&mut n);
+  let r = a6_free(&mut n, iw(n, i, IF_NS));
   if r >= A6N {
     return NE_NOMEM;
   }
-  aset(&mut n, r, A_TOK, tok);
-  aset(&mut n, r, A_PLEN, plen);
-  aset(&mut n, r, A_FLAGS, flags);
-  aset(&mut n, r, A_VALID, valid);
-  aset(&mut n, r, A_PREF, pref);
-  aset(&mut n, r, A_DAD, 0);
-  aset(&mut n, r, A_IF, i + 1);
+  a6set(&mut n, r, A_TOK, tok);
+  a6set(&mut n, r, A_PLEN, plen);
+  a6set(&mut n, r, A_FLAGS, flags);
+  a6set(&mut n, r, A_VALID, valid);
+  a6set(&mut n, r, A_PREF, pref);
+  a6set(&mut n, r, A_DAD, 0);
+  a6set(&mut n, r, A_IF, i + 1);
   tok_pin(&mut n, tok, false);
   v6_wake(&mut n, valid);
   rt_event_x(&mut n, i, RTNLGRP_IPV6_IFADDR_BIT, RTM_NEWADDR, 4, r, 0, 0);
@@ -598,11 +600,11 @@ fn a6_del(n: &mut Net, r: u64)
     return;
   }
   rt_event_x(&mut n, i, RTNLGRP_IPV6_IFADDR_BIT, RTM_DELADDR, 4, r, 0, 0);
-  let tok = aw(n, r, A_TOK);
-  let plen = aw(n, r, A_PLEN);
+  let tok = a6w(n, r, A_TOK);
+  let plen = a6w(n, r, A_PLEN);
   let hi = tok_half(n, tok, 0);
   let lo = tok_half(n, tok, 1);
-  aset(&mut n, r, A_IF, 0);
+  a6set(&mut n, r, A_IF, 0);
   tok_pin(&mut n, tok, true);
   if plen >= 128 {
     return;
@@ -613,8 +615,8 @@ fn a6_del(n: &mut Net, r: u64)
   while k < A6N && k < n.a6_n
     invariant k <= A6N && net_ok(n) && i < IFN
   {
-    if a6_if(n, k) == i && aw(n, k, A_PLEN) == plen {
-      let t = aw(n, k, A_TOK);
+    if a6_if(n, k) == i && a6w(n, k, A_PLEN) == plen {
+      let t = a6w(n, k, A_TOK);
       if pfx_hi(tok_half(n, t, 0), plen) == phi && pfx_lo(tok_half(n, t, 1), plen) == plo {
         return;
       }
@@ -649,6 +651,25 @@ fn v6_flush_if(n: &mut Net, i: u64)
       r6_del(&mut n, w);
     }
     w = w + 1;
+  }
+}
+
+/// Interface i has come up: it gets its link-local address (RFC 4862 5.3),
+/// and routers on the card's link are asked for again.
+fn v6_if_up(n: &mut Net, i: u64)
+  requires net_ok(n) && i < IFN
+  ensures net_ok(n)
+{
+  let k = iw(n, i, IF_KIND);
+  if i == IF_ETH {
+    if card_live(n.dev) {
+      a6_add(&mut n, i, LL_HI, n.iid, 64, 0, FOREVER_TICKS, FOREVER_TICKS);
+      n.rs_n = 0;
+      n.rs_until = n.now;
+      v6_wake(&mut n, n.now);
+    }
+  } else if k == IFK_VETH || k == IFK_BRIDGE {
+    a6_add(&mut n, i, LL_HI, v6_iid(iw(n, i, IF_MAC)), 64, 0, FOREVER_TICKS, FOREVER_TICKS);
   }
 }
 
@@ -701,8 +722,9 @@ fn r6_find(n: &Net, i: u64, hi: u64, lo: u64, plen: u64, gw: u64, prio: u64) -> 
   return R6N;
 }
 
-/// A free row of n.r6, which grows for it; R6N if there is none.
-fn r6_free(n: &mut Net) -> u64
+/// A free row of n.r6 for namespace ns, as a6_free finds one of n.a6; R6N if
+/// there is none.
+fn r6_free(n: &mut Net, ns: u64) -> u64
   requires net_ok(n)
   ensures net_ok(n) && result <= R6N
 {
@@ -711,7 +733,7 @@ fn r6_free(n: &mut Net) -> u64
   while r < R6N && r < cap
     invariant r <= R6N && net_ok(n)
   {
-    if r6w(n, r, R_NS) == 0 {
+    if r6w(n, r, R_NS) == 0 && (ns == 0 || r < R6N - R6N / 8) {
       if n.r6_n <= r {
         n.r6_n = r + 1;
       }
@@ -719,7 +741,7 @@ fn r6_free(n: &mut Net) -> u64
     }
     r = r + 1;
   }
-  if cap >= R6N {
+  if cap >= R6N || (ns != 0 && cap >= R6N - R6N / 8) {
     return R6N;
   }
   let mut want = cap * 2;
@@ -754,7 +776,7 @@ fn r6_add(n: &mut Net, i: u64, hi: u64, lo: u64, plen: u64, gw: u64, prio: u64, 
     v6_wake(&mut n, until);
     return 0;
   }
-  let r = r6_free(&mut n);
+  let r = r6_free(&mut n, iw(n, i, IF_NS));
   if r >= R6N {
     return NE_NOSPC;
   }
@@ -911,7 +933,7 @@ fn src6(n: &Net, dst: u64) -> u64
   while r < A6N && r < n.a6_n
     invariant r <= A6N && (best == 0 || is_tok(best)) && score <= 8192
   {
-    let t = aw(n, r, A_TOK);
+    let t = a6w(n, r, A_TOK);
     let i = a6_if(n, r);
     if a6_live(n, r, n.ns) && is_v6tok(t) && i < IFN && (zone == 0 || zone == i + 1) {
       let ahi = tok_half(n, t, 0);
@@ -919,7 +941,7 @@ fn src6(n: &Net, dst: u64) -> u64
       if v6_ll(ahi) == near {
         s = s + 4096;
       }
-      if n.now < aw(n, r, A_PREF) {
+      if n.now < a6w(n, r, A_PREF) {
         s = s + 2048;
       }
       if i == w.ifc {

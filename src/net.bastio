@@ -723,7 +723,8 @@ fn can_reach(n: &Net, ip: u64) -> bool
     return true;
   }
   if is_v6tok(ip) {
-    return way6(n, ip).ifc != NO_IF && src6(n, ip) != 0;
+    let w = way6(n, ip);
+    return w.ifc != NO_IF && src6(n, ip) != 0;
   }
   if route_if(n, ip) < IFN {
     return true;
@@ -3518,7 +3519,9 @@ fn sock_port(c: &Nic, s: u64) -> u64
 
 /// What /proc/net/udp shows of socket s in network namespace ns: field 0 is
 /// 1 if it is shown (open, not a raw socket, in ns), 0 if not; field 1 is
-/// its local port and field 2 the datagrams queued to read.
+/// its local port, field 2 the datagrams queued to read, 3 the address it is
+/// bound to, 4 the one it is connected to, 5 the port there and 6 the FAM_*
+/// it takes.
 fn sock_row(c: &Nic, s: u64, ns: u64, f: u64) -> u64
   requires nic_ok(c)
   ensures result <= 4294967295
@@ -3537,6 +3540,18 @@ fn sock_row(c: &Nic, s: u64, ns: u64, f: u64) -> u64
       }
       if f == 2 && sk_get(n, s, S_COUNT) <= 4294967295 {
         return sk_get(n, s, S_COUNT);
+      }
+      if f == 3 {
+        return sk_get(n, s, S_LIP) % 4294967296;
+      }
+      if f == 4 {
+        return sk_get(n, s, S_CONN) / 65536 % 4294967296;
+      }
+      if f == 5 {
+        return sk_get(n, s, S_CONN) % 65536;
+      }
+      if f == 6 {
+        return sk_get(n, s, S_FAM) % 256;
       }
       return 0;
     },

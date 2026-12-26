@@ -285,7 +285,7 @@ fn wg_open_socket(n: &mut Net, i: u64, port: u64) -> u64
     n.ns = was;
     return SOCKS;
   }
-  if !udp_bind(&mut n, s, port) {
+  if !udp_bind(&mut n, s, 0, port) {
     sk_set(&mut n, s, S_OPEN, 0);
     sk_set(&mut n, s, S_PORT, 0);
     n.ns = was;
