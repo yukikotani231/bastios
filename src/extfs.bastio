@@ -94,7 +94,7 @@ fn xd_write(v: &mut Vfs, m: u64, off: u64, n: u64) -> bool
   if n > 4096 || off > size || n > size - off || base > FILE_MAX || off > FILE_MAX {
     return false;
   }
-  if xm_get(v, m, XM_KIND) == XD_PART {
+  if xm_get(v, m, XM_KIND) == XD_PART && m < XM_N {
     return xd_put_sectors(&mut v, m, dev, off, n);
   }
   let mut put = NO_FILE;
@@ -317,7 +317,7 @@ fn ex_name(v: &mut Vfs, a: ExAt, n: u64) -> ExName
   let mut cut = a.p;
   let mut i = a.p;
   while i < n
-    invariant a.p <= cut && cut <= n && i <= n && n <= XBUF && vfs_ok(v)
+    invariant a.p <= cut && cut <= n && a.p <= i && i <= n && n <= XBUF && vfs_ok(v)
   {
     if bget(v.xfer, i) == 47 {
       cut = i + 1;
