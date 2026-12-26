@@ -2844,6 +2844,35 @@ def run(name, firmware, usb=False, nvme=False, stick=None, diag=False):
         mark = len(out)
         q.stdin.write(b"\r"); q.stdin.flush()
         until(b"# ", mark)
+        # /etc/bwm.autolock (seconds without input) locks the screen by itself; Enter unlocks (root has no password in this image).
+        mark = len(out)
+        q.stdin.write(b"printf 4 > /etc/bwm.autolock; bwm -n -c bterm\r"); q.stdin.flush()
+        good = until(b"bterm: window", mark)
+        if good:
+            def lock_word2():
+                w, h, px = screendump()
+                return screen_text_at(px, w, (w - 280) // 2 + (280 - 48) // 2, (h - 110) // 2 + 30, 6, 1)[0].strip()
+            end = time.time() + 20
+            word = lock_word2()
+            while word != "Locked" and time.time() < end:
+                time.sleep(0.5)
+                word = lock_word2()
+            good = word == "Locked"
+            print(("ok  " if good else "FAIL"), f"({name}) the screen locks by itself after /etc/bwm.autolock seconds without input ({word!r})")
+            fails += not good
+            monitor("sendkey ret")
+            time.sleep(1.0)
+        else:
+            print("FAIL", f"({name}) the autolock test could not start bwm")
+            fails += 1
+        monitor("sendkey ctrl-q")
+        until(b"bwm: bye", mark)
+        time.sleep(0.5)
+        mark = len(out)
+        q.stdin.write(b"\r"); q.stdin.flush()
+        until(b"# ", mark)
+        q.stdin.write(b"rm -f /etc/bwm.autolock\r"); q.stdin.flush()
+        time.sleep(0.5)
         # bwm -m asks the display for a smaller mode; the boot mode is back when bwm ends.
         mark = len(out)
         q.stdin.write(b"bwm -n -m 800x600\r"); q.stdin.flush()
