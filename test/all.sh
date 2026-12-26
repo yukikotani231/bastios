@@ -6,7 +6,7 @@
 #   b: the TCP and IPv6 tests (the two IPv6 tests share build/ipv6, so
 #      they stay in one lane) and one DHCP test;
 #   c: everything else but e;
-#   e: the installer boot and the crash simulation;
+#   e: the installer boot, the crash simulation and ext4;
 #   f, g, h: the ISO boots (BIOS and UEFI, with the window manager's checks),
 #      the longest of the rest, in three parts (iso_test.sh's ISO_PART) so
 #      that a runner can take each;
@@ -57,6 +57,7 @@ tests=(
   "crashsim|e|test/crashsim.py --runs 1 --boots 8 --every 8"
   "crashsim mpc|e|test/crashsim.py --workload mpc --runs 1 --boots 0 --every 4 --secs 3"
   "crashsim sync|e|test/crashsim.py --workload sync --secs 12 --boots 9"
+  "ext4|e|test/ext4_test.sh"
   "shell|a|test/shell_test.sh"
   "guide|c|test/guide_test.py"
   "tcp virtio|b|test/tcp_test.sh"
