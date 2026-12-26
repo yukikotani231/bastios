@@ -1378,6 +1378,84 @@ session("AHCI after COMRESET", None, [
     ("cat disk/nv", b"written by nvme\r\nand ahci\r\n"),
 ], halt=True, ready=ahci_reset_found)
 
+# An SD card and, where QEMU has one to offer (from 9.1), an eMMC chip on an
+# SDHCI controller (src/sdhci.bastio), with an image of their own: QEMU's
+# cards have sizes that are powers of two. The kernel formats it on the SD
+# card; every later boot, whatever the card and the controller, finds what
+# the ones before wrote. QEMU's controller has no MSI, so these are polled.
+sd_img = os.path.join(disk_dir.name, "sd.img")
+with open(sd_img, "wb") as f:
+    f.truncate(64 << 20)
+def sd_boot(card="sd-card", host="sdhci-pci", extra=(), **kw):
+    return boot(1, extra=["-drive", f"file={sd_img},format=raw,if=none,id=sd", "-device", host,
+                          "-device", f"{card},drive=sd", *extra], **kw)
+def sd_found(name, line):
+    def check():
+        global fails
+        ok = line in out
+        print(("ok  " if ok else "FAIL"), f"({name} boot) disk driver: {line.decode().strip()}")
+        fails += not ok
+    return check
+qemu = sd_boot()
+session("SD card", None, [
+    ("echo written on sd > disk/sd", b""),
+    ("fstest", b"fstest: disk ok"),
+    ("diskbench", b"read 2 MiB: "),          # sdh_begin_n
+], halt=True, ready=sd_found("SD card", b"disk: SD card (4 data lines, "))
+# The boot option sdhci=<address>, for a controller PCI does not show. The
+# address is where the firmware of the machine above puts it, asked of QEMU.
+mon = os.path.join(disk_dir.name, "sd.mon")
+qemu = sd_boot(monitor=mon)
+out = b""
+deadline = time.time() + timeout
+at = None
+if read_until(b"bastios> "):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(mon)
+        s.sendall(b"info mtree -f\n")
+        text = b""
+        s.settimeout(5)
+        try:
+            while b"sdhci" not in text or not text.rstrip().endswith(b"(qemu)"):
+                text += s.recv(65536)
+        except TimeoutError:
+            pass
+    found = re.search(rb"([0-9a-f]{16})-[0-9a-f]{16} [^\n]*: sdhci", text)
+    at = found and int(found.group(1), 16)
+qemu.kill(); qemu.wait()
+if at is None:
+    print("FAIL (sdhci= boot) QEMU does not say where its controller is"); fails += 1
+else:
+    qemu = sd_boot(extra=["-append", f"sdhci={at:#x}"])
+    session("sdhci=", None, [
+        ("cat disk/sd", b"written on sd\r\n"),
+    ], halt=True, ready=sd_found("sdhci=", b"disk: SD card (4 data lines, "))
+    # A wrong address finds nothing, says so, and breaks nothing.
+    qemu = sd_boot(extra=["-append", "sdhci=0x1000"])
+    session("wrong sdhci=", None, [
+        ("cat disk/sd", b"no such file: disk/sd"),
+    ], halt=True, ready=sd_found("wrong sdhci=", b"no disk on it (reason 8, see docs/real-hardware.md)"))
+# A controller with no card in it.
+qemu = boot(1, extra=["-device", "sdhci-pci"])
+session("empty SD slot", None, [
+    ("echo x > disk/a", b"cannot open the file"),
+], halt=True, ready=sd_found("empty SD slot", b"no disk on it (reason 4, see docs/real-hardware.md)"))
+if b'name "emmc"' in subprocess.run(["qemu-system-x86_64", "-device", "help"], capture_output=True).stdout:
+    # A version 3 controller with eight data lines.
+    qemu = sd_boot("emmc", "sdhci-pci,sd-spec-version=3,capareg=0x57c34b4")
+    session("eMMC", None, [
+        ("cat disk/sd", b"written on sd\r\n"),
+        ("echo and emmc >> disk/sd", b""),
+        ("fstest", b"fstest: disk ok"),
+        ("diskbench", b"read 2 MiB: "),
+    ], halt=True, ready=sd_found("eMMC", b"disk: eMMC (8 data lines, "))
+    qemu = sd_boot("emmc")
+    session("eMMC, 4 lines", None, [
+        ("cat disk/sd", b"written on sd\r\nand emmc\r\n"),
+    ], halt=True, ready=sd_found("eMMC, 4 lines", b"disk: eMMC (4 data lines, "))
+else:
+    print("skip eMMC: this QEMU has no emmc device")
+
 # An NVMe drive whose only namespace is 2 (src/nvme.bastio takes the first
 # active one; it used to ask for namespace 1 and find no disk).
 qemu = boot(1, extra=["-machine", "q35", "-drive", f"file={disk},format=raw,if=none,id=nv2",

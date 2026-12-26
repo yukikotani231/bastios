@@ -716,7 +716,7 @@ fn lx_recvmsg(k: &mut Kernel, pid: u64, fd: u64, msg: u64, flags: u64) -> u64
       unref_value(&mut k, FD_OFD + fly - 1);
     }
   }
-  assert kok(k);                            // a hint for the solver
+  assert kok(k);
   if cused == 0 {
     cused = recv_hlim(&mut k, pid, fd, ctl, clen);
     if cused > 32 {
